@@ -616,9 +616,10 @@ Local validation: `node --test test/package-*.test.mjs test/release-version.test
   is updated on every push and removed when the PR no longer changes a package.
   A change to crates alone posts nothing unless some service uses them, even
   when some services could not be checked.
-  It only informs and should not be a required check: a failed read of
-  application-manifest or a missing App secret fails the job and leaves the
-  previous comment as it was.
+  It only informs, so it never fails: an organization ruleset requires it on
+  the repositories that publish packages. A failed read of application-manifest
+  or a missing App secret shows as a failed step and leaves the previous comment
+  as it was.
 - A changed package is the innermost one owning a changed file: an `@photon-hq/*`
   npm package that is not `private`, a library crate, or a buf module named
   `buf.build/photon-hq/<module>`, whose SDKs are `@buf/photon-hq_<module>.*`.
@@ -643,6 +644,9 @@ Local validation: `node --test test/package-*.test.mjs test/release-version.test
 - Never runs the caller's code. `APP_ID`/`APP_PRIVATE_KEY` mint a token with
   only `contents: read` across the owner's repositories; the comment is written
   with the job token.
+- To add a repository, add it to the organization ruleset that requires
+  `.github/workflows/package-consumers.yml` from `photon-hq/buildspace`. A
+  repository can also call it:
 
 ```yaml
 on:

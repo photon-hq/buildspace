@@ -2,8 +2,12 @@ name: Package consumers
 
 # On a PR that changes a published package (an @photon-hq npm package, a Cargo
 # crate or a buf module), comment which deployed services use it and at which
-# version in production, in staging and on main. Informational only.
+# version in production, in staging and on main. Informational only: an
+# organization ruleset requires it, so an error never fails it (ENG-5843).
 on:
+  pull_request:
+  # Skipped there, which passes the required workflow in a merge queue.
+  merge_group:
   workflow_call:
     secrets:
       APP_ID:
@@ -29,7 +33,10 @@ jobs:
       group: package-consumers-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     steps:
+      # Every step continues on error: the comment is only updated after a
+      # complete read, so a failure leaves the previous one as it was.
       - name: Fetch the tools of this workflow's commit
+        continue-on-error: true
         env:
           WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
           WORKFLOW_SHA: ${{ job.workflow_sha }}
@@ -42,11 +49,13 @@ jobs:
           npm ci --prefix "$RUNNER_TEMP/buildspace/.github/blocks/check-production-dependencies" --ignore-scripts --no-audit --no-fund
       # Only read with git: the caller's code never runs here.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        continue-on-error: true
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Create a read-only token for the service repositories
         id: token
+        continue-on-error: true
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -55,6 +64,8 @@ jobs:
           permission-contents: read
       - name: List the services using the changed packages
         id: consumers
+        continue-on-error: true
+        timeout-minutes: 10
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -72,6 +83,8 @@ jobs:
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
       - uses: photon-hq/buildspace/.github/blocks/comment-on-pr@c106a1cf6af1417665266bff004d62ed3f724e88
+        if: steps.consumers.outcome == 'success'
+        continue-on-error: true
         with:
           comment-key: package-consumers
           state: ${{ steps.consumers.outputs.state }}
