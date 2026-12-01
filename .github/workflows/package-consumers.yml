@@ -2,8 +2,11 @@ name: Package consumers
 
 # On a PR that changes a published package (an @photon-hq npm package, a Cargo
 # crate or a buf module), comment which deployed services use it and at which
-# version in production, in staging and on main. Informational only.
+# version in production, in staging and on main. Informational only: an
+# organization ruleset requires it, so an error does not fail it (ENG-5843).
 on:
+  pull_request:
+  merge_group:
   workflow_call:
     secrets:
       APP_ID:
@@ -14,22 +17,32 @@ on:
 
 jobs:
   consumers:
-    # Public repositories never run this: their comments and Actions logs would
-    # expose internal service names, dependencies and production versions.
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.repository.visibility != 'public' &&
-      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # The step timeouts add up to less, so a hung step fails alone.
+    timeout-minutes: 20
     permissions:
       contents: read
       pull-requests: write
+    # A required run must not be cancelled: the runs of a PR, a repository's own
+    # caller included, queue instead.
     concurrency:
-      group: package-consumers-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
+      group: package-consumers-${{ github.repository }}-${{ github.event.pull_request.number || github.run_id }}
+      queue: max
+    # The job always runs and passes; only a PR reads. A merge queue was checked
+    # on the PR. Public repositories never read: their comments and Actions logs
+    # would expose internal service names, dependencies and production versions.
+    env:
+      READ: >-
+        ${{ github.event_name == 'pull_request' &&
+        github.event.repository.visibility != 'public' &&
+        github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
+      # Every step continues on error. The comment is only updated once
+      # application-manifest is read, so a failure before leaves it as it was.
       - name: Fetch the tools of this workflow's commit
+        if: env.READ == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
         env:
           WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
           WORKFLOW_SHA: ${{ job.workflow_sha }}
@@ -42,11 +55,17 @@ jobs:
           npm ci --prefix "$RUNNER_TEMP/buildspace/.github/blocks/check-production-dependencies" --ignore-scripts --no-audit --no-fund
       # Only read with git: the caller's code never runs here.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.READ == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Create a read-only token for the service repositories
         id: token
+        if: env.READ == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -55,6 +74,9 @@ jobs:
           permission-contents: read
       - name: List the services using the changed packages
         id: consumers
+        if: env.READ == 'true'
+        continue-on-error: true
+        timeout-minutes: 10
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -72,6 +94,9 @@ jobs:
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
       - uses: photon-hq/buildspace/.github/blocks/comment-on-pr@c106a1cf6af1417665266bff004d62ed3f724e88
+        if: steps.consumers.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
         with:
           comment-key: package-consumers
           state: ${{ steps.consumers.outputs.state }}
