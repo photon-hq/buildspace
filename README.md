@@ -648,8 +648,10 @@ Local validation: `node --test test/package-*.test.mjs test/release-version.test
   with the job token.
 - To add a repository, add it to the organization ruleset that requires
   `.github/workflows/package-consumers.yml` from `photon-hq/buildspace`, and
-  remove its own caller if it has one. A repository not in the ruleset can call
-  it instead:
+  remove its own caller if it has one. The organization secrets `APP_ID` and
+  `APP_PRIVATE_KEY` must be available to it: without them the check still
+  passes but never comments. A repository not in the ruleset can call it
+  instead:
 
 ```yaml
 on:
