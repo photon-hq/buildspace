@@ -1,0 +1,81 @@
+name: 'Report failure'
+description: 'Open or update one GitHub issue per alert title and post the alert to Slack'
+
+inputs:
+  token:
+    description: '[secret] Token that can create issues and labels in the alert repository'
+    required: true
+  repository:
+    description: 'Repository (owner/name) that receives the issue'
+    required: true
+  title:
+    description: 'Stable issue title; later alerts with the same title comment on the open issue'
+    required: true
+  details:
+    description: 'Optional extra text, such as a pull request link'
+    required: false
+    default: ''
+  message:
+    description: 'Optional sentence for an alert that is not a workflow failure; it replaces the title line in the issue and in the Slack message'
+    required: false
+    default: ''
+  slack-webhook-url:
+    description: '[secret] Slack incoming-webhook URL; Slack is skipped when it is empty'
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Open or update the alert issue
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        ALERT_REPOSITORY: ${{ inputs.repository }}
+        TITLE: ${{ inputs.title }}
+        DETAILS: ${{ inputs.details }}
+        MESSAGE: ${{ inputs.message }}
+      run: |
+        set -euo pipefail
+        run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        if test -n "$MESSAGE"; then
+          body="${MESSAGE}
+
+        Reported by ${GITHUB_WORKFLOW} (${GITHUB_EVENT_NAME}) in ${GITHUB_REPOSITORY}: ${run_url}"
+        else
+          body="${TITLE}: ${GITHUB_WORKFLOW} (${GITHUB_EVENT_NAME}) in ${GITHUB_REPOSITORY}, ${run_url}"
+        fi
+        if test -n "$DETAILS"; then body="${body}
+
+        ${DETAILS}"; fi
+        gh label create workflow-failure --repo "$ALERT_REPOSITORY" --color B60205 --force >/dev/null
+        issue="$(gh issue list --repo "$ALERT_REPOSITORY" --state open --label workflow-failure \
+          --limit 500 --json number,title \
+          --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')"
+        if test -n "$issue"; then
+          gh issue comment "$issue" --repo "$ALERT_REPOSITORY" --body "$body"
+        else
+          gh issue create --repo "$ALERT_REPOSITORY" --title "$TITLE" --label workflow-failure --body "$body"
+        fi
+
+    - name: Post the alert to Slack
+      if: ${{ !cancelled() && inputs.slack-webhook-url != '' }}
+      shell: bash
+      env:
+        SLACK_WEBHOOK_URL: ${{ inputs.slack-webhook-url }}
+        TITLE: ${{ inputs.title }}
+        DETAILS: ${{ inputs.details }}
+        MESSAGE: ${{ inputs.message }}
+      run: |
+        set -euo pipefail
+        run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        if test -n "$MESSAGE"; then
+          text="$MESSAGE"
+        else
+          text="${TITLE} in ${GITHUB_REPOSITORY}: ${run_url}"
+        fi
+        if test -n "$DETAILS"; then text="${text}
+        ${DETAILS}"; fi
+        payload="$(jq -n --arg text "$text" '{text: $text}')"
+        curl --fail --silent --show-error --max-time 30 -X POST \
+          -H 'Content-Type: application/json' --data "$payload" "$SLACK_WEBHOOK_URL" >/dev/null
