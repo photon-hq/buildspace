@@ -27,7 +27,7 @@ if args[:2] == ['issue', 'list']:
 CURL = r'''#!/usr/bin/env python3
 import json, os, sys
 with open(os.environ['CALLS'], 'a') as calls:
-    calls.write(json.dumps(['curl', *sys.argv[1:]]) + '\n')
+    calls.write(json.dumps(['curl', *sys.argv[1:], sys.stdin.read()]) + '\n')
 sys.exit(int(os.environ.get('CURL_EXIT', '0')))
 '''
 
@@ -46,7 +46,7 @@ class ReportFailureTests(unittest.TestCase):
                         GITHUB_SERVER_URL='https://github.com', GITHUB_REPOSITORY='photon-hq/caller',
                         GITHUB_RUN_ID='42', GITHUB_WORKFLOW='Publish staging packages', GITHUB_EVENT_NAME='push',
                         GH_TOKEN='token', ALERT_REPOSITORY='photon-hq/alerts', TITLE='Staging publish failed',
-                        DETAILS='', MESSAGE='', SLACK_WEBHOOK_URL='https://hooks.slack.test/T/B/X')
+                        DETAILS='', MESSAGE='', LABEL='workflow-failure', SLACK_WEBHOOK_URL='https://hooks.slack.test/T/B/X')
 
     def run_step(self, step, **env):
         result = subprocess.run(['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', step['run']],
@@ -56,12 +56,13 @@ class ReportFailureTests(unittest.TestCase):
 
     def test_inputs_reach_each_step_and_slack_is_optional(self):
         self.assertEqual(ACTION['runs']['using'], 'composite')
-        self.assertEqual(set(ACTION['inputs']), {'token', 'repository', 'title', 'details', 'message', 'slack-webhook-url'})
+        self.assertEqual(set(ACTION['inputs']), {'token', 'repository', 'title', 'details', 'label', 'message', 'slack-webhook-url'})
+        self.assertEqual(ACTION['inputs']['label']['default'], 'workflow-failure')
         for name in ('token', 'repository', 'title'):
             self.assertEqual(ACTION['inputs'][name]['required'], 'true')
         self.assertEqual(ISSUE['env'], {'GH_TOKEN': '${{ inputs.token }}', 'ALERT_REPOSITORY': '${{ inputs.repository }}',
                                         'TITLE': '${{ inputs.title }}', 'DETAILS': '${{ inputs.details }}',
-                                        'MESSAGE': '${{ inputs.message }}'})
+                                        'MESSAGE': '${{ inputs.message }}', 'LABEL': '${{ inputs.label }}'})
         self.assertNotIn('if', ISSUE)
         self.assertEqual(SLACK['if'], "${{ !cancelled() && inputs.slack-webhook-url != '' }}",
                          'Slack still gets the alert when the issue step fails')
@@ -86,6 +87,13 @@ class ReportFailureTests(unittest.TestCase):
         self.assertEqual(create[create.index('--body') + 1],
                          f'Staging publish failed: Publish staging packages (push) in photon-hq/caller, {RUN_URL}\n\nPull request 7')
         self.assertEqual(len(calls), 3)
+
+    def test_a_custom_label_marks_finds_and_creates_the_issue(self):
+        result, calls = self.run_step(ISSUE, LABEL='openapi-sync-failure')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[0][:4], ['gh', 'label', 'create', 'openapi-sync-failure'])
+        self.assertEqual(calls[1][calls[1].index('--label') + 1], 'openapi-sync-failure')
+        self.assertEqual(calls[2][calls[2].index('--label') + 1], 'openapi-sync-failure')
 
     def test_a_repeated_alert_comments_on_the_open_issue_with_the_exact_title(self):
         issues = json.dumps([{'number': 3, 'title': 'Staging publish failed again'},
@@ -116,7 +124,10 @@ class ReportFailureTests(unittest.TestCase):
         result, calls = self.run_step(SLACK, DETAILS='Pull request 7')
         self.assertEqual(result.returncode, 0, result.stderr)
         [curl] = calls
-        self.assertEqual(curl[-1], 'https://hooks.slack.test/T/B/X')
+        *argv, stdin = curl
+        self.assertEqual(argv[-2:], ['--config', '-'])
+        self.assertEqual(stdin, 'url = "https://hooks.slack.test/T/B/X"\n')
+        self.assertFalse(any('hooks.slack.test' in arg for arg in argv), 'the webhook URL stays out of the arguments')
         self.assertIn('--fail', curl)
         self.assertEqual(json.loads(curl[curl.index('--data') + 1]),
                          {'text': f'Staging publish failed in photon-hq/caller: {RUN_URL}\nPull request 7'})

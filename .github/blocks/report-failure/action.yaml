@@ -15,6 +15,10 @@ inputs:
     description: 'Optional extra text, such as a pull request link'
     required: false
     default: ''
+  label:
+    description: 'Label that marks alert issues; the block creates or updates it, and only an open issue with this label is reused'
+    required: false
+    default: 'workflow-failure'
   message:
     description: 'Optional sentence for an alert that is not a workflow failure; it replaces the title line in the issue and in the Slack message'
     required: false
@@ -35,6 +39,7 @@ runs:
         TITLE: ${{ inputs.title }}
         DETAILS: ${{ inputs.details }}
         MESSAGE: ${{ inputs.message }}
+        LABEL: ${{ inputs.label }}
       run: |
         set -euo pipefail
         run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
@@ -48,14 +53,14 @@ runs:
         if test -n "$DETAILS"; then body="${body}
 
         ${DETAILS}"; fi
-        gh label create workflow-failure --repo "$ALERT_REPOSITORY" --color B60205 --force >/dev/null
-        issue="$(gh issue list --repo "$ALERT_REPOSITORY" --state open --label workflow-failure \
+        gh label create "$LABEL" --repo "$ALERT_REPOSITORY" --color B60205 --force >/dev/null
+        issue="$(gh issue list --repo "$ALERT_REPOSITORY" --state open --label "$LABEL" \
           --limit 500 --json number,title \
           --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')"
         if test -n "$issue"; then
           gh issue comment "$issue" --repo "$ALERT_REPOSITORY" --body "$body"
         else
-          gh issue create --repo "$ALERT_REPOSITORY" --title "$TITLE" --label workflow-failure --body "$body"
+          gh issue create --repo "$ALERT_REPOSITORY" --title "$TITLE" --label "$LABEL" --body "$body"
         fi
 
     - name: Post the alert to Slack
@@ -77,5 +82,5 @@ runs:
         if test -n "$DETAILS"; then text="${text}
         ${DETAILS}"; fi
         payload="$(jq -n --arg text "$text" '{text: $text}')"
-        curl --fail --silent --show-error --max-time 30 -X POST \
-          -H 'Content-Type: application/json' --data "$payload" "$SLACK_WEBHOOK_URL" >/dev/null
+        printf 'url = "%s"\n' "$SLACK_WEBHOOK_URL" | curl --fail --silent --show-error --max-time 30 -X POST \
+          -H 'Content-Type: application/json' --data "$payload" --config - >/dev/null
