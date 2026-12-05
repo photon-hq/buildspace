@@ -57,6 +57,7 @@ BuildSpace gives you three layers of CI/CD automation:
   - [publish-npm](#publish-npm)
   - [publish-github-package](#publish-github-package)
   - [comment-on-pr](#comment-on-pr)
+  - [report-failure](#report-failure)
   - [update-docs](#update-docs)
   - [update-skills](#update-skills-1)
 - [Architecture](#architecture)
@@ -2361,6 +2362,63 @@ Without a key, the default `present` state creates an unmarked comment.
       All checks passed for commit ${{ github.sha }}
 ```
 
+---
+
+### report-failure
+
+**Path:** `.github/blocks/report-failure/action.yaml`
+
+Raises an alert: opens one GitHub issue per alert title in the alert repository, or comments on the open one, and posts the same alert to a Slack incoming webhook. The issue carries the `label` input (`workflow-failure` by default), a label the block creates or updates. Only an open issue with that label whose title matches exactly is reused, so a closed issue or a similar title gets a new issue. The block looks through the 500 newest open issues with the label, so in a repository with more than that open, an older matching issue is missed and a new one is opened. The issue text names the title, the calling workflow and event, the run URL and the details; the Slack message names the title, the calling repository, the run URL and the details. For an alert that is not a workflow failure, such as an overdue pull request, `message` replaces the title line: the issue text becomes the message, the calling workflow and event and the run URL, then the details, and the Slack message becomes the message and the details. A GitHub or Slack error fails the block; Slack still gets the alert when the GitHub step fails. The webhook URL reaches `curl` on standard input, never as an argument. It needs `gh`, `jq` and `curl`, which GitHub-hosted runners provide, and no checkout.
+
+#### Inputs
+
+| Input | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `token` | secret | Yes | — | Token that can create issues and labels in the alert repository (`issues: write`) |
+| `repository` | string | Yes | — | Repository (`owner/name`) that receives the issue |
+| `title` | string | Yes | — | Stable issue title; later alerts with the same title comment on the open issue |
+| `details` | string | No | `""` | Extra text for the issue and the Slack message, such as a pull request link |
+| `label` | string | No | `workflow-failure` | Label that marks alert issues; only an open issue with this label is reused |
+| `message` | string | No | `""` | Sentence for an alert that is not a workflow failure; replaces the title line in the issue and the Slack message |
+| `slack-webhook-url` | secret | No | `""` | Slack incoming-webhook URL; Slack is skipped when it is empty |
+
+#### Usage
+
+```yaml
+- name: Report the failure
+  if: failure()
+  uses: photon-hq/buildspace/.github/blocks/report-failure@<buildspace-commit-sha>
+  with:
+    token: ${{ github.token }}
+    repository: ${{ github.repository }}
+    title: Staging publish failed
+    details: Pull request ${{ github.event.pull_request.html_url }}
+    slack-webhook-url: ${{ secrets.ALERTS_SLACK_WEBHOOK_URL }}
+```
+
+#### Concurrent failures
+
+The block looks for the open issue and then opens one, and it can't lock across runs. So two runs that fail at the same moment with the same title can both find no open issue and open two. If a caller's runs can fail at the same time, report from a job whose `concurrency` group is keyed on the title, with `queue: max`, which keeps up to 100 pending jobs: the reports then run one at a time, and each later one comments on the issue the first one opened. Without `queue: max`, GitHub keeps only one pending job per group and cancels the others, and their alerts are lost. A concurrency group covers one repository, so it doesn't serialize reports that several repositories send to the same alert repository.
+
+```yaml
+report-failure:
+  needs: publish
+  if: failure()
+  runs-on: ubuntu-latest
+  permissions:
+    issues: write
+  concurrency:
+    group: report-failure-staging-publish-failed
+    cancel-in-progress: false
+    queue: max
+  steps:
+    - uses: photon-hq/buildspace/.github/blocks/report-failure@<buildspace-commit-sha>
+      with:
+        token: ${{ github.token }}
+        repository: ${{ github.repository }}
+        title: Staging publish failed
+        slack-webhook-url: ${{ secrets.ALERTS_SLACK_WEBHOOK_URL }}
+```
 
 ---
 
@@ -2520,6 +2578,7 @@ buildspace/
 │   │   ├── publish-github-packages/    # GitHub Packages publishing (monorepo, ordered)
 │   │   ├── publish-npm/               # npm publishing (single package)
 │   │   ├── publish-npm-packages/      # npm publishing (monorepo, ordered)
+│   │   ├── report-failure/            # Alert issue and Slack post
 │   │   ├── rust-build/                # Cross-platform Rust builds
 │   │   ├── swift-build/               # Swift binary builds
 │   │   ├── swift-pkg/                 # macOS .pkg creation
