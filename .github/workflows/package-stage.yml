@@ -75,6 +75,10 @@ on:
         description: Verify and pack only; the only mode allowed outside main
         default: false
         type: boolean
+      announce-version:
+        description: Comment on each pull request with the version its merge publishes, for a caller whose promote call sets merge-approves; the call must grant pull-requests write
+        default: false
+        type: boolean
     secrets:
       APP_ID:
         required: false
@@ -171,7 +175,6 @@ jobs:
     outputs:
       staging-version: ${{ steps.collect.outputs.staging-version }}
       production-version: ${{ steps.collect.outputs.production-version }}
-      package: ${{ steps.collect.outputs.package }}
       packages: ${{ steps.collect.outputs.packages }}
     env:
       GH_TOKEN: ${{ github.token }}
@@ -285,12 +288,19 @@ jobs:
           retention-days: 7
 
   # Never runs the caller's code: tells a pull request what merging it publishes.
-  # A caller that does not grant pull-requests: write gets a warning instead.
+  # The build job ran that code, so the package names it reports are checked
+  # against the inputs. A caller that does not grant pull-requests: write gets
+  # a warning instead.
   comment-version:
     needs: [version, build]
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && inputs.announce-version
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # One comment per pull request and package: its runs queue, and a run
+    # whose pull request moved on since it started leaves it to the newer run.
+    concurrency:
+      group: package-version-${{ github.repository }}-${{ github.event.pull_request.number }}-${{ inputs.package }}
+      queue: max
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -299,9 +309,13 @@ jobs:
         continue-on-error: true
         env:
           BUMP: ${{ needs.version.outputs.bump }}
-          PACKAGE: ${{ needs.build.outputs.package }}
+          PACKAGE: ${{ inputs.package }}
+          PACKAGE_SELECTION: ${{ inputs.package-selection }}
+          REGISTRY: ${{ inputs.registry }}
           PACKAGES: ${{ needs.build.outputs.packages }}
-        run: node "$RELEASE_TOOLS/package-release.mjs" comment --bump "$BUMP" --package "$PACKAGE" --packages "$PACKAGES"
+        run: |
+          node "$RELEASE_TOOLS/package-release.mjs" comment --bump "$BUMP" --package "$PACKAGE" \
+            --package-selection "$PACKAGE_SELECTION" --registry "$REGISTRY" --packages "$PACKAGES"
 
   # Never runs the caller's code: it attests and publishes the build job's files.
   publish:

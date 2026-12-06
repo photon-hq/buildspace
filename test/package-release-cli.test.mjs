@@ -19,7 +19,7 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-function command(args, fixture, eventName = "push", pullRequest) {
+function command(args, fixture, eventName = "push", pullRequest, extraEnv = {}) {
   const fixturePath = join(root, "fixture.json");
   const eventPath = join(root, "event.json");
   const output = join(root, "output");
@@ -45,6 +45,7 @@ function command(args, fixture, eventName = "push", pullRequest) {
         GITHUB_RUN_ATTEMPT: "1",
         GITHUB_OUTPUT: output,
         GITHUB_STEP_SUMMARY: join(root, "summary"),
+        ...extraEnv,
       },
       stdio: ["ignore", descriptor, descriptor],
       timeout: 10_000,
@@ -116,8 +117,93 @@ function pack(directory, version) {
   mkdirSync(join(source, "package"));
   writeFileSync(join(source, "package/package.json"), JSON.stringify({ name: "adapter", version }));
   mkdirSync(directory, { recursive: true });
-  execFileSync("tar", ["-czf", join(directory, `adapter-${version}.tgz`), "-C", source, "package"]);
+  const file = join(directory, `adapter-${version}.tgz`);
+  execFileSync("tar", ["-czf", file, "-C", source, "package"]);
+  return file;
 }
+
+const tarballManifest = (file) => JSON.parse(execFileSync("tar", ["-xOzf", file, "package/package.json"], { encoding: "utf8" }));
+
+function stamp(bump, packages = {}) {
+  const staging = pack(join(root, "staging"), `0.1.0${SUFFIX}`);
+  const production = pack(join(root, "production"), "0.1.0");
+  const fixture = { packages: typeof packages === "function" ? packages(readFileSync(production)) : packages };
+  const result = command([
+    "stamp", "--git-head", SHA, "--bump", JSON.stringify(bump), "--staging", join(root, "staging"), "--production", join(root, "production"),
+  ], fixture, "push", undefined, { NODE_AUTH_TOKEN: "token" });
+  return { ...result, staging, production };
+}
+
+test("stamp CLI records the source commit and repository in both packs", () => {
+  const result = stamp({ version: "0.1.0", from: null, level: "none", total: 0, changes: [], warnings: [] });
+  assert.equal(result.status, 0, result.log);
+  for (const file of [result.staging, result.production])
+    assert.deepEqual(tarballManifest(file), {
+      name: "adapter",
+      version: tarballManifest(file).version,
+      repository: { type: "git", url: "git+https://github.com/photon-hq/adapter.git" },
+      gitHead: SHA,
+    });
+});
+
+test("stamp CLI leaves a package released with exactly these files as packed", () => {
+  const unchanged = { version: "0.1.0", from: "v0.1.0", level: "none", total: 0, changes: [], warnings: [] };
+  let packed;
+  const result = stamp(unchanged, (production) => {
+    packed = production;
+    return { adapter: { versions: { "0.1.0": { gitHead: PREVIOUS, dist: { integrity: `sha512-${createHash("sha512").update(production).digest("base64")}` } } }, "dist-tags": { latest: "0.1.0" } } };
+  });
+  assert.equal(result.status, 0, result.log);
+  assert.match(result.log, /::notice::adapter is released with exactly these files; it is left as packed/);
+  assert.deepEqual(readFileSync(result.production), packed);
+  assert.equal(tarballManifest(result.staging).gitHead, undefined);
+});
+
+const PULL = { number: 8, title: "feat: add a field", body: null, head: { sha: SHA } };
+const MINOR = { version: "0.2.0", from: "v0.1.0", level: "minor", total: 1, changes: [{ number: 8, title: "feat: add a field", level: "minor" }], warnings: [] };
+
+function comment({ packages = "@photon-hq/adapter", pull = PULL, forbidden = false } = {}) {
+  const calls = join(root, "calls");
+  writeFileSync(calls, "");
+  const result = command([
+    "comment", "--bump", JSON.stringify(MINOR), "--package", "", "--package-selection", "", "--registry", "https://npm.pkg.github.com", "--packages", packages,
+  ], { pull, comments: [], forbidden, calls }, "pull_request", PULL);
+  return { ...result, calls: readFileSync(calls, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
+}
+
+test("comment CLI tells the pull request what merging publishes", () => {
+  const result = comment();
+  assert.equal(result.status, 0, result.log);
+  assert.match(result.log, /Version comment created/);
+  const body = result.calls.at(-1).pop();
+  assert.deepEqual(result.calls.at(-1), ["api", "--method", "POST", "repos/photon-hq/adapter/issues/8/comments", "-f"]);
+  assert.match(body, /^body=<!-- comment-key: package-version:@photon-hq\/adapter -->\nMerging publishes `@photon-hq\/adapter` \*\*0\.2\.0\*\*, a minor release after/);
+});
+
+test("comment CLI leaves the comment to the newer run of a pull request that moved on", () => {
+  const result = comment({ pull: { ...PULL, title: "fix: add a field" } });
+  assert.equal(result.status, 0, result.log);
+  assert.match(result.log, /The pull request changed after this run started/);
+  assert.deepEqual(result.calls, [["api", "repos/photon-hq/adapter/pulls/8"]]);
+});
+
+test("comment CLI warns when the call cannot write to pull requests", () => {
+  const result = comment({ forbidden: true });
+  assert.equal(result.status, 0, result.log);
+  assert.match(result.log, /::warning::Grant pull-requests: write to the stage call/);
+});
+
+test("comment CLI checks the packages the build job reports", () => {
+  for (const [packages, error] of [
+    ["@photon-hq/adapter @other/adapter", /@other\/adapter is not a package of this release/],
+    ["@photon-hq/adapter-core", /The build reported no @photon-hq\/adapter/],
+  ]) {
+    const result = comment({ packages });
+    assert.equal(result.status, 1, result.log);
+    assert.match(result.log, error);
+    assert.deepEqual(result.calls, []);
+  }
+});
 
 function crate(directory, version, sourceSha, lib) {
   const source = mkdtempSync(join(root, "crate-"));
@@ -173,7 +259,7 @@ test("collect CLI prints package warnings before failing the crate version gate"
 test("collect CLI accepts a crate raised by the pull request's bump", () => {
   const result = collect({ crateVersion: "0.2.0" });
   assert.equal(result.status, 0, result.log);
-  assert.match(result.output, /^staging-version=0\.2\.0-staging\.900\.1\nproduction-version=0\.2\.0\npackage=adapter\npackages=adapter\n$/);
+  assert.match(result.output, /^staging-version=0\.2\.0-staging\.900\.1\nproduction-version=0\.2\.0\npackages=adapter\n$/);
 });
 
 test("collect CLI accepts unchanged crate contents at their existing version", () => {

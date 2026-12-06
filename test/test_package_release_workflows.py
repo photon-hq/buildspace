@@ -162,17 +162,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('permissions', STAGE)
         for name, job in STAGE['jobs'].items():
             self.assertEqual('permissions' in job, name != 'comment-version', name)
+        inputs = STAGE['on']['workflow_call']['inputs']
+        self.assertEqual((inputs['announce-version']['type'], inputs['announce-version']['default']), ('boolean', 'false'))
         comment = STAGE['jobs']['comment-version']
         self.assertEqual(comment['needs'], ['version', 'build'])
-        self.assertEqual(comment['if'], "github.event_name == 'pull_request'")
+        self.assertEqual(comment['if'], "github.event_name == 'pull_request' && inputs.announce-version")
+        self.assertEqual(comment['concurrency'], {
+            'group': 'package-version-${{ github.repository }}-${{ github.event.pull_request.number }}-${{ inputs.package }}',
+            'queue': 'max',
+        })
         post = step(comment, 'Comment what merging publishes')
         self.assertEqual(post['continue-on-error'], 'true')
+        # The build job ran the caller's code: only the package list comes from it, and the script checks it.
         self.assertEqual(post['env'], {
             'BUMP': '${{ needs.version.outputs.bump }}',
-            'PACKAGE': '${{ needs.build.outputs.package }}',
+            'PACKAGE': '${{ inputs.package }}',
+            'PACKAGE_SELECTION': '${{ inputs.package-selection }}',
+            'REGISTRY': '${{ inputs.registry }}',
             'PACKAGES': '${{ needs.build.outputs.packages }}',
         })
+        self.assertIn('--package "$PACKAGE"', post['run'])
         self.assertEqual(STAGE['jobs']['build']['outputs']['packages'], '${{ steps.collect.outputs.packages }}')
+        self.assertNotIn('package', STAGE['jobs']['build']['outputs'])
 
     def test_every_release_script_uses_the_registry_and_selection_the_caller_names(self):
         for workflow in (STAGE, PROMOTE):
@@ -180,6 +191,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(workflow['on']['workflow_call']['inputs']['package-selection']['default'], '')
         scripts = [
             (STAGE['jobs']['build'], 'Collect'),
+            (STAGE['jobs']['comment-version'], 'Comment what merging publishes'),
             (STAGE['jobs']['publish'], 'Publish the staging build and attach its candidates'),
             (PROMOTE['jobs']['resolve'], 'Resolve and verify the candidates'),
             (PROMOTE['jobs']['publish'], 'Publish the candidates under latest'),

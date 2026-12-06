@@ -3,9 +3,9 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import semver from "semver";
-import { cached, collect, GITHUB_PACKAGES, registryMetadata, releasedWithoutSource, releaseNames, stampSource } from "./package-artifacts.mjs";
+import { cached, collect, GITHUB_PACKAGES, registryMetadata, releasedAsPacked, releaseNames, reportedPackages, stampSource } from "./package-artifacts.mjs";
 import { crateVersionFindings, releasedCrates, resolveCandidate } from "./package-promotion.mjs";
-import { crateTable, packageTable, publish, releaseNotes, upsertComment, waitForCi } from "./package-publish.mjs";
+import { crateTable, packageTable, publish, pullRequestMoved, releaseNotes, upsertComment, waitForCi } from "./package-publish.mjs";
 import { bumpNotes, releaseBump, releaseChanges, sourceCommit, versionComment } from "./release-version.mjs";
 
 export {
@@ -17,7 +17,8 @@ export {
   readTarballManifest,
   readArchive,
   replaceInArchive,
-  releasedWithoutSource,
+  releasedAsPacked,
+  reportedPackages,
   stampSource,
   readCrate,
   bumpProblem,
@@ -38,6 +39,7 @@ export {
   publishedIntegrity,
   publish,
   upsertComment,
+  pullRequestMoved,
 } from "./package-publish.mjs";
 export {
   dependencyFindings,
@@ -126,30 +128,34 @@ async function main() {
       return;
     }
     case "stamp": {
-      const kept = await releasedWithoutSource({
+      const kept = await releasedAsPacked({
         bump: JSON.parse(values.bump),
         directory: resolve(values.production),
         lookup: cached(registryMetadata(GITHUB_PACKAGES)),
       });
       for (const name of kept)
-        console.log(`::notice::${name} is released at this version without a source commit; it is left as packed to match its release`);
+        console.log(`::notice::${name} is released with exactly these files; it is left as packed so it still matches its release`);
       for (const directory of [values.staging, values.production])
         await stampSource({ directory: resolve(directory), gitHead: values["git-head"], repository, kept, log: console.log });
       return;
     }
     case "comment": {
-      const event = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, "utf8"));
-      const number = event.pull_request?.number;
-      if (!number) throw new Error("Only a pull request run comments its version");
+      const pull = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, "utf8")).pull_request;
+      if (!pull?.number) throw new Error("Only a pull request run comments its version");
+      const names = releaseNames({ repository, packageInput: values.package, packageSelection: values["package-selection"], registryUrl: values.registry });
       const body = versionComment({
         bump: JSON.parse(values.bump),
-        number,
-        packages: values.packages.split(/\s+/).filter(Boolean),
+        number: pull.number,
+        packages: reportedPackages(values.packages, names),
         repository,
-        head: event.pull_request.head?.sha ?? env.GITHUB_SHA,
+        head: pull.head.sha,
       });
       try {
-        console.log(`Version comment ${upsertComment({ repository, number, key: `package-version:${values.package}`, body })}`);
+        if (pullRequestMoved({ repository, pull })) {
+          console.log("The pull request changed after this run started; its newer run comments");
+          return;
+        }
+        console.log(`Version comment ${upsertComment({ repository, number: pull.number, key: `package-version:${names.primary}`, body })}`);
       } catch (error) {
         if (!/HTTP 403/.test(String(error?.stderr ?? ""))) throw error;
         console.log("::warning::Grant pull-requests: write to the stage call to comment on pull requests what merging publishes");
@@ -205,7 +211,6 @@ async function main() {
       await outputs({
         "staging-version": primary.staging.version,
         "production-version": primary.production.version,
-        package: manifest.package,
         packages: manifest.packages.map(({ name }) => name).join(" "),
       });
       return;

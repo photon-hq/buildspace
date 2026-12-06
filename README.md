@@ -609,9 +609,10 @@ source commit, and moves `latest`.
   `paths` is empty. npm records both when it publishes a Git checkout; a
   packed `.tgz` has neither. A build whose `paths` did not change records the
   same commit as the build that released it, so unchanged packages stay
-  byte-identical; one whose release recorded no source commit, because it was
-  released before this, records none either. A `repository` naming another
-  source is replaced, with a warning. Packages for npmjs are left as packed.
+  byte-identical. A build that releases no new version leaves a package as
+  packed when its files already are its release, such as one released before
+  this. A `repository` naming another source is replaced, with a warning.
+  Packages for npmjs are left as packed.
 - `downstream` repositories receive an `internal-package-published` dispatch after
   each publication, using the `APP_ID` and `APP_PRIVATE_KEY` GitHub App.
 
@@ -635,9 +636,10 @@ on:
     types: [opened, synchronize, reopened, edited]
 concurrency:
   # One release of this repository at a time. A merge waiting behind it is
-  # replaced by a newer one, whose build carries both.
+  # replaced by a newer one, whose build carries both. A pull request's newer
+  # run cancels its older one.
   group: publish-${{ github.event_name == 'push' && 'main' || github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -654,6 +656,7 @@ jobs:
       ci-workflow: ci.yml
       pack: pnpm release:pack
       dry-run: ${{ github.event_name == 'pull_request' }}
+      announce-version: true
   promote:
     needs: stage
     if: github.event_name == 'push'
@@ -678,14 +681,18 @@ jobs:
   compute the same version for different contents, and the second promotion
   would refuse it. The workflow-level `concurrency` group above runs one
   release at a time and keeps only the newest waiting run, which builds every
-  change merged before it. Pull request runs get a group of their own.
-- **The version on the pull request.** On `pull_request`, the stage call
-  comments what merging publishes, such as ``Merging publishes `@acme/adapter`
-  **0.8.0**, a minor release after `v0.7.2`.``, with a warning when the title
-  is not a Conventional Commit and so counts as a patch. The comment is
-  updated on every run and removed when merging would publish nothing. It
-  needs `pull-requests: write` on the stage call; without it the run passes
-  and warns. Add `edited` to the trigger so a title change updates it.
+  change merged before it. Each pull request gets a group of its own, where a
+  newer run cancels the older.
+- **The version on the pull request.** With `announce-version`, the stage
+  call comments on a pull request what merging publishes, such as
+  ``Merging publishes `@acme/adapter` **0.8.0**, a minor release after
+  `v0.7.2`.``, with a warning when the title is not a Conventional Commit and
+  so counts as a patch. The comment is updated on every run and removed when
+  merging would publish nothing; a run whose pull request was pushed to or
+  edited after it started leaves it to the newer run. It needs
+  `pull-requests: write` on the stage call; without it the run passes and
+  warns. Add `edited` to the trigger so a title change updates it. Leave
+  `announce-version` off where merging only stages a candidate.
 - **Staging builds are still published.** Each run publishes the staging build
   before its candidate, so pins on a staging version keep resolving.
 

@@ -88,29 +88,69 @@ export function readTarballManifest(path) {
   );
 }
 
-/** The regular files of a gzipped tar archive, such as a `.crate`, by path. */
-export function readArchive(path) {
-  const archive = gunzipSync(readFileSync(path));
-  const files = new Map();
+/** The records of a PAX extended header, each `<length> <key>=<value>\n`. */
+function paxRecords(body) {
+  const records = {};
+  for (let at = 0; at < body.length && body[at] !== 0; ) {
+    const space = body.indexOf(0x20, at);
+    const length = Number(body.subarray(at, space).toString("latin1"));
+    if (space < 0 || !Number.isSafeInteger(length) || at + length > body.length || body[at + length - 1] !== 0x0a)
+      throw new Error("The archive has an invalid extended header");
+    const record = body.subarray(space + 1, at + length - 1).toString("utf8");
+    const equals = record.indexOf("=");
+    if (equals < 1) throw new Error("The archive has an invalid extended header");
+    records[record.slice(0, equals)] = record.slice(equals + 1);
+    at += length;
+  }
+  return records;
+}
+
+/**
+ * The entries of an uncompressed tar archive with GNU long names and PAX
+ * extended headers, per entry and global, applied: each entry's name and type,
+ * where its header starts and where the next entry starts, its contents, and
+ * whether an extended header set its size.
+ */
+function* tarEntries(archive) {
   let longName;
+  let extended = {};
+  const global = {};
   for (let offset = 0; offset + 512 <= archive.length; ) {
     const header = archive.subarray(offset, offset + 512);
-    if (header.every((byte) => byte === 0)) break;
+    if (header.every((byte) => byte === 0)) return;
     const field = (start, length) =>
       header.subarray(start, start + length).toString("utf8").replace(/\0.*$/s, "");
-    const size = Number.parseInt(field(124, 12).trim() || "0", 8);
     const type = String.fromCharCode(header[156]);
+    const metadata = ["L", "K", "x", "g"].includes(type);
+    const attributes = metadata ? {} : Object.fromEntries(Object.entries({ ...global, ...extended }).filter(([, value]) => value !== ""));
+    const sized = "size" in attributes;
+    const size = sized ? Number(attributes.size) : Number.parseInt(field(124, 12).trim() || "0", 8);
+    if (!Number.isSafeInteger(size) || size < 0) throw new Error("The archive has an entry of invalid size");
     const body = archive.subarray(offset + 512, offset + 512 + size);
-    offset += 512 + Math.ceil(size / 512) * 512;
-    if (type === "L") {
-      longName = body.toString("utf8").replace(/\0.*$/s, "");
-      continue;
+    const next = offset + 512 + Math.ceil(size / 512) * 512;
+    if (metadata) {
+      if (type === "L") longName = body.toString("utf8").replace(/\0.*$/s, "");
+      if (type === "x") Object.assign(extended, paxRecords(body));
+      if (type === "g") Object.assign(global, paxRecords(body));
+    } else {
+      const prefix = header.subarray(257, 263).toString("latin1") === "ustar\0" ? field(345, 155) : "";
+      const name = attributes.path ?? longName ?? (prefix ? `${prefix}/${field(0, 100)}` : field(0, 100));
+      yield { name, type, offset, next, header, body, sized };
+      longName = undefined;
+      extended = {};
     }
-    const prefix = header.subarray(257, 263).toString("latin1") === "ustar\0" ? field(345, 155) : "";
-    const name = longName ?? (prefix ? `${prefix}/${field(0, 100)}` : field(0, 100));
-    longName = undefined;
+    offset = next;
+  }
+}
+
+const isRegular = (type) => type === "0" || type === "\0";
+
+/** The regular files of a gzipped tar archive, such as a `.crate`, by path. */
+export function readArchive(path) {
+  const files = new Map();
+  for (const { name, type, body } of tarEntries(gunzipSync(readFileSync(path)))) {
     if (type === "5") continue;
-    if (type !== "0" && type !== "\0") throw new Error(`${path}: ${name} is not a regular file`);
+    if (!isRegular(type)) throw new Error(`${path}: ${name} is not a regular file`);
     if (files.has(name)) throw new Error(`${path} holds ${name} more than once`);
     files.set(name, body);
   }
@@ -124,45 +164,20 @@ export function readArchive(path) {
  */
 export function replaceInArchive(gzipped, path, contents) {
   const archive = gunzipSync(gzipped);
-  let longName;
-  let extended = {};
-  for (let offset = 0; offset + 512 <= archive.length; ) {
-    const header = archive.subarray(offset, offset + 512);
-    if (header.every((byte) => byte === 0)) break;
-    const field = (start, length) =>
-      header.subarray(start, start + length).toString("utf8").replace(/\0.*$/s, "");
-    const size = Number.parseInt(field(124, 12).trim() || "0", 8);
-    const type = String.fromCharCode(header[156]);
-    const body = archive.subarray(offset + 512, offset + 512 + size);
-    const next = offset + 512 + Math.ceil(size / 512) * 512;
-    if (type === "L" || type === "x") {
-      if (type === "L") longName = body.toString("utf8").replace(/\0.*$/s, "");
-      else
-        for (const [, key, value] of body.toString("utf8").matchAll(/^\d+ ([^=\n]+)=(.*)$/gm)) extended[key] = value;
-      offset = next;
-      continue;
-    }
-    const prefix = header.subarray(257, 263).toString("latin1") === "ustar\0" ? field(345, 155) : "";
-    const name = extended.path ?? longName ?? (prefix ? `${prefix}/${field(0, 100)}` : field(0, 100));
-    const sized = "size" in extended;
-    longName = undefined;
-    extended = {};
-    if (name !== path) {
-      offset = next;
-      continue;
-    }
-    if (type !== "0" && type !== "\0") throw new Error(`${path} is not a regular file`);
-    if (sized) throw new Error(`${path} has its size in an extended header, which is not supported`);
-    const replaced = Buffer.from(header);
-    replaced.write(`${contents.length.toString(8).padStart(11, "0")}\0`, 124, 12, "latin1");
-    replaced.fill(" ", 148, 156);
-    const checksum = replaced.reduce((sum, byte) => sum + byte, 0);
-    replaced.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "latin1");
-    const padded = Buffer.alloc(Math.ceil(contents.length / 512) * 512);
-    contents.copy(padded);
-    return gzipSync(Buffer.concat([archive.subarray(0, offset), replaced, padded, archive.subarray(next)]));
-  }
-  throw new Error(`The archive has no ${path}`);
+  const matches = [...tarEntries(archive)].filter(({ name }) => name === path);
+  if (!matches.length) throw new Error(`The archive has no ${path}`);
+  if (matches.length > 1) throw new Error(`The archive holds ${path} more than once`);
+  const [{ type, offset, next, header, sized }] = matches;
+  if (!isRegular(type)) throw new Error(`${path} is not a regular file`);
+  if (sized) throw new Error(`${path} has its size in an extended header, which is not supported`);
+  const replaced = Buffer.from(header);
+  replaced.write(`${contents.length.toString(8).padStart(11, "0")}\0`, 124, 12, "latin1");
+  replaced.fill(" ", 148, 156);
+  const checksum = replaced.reduce((sum, byte) => sum + byte, 0);
+  replaced.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "latin1");
+  const padded = Buffer.alloc(Math.ceil(contents.length / 512) * 512);
+  contents.copy(padded);
+  return gzipSync(Buffer.concat([archive.subarray(0, offset), replaced, padded, archive.subarray(next)]));
 }
 
 /** The owner/name of a GitHub repository URL, lowercased, or undefined for anything else. */
@@ -172,17 +187,18 @@ function githubRepository(url) {
 }
 
 /**
- * The packages of a build that releases no new version and whose release
- * records no source commit: packed as they were then, so they stay identical
- * to their release, they record none either.
+ * The packages of a build that releases no new version whose packed bytes
+ * already are their release, whatever it recorded about its source: they are
+ * left as packed, so promote still finds them released.
  */
-export async function releasedWithoutSource({ bump, directory, lookup }) {
+export async function releasedAsPacked({ bump, directory, lookup }) {
   const kept = new Set();
   if (!bump.from || bump.level !== "none") return kept;
   for (const file of (await readdir(directory)).filter((name) => name.endsWith(".tgz"))) {
-    const { name, version } = readTarballManifest(join(directory, file));
+    const path = join(directory, file);
+    const { name, version } = readTarballManifest(path);
     const released = (await lookup(name)).versions[version];
-    if (released && !released.gitHead) kept.add(name);
+    if (released?.dist?.integrity === integrity(await readFile(path))) kept.add(name);
   }
   return kept;
 }
@@ -340,6 +356,19 @@ export function releaseNames({ repository, packageInput = "", packageSelection =
     tagPrefix: tagPrefix || `${repo}-staging-`,
     productionTagPrefix: productionTagPrefix || "v",
   };
+}
+
+/**
+ * The package names a build job reported, as a list: that job ran the
+ * caller's code, so every name must be a package of this release, and the
+ * primary package must be one of them.
+ */
+export function reportedPackages(list, names) {
+  const packages = [...new Set(list.split(/\s+/).filter(Boolean))];
+  const foreign = packages.find((name) => !(SCOPED_NAME.test(name) || UNSCOPED_NAME.test(name)) || !matchesPackage(name, names.selection));
+  if (foreign !== undefined) throw new Error(`${foreign} is not a package of this release`);
+  if (!packages.includes(names.primary)) throw new Error(`The build reported no ${names.primary}`);
+  return packages;
 }
 
 async function readPacked(directory, selection) {
