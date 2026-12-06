@@ -74,7 +74,8 @@ for (const { title, body, expected, level } of [
   { title: "fix: update fields", body: "Release-As: 0.4.0", expected: "0.4.0", level: "patch" },
 ]) {
   test(`version CLI reads the pull request metadata for ${expected}`, () => {
-    const { bump } = version({ title, body });
+    const { bump, output } = version({ title, body });
+    assert.match(output, new RegExp(`^source-commit=${SHA}$`, "m"));
     assert.equal(bump.version, expected);
     assert.equal(bump.level, level);
     assert.deepEqual(bump.changes.at(-1), { number: 8, title, level });
@@ -87,7 +88,8 @@ test("version CLI reads an edited pull request title again for the same commit",
 });
 
 test("version CLI excludes the pending pull request when it does not touch the selected paths", () => {
-  const { bump } = version({ path: "docs/field.md" });
+  const { bump, output } = version({ path: "docs/field.md" });
+  assert.match(output, new RegExp(`^source-commit=${PREVIOUS}$`, "m"));
   assert.equal(bump.version, "0.1.1");
   assert.equal(bump.level, "patch");
   assert.deepEqual(bump.changes.map(({ sha }) => sha), [PREVIOUS]);
@@ -171,7 +173,7 @@ test("collect CLI prints package warnings before failing the crate version gate"
 test("collect CLI accepts a crate raised by the pull request's bump", () => {
   const result = collect({ crateVersion: "0.2.0" });
   assert.equal(result.status, 0, result.log);
-  assert.match(result.output, /^staging-version=0\.2\.0-staging\.900\.1\nproduction-version=0\.2\.0\n$/);
+  assert.match(result.output, /^staging-version=0\.2\.0-staging\.900\.1\nproduction-version=0\.2\.0\npackage=adapter\npackages=adapter\n$/);
 });
 
 test("collect CLI accepts unchanged crate contents at their existing version", () => {

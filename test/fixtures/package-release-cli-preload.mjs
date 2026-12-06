@@ -13,10 +13,11 @@ childProcess.execFileSync = (command, args, options) => {
     if (operation === "tag") return "v0.1.0\n";
     if (operation === "log") {
       const paths = args.slice(args.indexOf("--") + 1);
-      return fixture.commits
+      const commits = fixture.commits
         .filter((commit) => !paths.length || commit.paths.some((file) => paths.some((path) => file === path || file.startsWith(`${path}/`))))
-        .map(({ sha, subject, body = "" }) => `${sha}\0${subject}\0${body}\x1e\n`)
-        .join("");
+        .slice(0, args.includes("-1") ? 1 : undefined);
+      if (args.includes("--format=%H")) return commits.map(({ sha }) => `${sha}\n`).join("");
+      return commits.map(({ sha, subject, body = "" }) => `${sha}\0${subject}\0${body}\x1e\n`).join("");
     }
   }
   if (command === "gh" && args[0] === "api" && args[1] === "graphql")

@@ -3,10 +3,10 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import semver from "semver";
-import { cached, collect, GITHUB_PACKAGES, registryMetadata, releaseNames } from "./package-artifacts.mjs";
+import { cached, collect, GITHUB_PACKAGES, registryMetadata, releasedWithoutSource, releaseNames, stampSource } from "./package-artifacts.mjs";
 import { crateVersionFindings, releasedCrates, resolveCandidate } from "./package-promotion.mjs";
-import { crateTable, packageTable, publish, releaseNotes, waitForCi } from "./package-publish.mjs";
-import { bumpNotes, releaseBump, releaseChanges } from "./release-version.mjs";
+import { crateTable, packageTable, publish, releaseNotes, upsertComment, waitForCi } from "./package-publish.mjs";
+import { bumpNotes, releaseBump, releaseChanges, sourceCommit, versionComment } from "./release-version.mjs";
 
 export {
   sha256,
@@ -16,6 +16,9 @@ export {
   registryMetadata,
   readTarballManifest,
   readArchive,
+  replaceInArchive,
+  releasedWithoutSource,
+  stampSource,
   readCrate,
   bumpProblem,
   publishOrder,
@@ -34,6 +37,7 @@ export {
   ensureRelease,
   publishedIntegrity,
   publish,
+  upsertComment,
 } from "./package-publish.mjs";
 export {
   dependencyFindings,
@@ -69,6 +73,9 @@ async function main() {
       directory: { type: "string" },
       "dry-run": { type: "boolean", default: false },
       "approved-by": { type: "string", default: "" },
+      merged: { type: "string", default: "false" },
+      "git-head": { type: "string" },
+      packages: { type: "string", default: "" },
       bump: { type: "string" },
       environment: { type: "string" },
       "image-tag": { type: "string", default: "" },
@@ -111,7 +118,42 @@ async function main() {
       const bump = releaseBump(releaseChanges({ repository, prefix, paths, head: env.GITHUB_SHA, pending }));
       for (const warning of bump.warnings) console.log(`::warning::${warning}`);
       await summarize(bumpNotes(bump, repository).join("\n"));
-      await outputs({ version: bump.version, bump: JSON.stringify(bump) });
+      await outputs({
+        version: bump.version,
+        bump: JSON.stringify(bump),
+        "source-commit": sourceCommit({ head: env.GITHUB_SHA, paths }),
+      });
+      return;
+    }
+    case "stamp": {
+      const kept = await releasedWithoutSource({
+        bump: JSON.parse(values.bump),
+        directory: resolve(values.production),
+        lookup: cached(registryMetadata(GITHUB_PACKAGES)),
+      });
+      for (const name of kept)
+        console.log(`::notice::${name} is released at this version without a source commit; it is left as packed to match its release`);
+      for (const directory of [values.staging, values.production])
+        await stampSource({ directory: resolve(directory), gitHead: values["git-head"], repository, kept, log: console.log });
+      return;
+    }
+    case "comment": {
+      const event = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, "utf8"));
+      const number = event.pull_request?.number;
+      if (!number) throw new Error("Only a pull request run comments its version");
+      const body = versionComment({
+        bump: JSON.parse(values.bump),
+        number,
+        packages: values.packages.split(/\s+/).filter(Boolean),
+        repository,
+        head: event.pull_request.head?.sha ?? env.GITHUB_SHA,
+      });
+      try {
+        console.log(`Version comment ${upsertComment({ repository, number, key: `package-version:${values.package}`, body })}`);
+      } catch (error) {
+        if (!/HTTP 403/.test(String(error?.stderr ?? ""))) throw error;
+        console.log("::warning::Grant pull-requests: write to the stage call to comment on pull requests what merging publishes");
+      }
       return;
     }
     case "collect": {
@@ -160,7 +202,12 @@ async function main() {
           ...warnings.map((warning) => `\n> [!WARNING]\n> ${warning}`),
         ].join("\n")
       );
-      await outputs({ "staging-version": primary.staging.version, "production-version": primary.production.version });
+      await outputs({
+        "staging-version": primary.staging.version,
+        "production-version": primary.production.version,
+        package: manifest.package,
+        packages: manifest.packages.map(({ name }) => name).join(" "),
+      });
       return;
     }
     case "publish": {
@@ -194,6 +241,7 @@ async function main() {
         version: values.version,
         imageTag: values["image-tag"],
         approvedBy: values["approved-by"],
+        merged: values.merged === "true",
         environment: values.environment,
         signerWorkflow: values["signer-workflow"],
         output: resolve(values.output),
@@ -211,7 +259,9 @@ async function main() {
               releaseNotes(manifest, "production", changes),
               values["approved-by"]
                 ? `Dispatched by \`${values["approved-by"]}\`, whose dispatch is the approval: these exact files are published under \`latest\`.`
-                : "Approve the deployment to publish these exact files under `latest`.",
+                : values.merged === "true"
+                  ? "Merged to `main`, whose pull request review is the approval: these exact files are published under `latest`."
+                  : "Approve the deployment to publish these exact files under `latest`.",
             ].join("\n")
           : [
               `### \`${manifest.stagingTag}\` is already released`,
@@ -228,7 +278,7 @@ async function main() {
       return;
     }
     default:
-      throw new Error("Usage: package-release.mjs wait-ci|version|collect|publish|resolve [options]");
+      throw new Error("Usage: package-release.mjs wait-ci|version|stamp|collect|publish|resolve|comment [options]");
   }
 }
 

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { parse as parseToml } from "smol-toml";
 
 export const GITHUB_PACKAGES = "https://npm.pkg.github.com";
@@ -115,6 +115,101 @@ export function readArchive(path) {
     files.set(name, body);
   }
   return files;
+}
+
+/**
+ * A gzipped tar archive with one regular file's contents replaced. Every other
+ * byte of the archive is kept, so the same archive and contents always give
+ * the same result.
+ */
+export function replaceInArchive(gzipped, path, contents) {
+  const archive = gunzipSync(gzipped);
+  let longName;
+  let extended = {};
+  for (let offset = 0; offset + 512 <= archive.length; ) {
+    const header = archive.subarray(offset, offset + 512);
+    if (header.every((byte) => byte === 0)) break;
+    const field = (start, length) =>
+      header.subarray(start, start + length).toString("utf8").replace(/\0.*$/s, "");
+    const size = Number.parseInt(field(124, 12).trim() || "0", 8);
+    const type = String.fromCharCode(header[156]);
+    const body = archive.subarray(offset + 512, offset + 512 + size);
+    const next = offset + 512 + Math.ceil(size / 512) * 512;
+    if (type === "L" || type === "x") {
+      if (type === "L") longName = body.toString("utf8").replace(/\0.*$/s, "");
+      else
+        for (const [, key, value] of body.toString("utf8").matchAll(/^\d+ ([^=\n]+)=(.*)$/gm)) extended[key] = value;
+      offset = next;
+      continue;
+    }
+    const prefix = header.subarray(257, 263).toString("latin1") === "ustar\0" ? field(345, 155) : "";
+    const name = extended.path ?? longName ?? (prefix ? `${prefix}/${field(0, 100)}` : field(0, 100));
+    const sized = "size" in extended;
+    longName = undefined;
+    extended = {};
+    if (name !== path) {
+      offset = next;
+      continue;
+    }
+    if (type !== "0" && type !== "\0") throw new Error(`${path} is not a regular file`);
+    if (sized) throw new Error(`${path} has its size in an extended header, which is not supported`);
+    const replaced = Buffer.from(header);
+    replaced.write(`${contents.length.toString(8).padStart(11, "0")}\0`, 124, 12, "latin1");
+    replaced.fill(" ", 148, 156);
+    const checksum = replaced.reduce((sum, byte) => sum + byte, 0);
+    replaced.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "latin1");
+    const padded = Buffer.alloc(Math.ceil(contents.length / 512) * 512);
+    contents.copy(padded);
+    return gzipSync(Buffer.concat([archive.subarray(0, offset), replaced, padded, archive.subarray(next)]));
+  }
+  throw new Error(`The archive has no ${path}`);
+}
+
+/** The owner/name of a GitHub repository URL, lowercased, or undefined for anything else. */
+function githubRepository(url) {
+  const match = /^(?:git\+)?(?:(?:https?|ssh|git):\/\/(?:[^@/]+@)?github\.com\/|git@github\.com:|github:)?([^/\s:]+)\/([^/#?\s:]+?)(?:\.git)?\/?(?:#.*)?$/i.exec(url ?? "");
+  return match && `${match[1]}/${match[2]}`.toLowerCase();
+}
+
+/**
+ * The packages of a build that releases no new version and whose release
+ * records no source commit: packed as they were then, so they stay identical
+ * to their release, they record none either.
+ */
+export async function releasedWithoutSource({ bump, directory, lookup }) {
+  const kept = new Set();
+  if (!bump.from || bump.level !== "none") return kept;
+  for (const file of (await readdir(directory)).filter((name) => name.endsWith(".tgz"))) {
+    const { name, version } = readTarballManifest(join(directory, file));
+    const released = (await lookup(name)).versions[version];
+    if (released && !released.gitHead) kept.add(name);
+  }
+  return kept;
+}
+
+/**
+ * Record in every packed `.tgz` of `directory` the repository it is built from
+ * and its source commit, as npm records them: `repository` and `gitHead`. A
+ * `directory` the package declares for this repository is kept; a repository
+ * that names another source is replaced, with a warning. Packages named in
+ * `kept` are left as packed.
+ */
+export async function stampSource({ directory, gitHead, repository, kept = new Set(), log = () => {} }) {
+  if (!SHA.test(gitHead)) throw new Error("An exact source commit is required");
+  const url = `git+https://github.com/${repository}.git`;
+  for (const file of (await readdir(directory)).filter((name) => name.endsWith(".tgz")).sort()) {
+    const path = join(directory, file);
+    const manifest = readTarballManifest(path);
+    if (kept.has(manifest.name)) continue;
+    const declared = typeof manifest.repository === "string" ? { url: manifest.repository } : manifest.repository;
+    const ours = githubRepository(declared?.url) === repository.toLowerCase();
+    if (declared && !ours)
+      log(`::warning::${manifest.name} declares repository ${declared.url ?? JSON.stringify(declared)}, but it is built from ${repository}; ${url} is recorded`);
+    manifest.repository = { type: "git", url, ...(ours && declared.directory && { directory: declared.directory }) };
+    manifest.gitHead = gitHead;
+    const contents = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
+    await writeFile(path, replaceInArchive(await readFile(path), "package/package.json", contents));
+  }
 }
 
 /**

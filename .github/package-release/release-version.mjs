@@ -137,6 +137,20 @@ export function releaseChanges({ repository, prefix, paths = [], head, branch = 
 }
 
 /**
+ * The newest first-parent commit at or before `head` that touches `paths`, or
+ * `head` itself when the whole repository counts. Packages record it as their
+ * source: a build whose `paths` did not change records the same commit as the
+ * build that released it, so unchanged packages stay byte-identical.
+ */
+export function sourceCommit({ head, paths = [], directory = ".", exec = run }) {
+  if (!SHA.test(head)) throw new Error("An exact source commit is required");
+  if (!paths.length) return head;
+  const sha = exec("git", ["-C", directory, "log", "-1", "--first-parent", "--format=%H", head, "--", ...paths]).trim();
+  if (!SHA.test(sha)) throw new Error(`No commit at or before ${head} touches ${paths.join(" ")}`);
+  return sha;
+}
+
+/**
  * A build's version and the record of how it was reached, as the release
  * manifest and the release notes carry it. The newest changes are listed.
  */
@@ -170,4 +184,34 @@ export function bumpNotes(bump, repository) {
   if (bump.total > bump.changes.length) lines.push(`- …and ${bump.total - bump.changes.length} earlier`);
   for (const warning of bump.warnings) lines.push("", "> [!WARNING]", `> ${warning}`);
   return lines;
+}
+
+/**
+ * The pull request comment that says what merging pull request `number`
+ * publishes, or null when merging publishes no new version: the line has a
+ * release and no change counts toward another.
+ */
+export function versionComment({ bump, number, packages, repository, head }) {
+  if (bump.from && bump.level === "none") return null;
+  const server = process.env.GITHUB_SERVER_URL ?? "https://github.com";
+  const names = packages.map((name) => `\`${name}\``).join(", ");
+  const release = bump.from && `[\`${bump.from}\`](${server}/${repository}/releases/tag/${bump.from})`;
+  const counted = bump.changes.some((change) => change.number === number);
+  const earlier = bump.total - (counted ? 1 : 0);
+  const changes = (count) => (count === 1 ? "1 earlier change" : `${count} earlier changes`);
+  const lines = [];
+  if (!counted && release)
+    lines.push(
+      `This pull request changes nothing that counts toward the version. Merging it still publishes ${names} **${bump.version}**: ${changes(earlier)} merged since ${release} ${earlier === 1 ? "is" : "are"} not released yet.`
+    );
+  else {
+    lines.push(`Merging publishes ${names} **${bump.version}**, ${release ? `a ${bump.level} release after ${release}` : "the first release of this line"}.`);
+    if (release && earlier > 0) lines.push("", `It also releases ${changes(earlier)} merged since then.`);
+  }
+  for (const warning of bump.warnings) lines.push("", "> [!WARNING]", `> ${warning}`);
+  lines.push(
+    "",
+    `<sub>Computed for ${head.slice(0, 12)}. The pull request title sets the release: \`fix\` is a patch, \`feat\` a minor, \`!\` or a \`BREAKING CHANGE:\` footer a major.</sub>`
+  );
+  return lines.join("\n");
 }

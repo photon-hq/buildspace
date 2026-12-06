@@ -18,6 +18,9 @@ CALLER_SCRIPTS = re.compile(r'inputs\.(pack|verify|install)\b|cargo ')
 # GitHub states who dispatched the run and who started this attempt; no input
 # can claim either, and a re-run by or of someone else's run is not trusted.
 TRUSTED_DISPATCH = "github.event_name == 'workflow_dispatch' && inputs.trusted-actor != '' && github.actor == inputs.trusted-actor && github.triggering_actor == inputs.trusted-actor"
+# A push to main is a reviewed merge where main requires pull requests; the
+# caller opts in. Dispatches, schedules and other branches are not.
+MERGED_PUSH = "inputs.merge-approves && github.event_name == 'push' && github.ref == 'refs/heads/main'"
 
 
 def step(job, name):
@@ -92,7 +95,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(checkout['with'], {'ref': '${{ github.sha }}', 'fetch-depth': '0', 'persist-credentials': 'false'})
         compute = step(version, 'Compute the release version')
         self.assertEqual(compute['env'], {'PRODUCTION_TAG_PREFIX': '${{ inputs.production-tag-prefix }}', 'PATHS': '${{ inputs.paths }}'})
-        self.assertEqual(version['outputs'], {'version': '${{ steps.version.outputs.version }}', 'bump': '${{ steps.version.outputs.bump }}'})
+        self.assertEqual(version['outputs'], {
+            'version': '${{ steps.version.outputs.version }}',
+            'bump': '${{ steps.version.outputs.bump }}',
+            'source-commit': '${{ steps.version.outputs.source-commit }}',
+        })
         self.assertEqual(STAGE['on']['workflow_call']['inputs']['paths']['default'], '')
         build = STAGE['jobs']['build']
         pack = step(build, 'Pack the staging build and its production candidate')
@@ -114,7 +121,7 @@ class WorkflowTests(unittest.TestCase):
         publish = PROMOTE['jobs']['publish']
         self.assertEqual(publish['needs'], 'resolve')
         self.assertEqual(publish['if'], "needs.resolve.outputs.pending == 'true'")
-        self.assertEqual(publish['environment'], "${{ !(%s) && inputs.environment || '' }}" % TRUSTED_DISPATCH)
+        self.assertEqual(publish['environment'], "${{ !(%s || %s) && inputs.environment || '' }}" % (TRUSTED_DISPATCH, MERGED_PUSH))
         self.assertEqual(PROMOTE['on']['workflow_call']['inputs']['environment']['default'], 'production')
         self.assertIn('--channel production', step(publish, 'Publish the candidates under latest')['run'])
         signer = step(resolve, 'Resolve and verify the candidates')['env']['SIGNER_WORKFLOW']
@@ -130,6 +137,42 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('--approved-by "$APPROVED_BY"', resolve['run'])
         # Its declaration and the two expressions above: nothing else decides on it.
         self.assertEqual(yaml.dump(PROMOTE).count('trusted-actor'), 7)
+
+    def test_only_a_merge_to_main_the_caller_opts_into_publishes_without_the_environment(self):
+        inputs = PROMOTE['on']['workflow_call']['inputs']
+        self.assertEqual((inputs['merge-approves']['type'], inputs['merge-approves']['default']), ('boolean', 'false'))
+        resolve = step(PROMOTE['jobs']['resolve'], 'Resolve and verify the candidates')
+        self.assertEqual(resolve['env']['MERGED'], '${{ %s }}' % MERGED_PUSH)
+        self.assertIn('--merged "$MERGED"', resolve['run'])
+        # Its declaration and the two expressions above: nothing else decides on it.
+        self.assertEqual(yaml.dump(PROMOTE).count('merge-approves'), 3)
+
+    def test_every_package_records_its_source_before_collection(self):
+        build = STAGE['jobs']['build']
+        names = [s.get('name') for s in build['steps']]
+        stamp = step(build, 'Record the source commit and repository in every package')
+        self.assertLess(names.index('Pack the staging build and its production candidate'), names.index(stamp['name']))
+        self.assertLess(names.index(stamp['name']), names.index('Collect'))
+        self.assertEqual(stamp['if'], "inputs.registry != 'https://registry.npmjs.org'")
+        self.assertEqual(stamp['env'], {'SOURCE_COMMIT': '${{ needs.version.outputs.source-commit }}', 'BUMP': '${{ needs.version.outputs.bump }}'})
+        self.assertIn('--git-head "$SOURCE_COMMIT" --bump "$BUMP"', stamp['run'])
+        self.assertIn('--staging "$RUNNER_TEMP/pack/staging" --production "$RUNNER_TEMP/pack/production"', stamp['run'])
+
+    def test_a_pull_request_is_told_its_version_by_a_job_that_runs_no_caller_code(self):
+        self.assertNotIn('permissions', STAGE)
+        for name, job in STAGE['jobs'].items():
+            self.assertEqual('permissions' in job, name != 'comment-version', name)
+        comment = STAGE['jobs']['comment-version']
+        self.assertEqual(comment['needs'], ['version', 'build'])
+        self.assertEqual(comment['if'], "github.event_name == 'pull_request'")
+        post = step(comment, 'Comment what merging publishes')
+        self.assertEqual(post['continue-on-error'], 'true')
+        self.assertEqual(post['env'], {
+            'BUMP': '${{ needs.version.outputs.bump }}',
+            'PACKAGE': '${{ needs.build.outputs.package }}',
+            'PACKAGES': '${{ needs.build.outputs.packages }}',
+        })
+        self.assertEqual(STAGE['jobs']['build']['outputs']['packages'], '${{ steps.collect.outputs.packages }}')
 
     def test_every_release_script_uses_the_registry_and_selection_the_caller_names(self):
         for workflow in (STAGE, PROMOTE):

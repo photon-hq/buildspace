@@ -73,7 +73,7 @@ BuildSpace gives you three layers of CI/CD automation:
 | I have a... | Use this workflow | Trigger |
 |---|---|---|
 | Container image for Kargo promotion | [`publish-image`](#immutable-image-publisher) | Push to main or a protected hotfix branch, after CI |
-| Internal npm package on GitHub Packages, with any internal Rust crates built beside it | [`package-stage` + `package-promote`](#package-stage-and-promote) | Push to main; promotion by dispatch and approval |
+| Internal npm package on GitHub Packages, with any internal Rust crates built beside it | [`package-stage` + `package-promote`](#package-stage-and-promote) | Push to main; promotion in the same run ([publishing on merge](#publishing-on-merge)), or by dispatch and approval |
 | Public npm package on npmjs, staged and promoted the same way | [`package-stage` + `package-promote`](#package-stage-and-promote) with `registry: https://registry.npmjs.org` | Push to main; promotion by dispatch and approval |
 | Swift macOS `.pkg`, staged on staging Macs and promoted to production and Jamf | [`swift-stage` + `swift-promote`](#swift-stage-and-promote) | Push to main; promotion by dispatch and approval |
 | SwiftPM library, released by tags | [`swift-stage` + `swift-promote`](#swift-stage-and-promote) with `kind: library` | Push to main; promotion by dispatch and approval |
@@ -92,7 +92,9 @@ and promotion callers, required permissions, and approval configuration.
 
 Merge to `main` to stage a build. Promote that stored build after approval;
 neither step uses a PR release label or an AI API key. The production candidate
-is prepared during staging, so promotion does not rebuild it.
+is prepared during staging, so promotion does not rebuild it. An internal
+package can instead promote right after staging, in the same run: see
+[Publishing on merge](#publishing-on-merge).
 
 ### Existing direct-release callers
 
@@ -599,12 +601,93 @@ source commit, and moves `latest`.
         dry-run: ${{ github.event_name == 'pull_request' }}
         # the rest of the call as above
   ```
+- **Source and repository.** A build for GitHub Packages records in each
+  package's `package.json` the `repository` it is built from
+  (`git+https://github.com/<owner>/<repository>.git`, keeping a `directory`
+  the package declares) and, as `gitHead`, the newest `main` commit at or
+  before the build that touches `paths`, or the build's own commit when
+  `paths` is empty. npm records both when it publishes a Git checkout; a
+  packed `.tgz` has neither. A build whose `paths` did not change records the
+  same commit as the build that released it, so unchanged packages stay
+  byte-identical; one whose release recorded no source commit, because it was
+  released before this, records none either. A `repository` naming another
+  source is replaced, with a warning. Packages for npmjs are left as packed.
 - `downstream` repositories receive an `internal-package-published` dispatch after
   each publication, using the `APP_ID` and `APP_PRIVATE_KEY` GitHub App.
 
 Local validation: `node --test test/package-*.test.mjs test/release-version.test.mjs` (after
 `npm ci --prefix .github/package-release`) and `python3 -m unittest discover -s test`
 (the crate packaging test runs when `cargo` is installed).
+
+#### Publishing on merge
+
+An internal package can publish its stable version as soon as its pull request
+merges: the pull request's review is the approval. Call the promote workflow
+right after the stage workflow, in the same run, with `merge-approves: true`:
+
+```yaml
+# .github/workflows/publish.yml
+name: Publish
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+concurrency:
+  # One release of this repository at a time. A merge waiting behind it is
+  # replaced by a newer one, whose build carries both.
+  group: publish-${{ github.event_name == 'push' && 'main' || github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  stage:
+    uses: photon-hq/buildspace/.github/workflows/package-stage.yml@<reviewed-commit-sha>
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+      attestations: write
+      id-token: write
+      pull-requests: write # comments on a pull request what merging publishes
+    with:
+      ci-workflow: ci.yml
+      pack: pnpm release:pack
+      dry-run: ${{ github.event_name == 'pull_request' }}
+  promote:
+    needs: stage
+    if: github.event_name == 'push'
+    uses: photon-hq/buildspace/.github/workflows/package-promote.yml@<reviewed-commit-sha>
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+      attestations: read
+    with:
+      staging-version: ${{ needs.stage.outputs.staging-version }}
+      merge-approves: true
+```
+
+- **Only a push to `main` skips the environment.** With `merge-approves`, a run
+  started by a push to `main` publishes without waiting for the `production`
+  environment; a dispatched run, or a run on any other event or branch, still
+  waits for its reviewers. Set it only where `main` requires reviewed pull
+  requests. Every other promotion check still applies.
+- **One release at a time.** The version is computed from the latest
+  production tag before the build. Two merges whose runs overlapped would
+  compute the same version for different contents, and the second promotion
+  would refuse it. The workflow-level `concurrency` group above runs one
+  release at a time and keeps only the newest waiting run, which builds every
+  change merged before it. Pull request runs get a group of their own.
+- **The version on the pull request.** On `pull_request`, the stage call
+  comments what merging publishes, such as ``Merging publishes `@acme/adapter`
+  **0.8.0**, a minor release after `v0.7.2`.``, with a warning when the title
+  is not a Conventional Commit and so counts as a patch. The comment is
+  updated on every run and removed when merging would publish nothing. It
+  needs `pull-requests: write` on the stage call; without it the run passes
+  and warns. Add `edited` to the trigger so a title change updates it.
+- **Staging builds are still published.** Each run publishes the staging build
+  before its candidate, so pins on a staging version keep resolving.
 
 ---
 
