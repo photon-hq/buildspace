@@ -252,8 +252,9 @@ jobs:
           done
       # npm records both when it publishes a Git checkout; a packed .tgz has
       # neither. The commit is the newest to touch paths, so a build whose
-      # paths did not change packs the same bytes as the build released before;
-      # one whose release recorded nothing records nothing either.
+      # paths did not change packs the same bytes as the build released before.
+      # A package whose packed files already are its release, such as one
+      # released before this, is left as packed.
       - name: Record the source commit and repository in every package
         if: inputs.registry != 'https://registry.npmjs.org'
         env:

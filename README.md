@@ -681,18 +681,23 @@ jobs:
   compute the same version for different contents, and the second promotion
   would refuse it. The workflow-level `concurrency` group above runs one
   release at a time and keeps only the newest waiting run, which builds every
-  change merged before it. Each pull request gets a group of its own, where a
-  newer run cancels the older.
+  change merged before it. GitHub does not promise the order in which waiting
+  runs start, so an older merge's run can, rarely, replace a newer one: the
+  newer changes then go out with the next merge, or rerun the newest `main`
+  run to release them at once. Each pull request gets a group of its own,
+  where a newer run cancels the older.
 - **The version on the pull request.** With `announce-version`, the stage
   call comments on a pull request what merging publishes, such as
   ``Merging publishes `@acme/adapter` **0.8.0**, a minor release after
   `v0.7.2`.``, with a warning when the title is not a Conventional Commit and
   so counts as a patch. The comment is updated on every run and removed when
   merging would publish nothing; a run whose pull request was pushed to or
-  edited after it started leaves it to the newer run. It needs
-  `pull-requests: write` on the stage call; without it the run passes and
-  warns. Add `edited` to the trigger so a title change updates it. Leave
-  `announce-version` off where merging only stages a candidate.
+  edited after it started leaves it to the newer run. A run whose build fails
+  leaves the comment as the last successful run wrote it, naming the commit it
+  was computed for. It needs `pull-requests: write` on the stage call; with
+  only `pull-requests: read`, which the stage call always needs, the run
+  passes and warns. Add `edited` to the trigger so a title change updates it.
+  Leave `announce-version` off where merging only stages a candidate.
 - **Staging builds are still published.** Each run publishes the staging build
   before its candidate, so pins on a staging version keep resolving.
 
