@@ -23,6 +23,7 @@ BuildSpace gives you three layers of CI/CD automation:
 - [Primitives](#primitives)
 - [Workflows](#workflows)
   - [Immutable Image Publisher](#immutable-image-publisher)
+  - [PR Image Publisher](#pr-image-publisher)
   - [Package Stage and Promote](#package-stage-and-promote)
   - [Rust Service Release](#rust-service-release)
   - [TypeScript Service Release](#typescript-service-release)
@@ -73,6 +74,7 @@ BuildSpace gives you three layers of CI/CD automation:
 | I have a... | Use this workflow | Trigger |
 |---|---|---|
 | Container image for Kargo promotion | [`publish-image`](#immutable-image-publisher) | Push to main or a protected hotfix branch, after CI |
+| Container image a photon-dev sandbox runs for a PR | [`publish-pr-image`](#pr-image-publisher) | Every PR commit |
 | Internal npm package on GitHub Packages, with any internal Rust crates built beside it | [`package-stage` + `package-promote`](#package-stage-and-promote) | Push to main; promotion by dispatch and approval |
 | Public npm package on npmjs, staged and promoted the same way | [`package-stage` + `package-promote`](#package-stage-and-promote) with `registry: https://registry.npmjs.org` | Push to main; promotion by dispatch and approval |
 | Swift macOS `.pkg`, staged on staging Macs and promoted to production and Jamf | [`swift-stage` + `swift-promote`](#swift-stage-and-promote) | Push to main; promotion by dispatch and approval |
@@ -289,6 +291,54 @@ publish:
 
 Local validation: `actionlint .github/workflows/publish-image.yml` and `python3 -m unittest discover -s test`
 (requires PyYAML 6.0.3).
+
+---
+
+### PR Image Publisher
+
+`.github/workflows/publish-pr-image.yml` builds a PR's head commit and pushes it
+as `dev-pr<N>-<commit>` (the first 7 hex digits), the tag photon-dev's sandbox
+deployer runs for that PR. Call it on `pull_request` with the same image inputs
+as `publish-image`, one job per image:
+
+```yaml
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  dev-image:
+    uses: photon-hq/buildspace/.github/workflows/publish-pr-image.yml@<reviewed-commit-sha>
+    permissions:
+      contents: read
+      packages: read
+      attestations: write
+      id-token: write
+    with:
+      image: example-service
+      dockerfile: Dockerfile
+      aws-role: arn:aws:iam::<account>:role/<service-publish-role>
+    secrets:
+      build-secrets: |
+        NODE_AUTH_TOKEN=${{ github.token }}
+```
+
+- The workflow names the tag; callers cannot. It skips PRs from forks, which get
+  no OIDC token, and PRs opened by bots.
+- A new push cancels the build of the previous one. A rerun of a commit whose
+  tag exists reuses the image.
+- Like `publish-image`, it pushes by digest, attests, and only then tags, and
+  `GIT_SHA` is always the head commit. The signer is
+  `photon-hq/buildspace/.github/workflows/publish-pr-image.yml`, so verifiers
+  that trust only `publish-image.yml` (staging and production) refuse PR images.
+- Kargo Warehouses accept only `main-*` and `hotfix-*` tags, so PR images in the
+  same repository are never promoted.
+- The sandbox deployer moves a sandbox to a commit once every image of the
+  repository it runs has that tag, so a repository with several images calls
+  this once per image on every PR commit.
+
+Local validation: `actionlint .github/workflows/publish-pr-image.yml` and
+`python3 -m unittest discover -s test -p 'test_publish_pr_image.py'`.
 
 ---
 
