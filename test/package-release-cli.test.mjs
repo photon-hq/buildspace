@@ -71,7 +71,7 @@ function version({ eventName = "pull_request", title = "feat: add a field", body
 
 for (const { title, body, expected, level } of [
   { title: "feat: add a field", body: null, expected: "0.2.0", level: "minor" },
-  { title: "fix: update fields", body: "BREAKING CHANGE: remove the old field", expected: "1.0.0", level: "major" },
+  { title: "fix: update fields", body: "BREAKING CHANGE: remove the old field\n\nRelease-As: 1.0.0", expected: "1.0.0", level: "major" },
   { title: "fix: update fields", body: "Release-As: 0.4.0", expected: "0.4.0", level: "patch" },
 ]) {
   test(`version CLI reads the pull request metadata for ${expected}`, () => {
@@ -162,11 +162,12 @@ test("stamp CLI leaves a package released with exactly these files as packed", (
 const PULL = { number: 8, title: "feat: add a field", body: null, head: { sha: SHA } };
 const MINOR = { version: "0.2.0", from: "v0.1.0", level: "minor", total: 1, changes: [{ number: 8, title: "feat: add a field", level: "minor" }], warnings: [] };
 
-function comment({ packages = "@photon-hq/adapter", pull = PULL, forbidden = false } = {}) {
+function comment({ packages = "@photon-hq/adapter", pull = PULL, forbidden = false, bump = MINOR, level = "" } = {}) {
   const calls = join(root, "calls");
   writeFileSync(calls, "");
   const result = command([
-    "comment", "--bump", JSON.stringify(MINOR), "--package", "", "--package-selection", "", "--registry", "https://npm.pkg.github.com", "--packages", packages,
+    "comment", "--bump", JSON.stringify(bump), `--required-level=${level}`, "--production-tag-prefix", "",
+    "--package", "", "--package-selection", "", "--registry", "https://npm.pkg.github.com", "--packages", packages,
   ], { pull, comments: [], forbidden, calls }, "pull_request", PULL);
   return { ...result, calls: readFileSync(calls, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
 }
@@ -178,6 +179,52 @@ test("comment CLI tells the pull request what merging publishes", () => {
   const body = result.calls.at(-1).pop();
   assert.deepEqual(result.calls.at(-1), ["api", "--method", "POST", "repos/photon-hq/adapter/issues/8/comments", "-f"]);
   assert.match(body, /^body=<!-- comment-key: package-version:@photon-hq\/adapter -->\nMerging publishes `@photon-hq\/adapter` \*\*0\.2\.0\*\*, a minor release after/);
+});
+
+const PATCH = { version: "1.4.3", from: "adapter-v1.4.2", level: "patch", total: 1, changes: [{ number: 8, title: "fix: rename a field", level: "patch" }], warnings: [] };
+const outputValues = (output) => Object.fromEntries(output.split("\n").filter(Boolean).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+
+test("require-level CLI raises the version job's bump to the level the build reports", () => {
+  const raise = (level, prefix = "adapter-v") => command(["require-level", "--bump", JSON.stringify(PATCH), `--required-level=${level}`, "--production-tag-prefix", prefix], {});
+  const raised = raise("major\n");
+  assert.equal(raised.status, 0, raised.log);
+  const values = outputValues(raised.output);
+  assert.deepEqual([values.version, values["required-level"]], ["2.0.0", "major"]);
+  assert.deepEqual(JSON.parse(values.bump), {
+    ...PATCH,
+    version: "2.0.0",
+    level: "major",
+    warnings: ["The level check requires a major release, more than the pull request titles ask for"],
+    required: "major",
+  });
+  assert.match(raised.log, /::warning::The level check requires a major release/);
+  assert.match(readFileSync(join(root, "summary"), "utf8"), /^### Version `2\.0\.0`/);
+  const kept = raise("patch");
+  assert.equal(kept.status, 0, kept.log);
+  assert.deepEqual([outputValues(kept.output).version, JSON.parse(outputValues(kept.output).bump).required], ["1.4.3", "patch"]);
+  const unchecked = raise("");
+  assert.deepEqual(outputValues(unchecked.output), { version: "1.4.3", bump: JSON.stringify(PATCH), "required-level": "" });
+  for (const level of ["breaking", "ma jor", "--major", "minor\npatch"]) {
+    const wrong = raise(level);
+    assert.equal(wrong.status, 1, level);
+    assert.match(wrong.log, /::error::The level-check script reported ".+"; report none, patch, minor or major/s, level);
+  }
+  // The level applies to the latest release under the line's own prefix.
+  const elsewhere = raise("major", "v");
+  assert.equal(elsewhere.status, 1);
+  assert.match(elsewhere.log, /::error::adapter-v1\.4\.2 is not a release tag under v/);
+  assert.equal(raise("", "v").status, 0);
+});
+
+test("comment CLI applies the level the build reports, and refuses one it does not know", () => {
+  const raised = comment({ bump: { ...PATCH, from: "v1.4.2" }, level: "minor" });
+  assert.equal(raised.status, 0, raised.log);
+  const body = raised.calls.at(-1).pop();
+  assert.match(body, /\*\*1\.5\.0\*\*, a minor release after/);
+  assert.match(body, /> The level check requires a minor release, more than the pull request titles ask for/);
+  const wrong = comment({ level: "breaking" });
+  assert.equal(wrong.status, 1, wrong.log);
+  assert.deepEqual(wrong.calls, []);
 });
 
 test("comment CLI leaves the comment to the newer run of a pull request that moved on", () => {
@@ -220,7 +267,12 @@ function crate(directory, version, sourceSha, lib) {
   return { name: "adapter", version, file, sha256: createHash("sha256").update(readFileSync(join(directory, file))).digest("hex") };
 }
 
-function collect({ crateVersion = "0.1.0", lib = "pub fn changed() {}", warning = false } = {}) {
+const COLLECTED = {
+  version: "0.2.0", from: "v0.1.0", level: "minor", total: 1,
+  changes: [{ number: 8, title: "feat: add a field", level: "minor" }], warnings: [],
+};
+
+function collect({ crateVersion = "0.1.0", lib = "pub fn changed() {}", warning = false, bump = COLLECTED } = {}) {
   const staging = join(root, "staging");
   const production = join(root, "production");
   const crates = join(root, "crates");
@@ -233,10 +285,7 @@ function collect({ crateVersion = "0.1.0", lib = "pub fn changed() {}", warning 
   return command([
     "collect", "--staging", staging, "--production", production, "--crate-directory", crates,
     "--crates", "adapter", `--suffix=${SUFFIX}`, "--package", "adapter", "--package-selection", "", "--registry", "https://registry.npmjs.org",
-    "--output", join(root, "release"), "--bump", JSON.stringify({
-      version: "0.2.0", from: "v0.1.0", level: "minor", total: 1,
-      changes: [{ number: 8, title: "feat: add a field", level: "minor" }], warnings: [],
-    }),
+    "--output", join(root, "release"), "--bump", JSON.stringify(bump),
   ], {
     released,
     registry: {
@@ -265,4 +314,30 @@ test("collect CLI accepts a crate raised by the pull request's bump", () => {
 test("collect CLI accepts unchanged crate contents at their existing version", () => {
   const result = collect({ lib: "pub fn original() {}" });
   assert.equal(result.status, 0, result.log);
+});
+
+test("publish CLI applies the level the build reports to the version job's bump", () => {
+  const computed = { version: "0.1.1", from: "v0.1.0", level: "patch", total: 1, changes: [{ number: 8, title: "fix: order fields", level: "patch" }], warnings: [] };
+  const levelled = {
+    ...computed,
+    version: "0.2.0",
+    level: "minor",
+    warnings: ["The level check requires a minor release, more than the pull request titles ask for"],
+    required: "minor",
+  };
+  const collected = collect({ crateVersion: "0.2.0", bump: levelled });
+  assert.equal(collected.status, 0, collected.log);
+  const publish = (level) => command([
+    "publish", "--channel", "staging", "--dry-run", "--directory", join(root, "release"), "--package", "adapter",
+    "--package-selection", "", "--registry", "https://registry.npmjs.org", "--crates=adapter", "--bump", JSON.stringify(computed),
+    `--required-level=${level}`,
+  ], {});
+  const checked = publish("minor");
+  assert.equal(checked.status, 0, checked.log);
+  assert.match(readFileSync(join(root, "summary"), "utf8"), /Verified the local staging publish plan; nothing published\./);
+  for (const level of ["", "major"]) {
+    const other = publish(level);
+    assert.equal(other.status, 1, level);
+    assert.match(other.log, /bump, which is not the version this run computed/, level);
+  }
 });

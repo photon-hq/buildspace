@@ -11,6 +11,10 @@ on:
         description: Script run once before packing, after dependencies are installed
         default: ''
         type: string
+      level-check:
+        description: Optional script, run after verify, that writes the lowest release the build needs (none, patch, minor or major) to $RELEASE_LEVEL_FILE; $RELEASE_FROM is the latest release tag, empty before the first. It can only raise the version
+        default: ''
+        type: string
       install:
         default: pnpm install --frozen-lockfile
         type: string
@@ -176,6 +180,7 @@ jobs:
       staging-version: ${{ steps.collect.outputs.staging-version }}
       production-version: ${{ steps.collect.outputs.production-version }}
       packages: ${{ steps.collect.outputs.packages }}
+      required-level: ${{ steps.level.outputs.required-level }}
     env:
       GH_TOKEN: ${{ github.token }}
       NODE_AUTH_TOKEN: ${{ github.token }}
@@ -216,6 +221,32 @@ jobs:
             echo "::error::Set ci-workflow or verify for a real package release." >&2
             exit 1
           fi
+      # The level only raises the version job's bump. Later jobs take it only
+      # when the caller set level-check, and apply it to that bump themselves.
+      - name: Check the release level
+        id: level
+        env:
+          LEVEL_CHECK: ${{ inputs.level-check }}
+          BUMP: ${{ needs.version.outputs.bump }}
+          PRODUCTION_TAG_PREFIX: ${{ inputs.production-tag-prefix }}
+        run: |
+          set -euo pipefail
+          required=""
+          if [[ -n "${LEVEL_CHECK//[[:space:]]/}" ]]; then
+            RELEASE_FROM="$(node -p 'JSON.parse(process.env.BUMP).from ?? ""')"
+            RELEASE_LEVEL_FILE="$RUNNER_TEMP/required-level"
+            export RELEASE_FROM RELEASE_LEVEL_FILE
+            : > "$RELEASE_LEVEL_FILE"
+            bash -euo pipefail -c "$LEVEL_CHECK"
+            # Trimmed as the release tool trims it, so a file of only blanks is empty here too.
+            required="$(node -p 'require("node:fs").readFileSync(process.env.RELEASE_LEVEL_FILE, "utf8").trim()')"
+            if [[ -z "$required" ]]; then
+              echo "::error::The level-check script wrote no level to \$RELEASE_LEVEL_FILE; write none, patch, minor or major" >&2
+              exit 1
+            fi
+          fi
+          node "$RELEASE_TOOLS/package-release.mjs" require-level --bump "$BUMP" --required-level="$required" \
+            --production-tag-prefix "$PRODUCTION_TAG_PREFIX"
       # Cargo records the commit in each .crate and refuses uncommitted changes.
       - name: Package the Rust crates
         if: inputs.crates != ''
@@ -233,7 +264,7 @@ jobs:
       - name: Pack the staging build and its production candidate
         env:
           PACK: ${{ inputs.pack }}
-          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          RELEASE_VERSION: ${{ steps.level.outputs.version }}
           STAGING_SUFFIX: -staging.${{ github.run_id }}.${{ github.run_attempt }}
         run: |
           set -euo pipefail
@@ -259,7 +290,7 @@ jobs:
         if: inputs.registry != 'https://registry.npmjs.org'
         env:
           SOURCE_COMMIT: ${{ needs.version.outputs.source-commit }}
-          BUMP: ${{ needs.version.outputs.bump }}
+          BUMP: ${{ steps.level.outputs.bump }}
         run: |
           node "$RELEASE_TOOLS/package-release.mjs" stamp --git-head "$SOURCE_COMMIT" --bump "$BUMP" \
             --staging "$RUNNER_TEMP/pack/staging" --production "$RUNNER_TEMP/pack/production"
@@ -272,7 +303,7 @@ jobs:
           PRODUCTION_TAG_PREFIX: ${{ inputs.production-tag-prefix }}
           REGISTRY: ${{ inputs.registry }}
           CRATES: ${{ inputs.crates }}
-          BUMP: ${{ needs.version.outputs.bump }}
+          BUMP: ${{ steps.level.outputs.bump }}
           STAGING_SUFFIX: -staging.${{ github.run_id }}.${{ github.run_attempt }}
         run: |
           node "$RELEASE_TOOLS/package-release.mjs" collect \
@@ -289,9 +320,9 @@ jobs:
           retention-days: 7
 
   # Never runs the caller's code: tells a pull request what merging it publishes.
-  # The build job ran that code, so the package names it reports are checked
-  # against the inputs. A caller that does not grant pull-requests: write gets
-  # a warning instead.
+  # The build job ran that code, so the package names and release level it
+  # reports are checked against the inputs. A caller that does not grant
+  # pull-requests: write gets a warning instead.
   comment-version:
     needs: [version, build]
     if: github.event_name == 'pull_request' && inputs.announce-version
@@ -310,12 +341,15 @@ jobs:
         continue-on-error: true
         env:
           BUMP: ${{ needs.version.outputs.bump }}
+          REQUIRED_LEVEL: ${{ inputs.level-check != '' && needs.build.outputs.required-level || '' }}
+          PRODUCTION_TAG_PREFIX: ${{ inputs.production-tag-prefix }}
           PACKAGE: ${{ inputs.package }}
           PACKAGE_SELECTION: ${{ inputs.package-selection }}
           REGISTRY: ${{ inputs.registry }}
           PACKAGES: ${{ needs.build.outputs.packages }}
         run: |
-          node "$RELEASE_TOOLS/package-release.mjs" comment --bump "$BUMP" --package "$PACKAGE" \
+          node "$RELEASE_TOOLS/package-release.mjs" comment --bump "$BUMP" --required-level="$REQUIRED_LEVEL" \
+            --production-tag-prefix "$PRODUCTION_TAG_PREFIX" --package "$PACKAGE" \
             --package-selection "$PACKAGE_SELECTION" --registry "$REGISTRY" --packages "$PACKAGES"
 
   # Never runs the caller's code: it attests and publishes the build job's files.
@@ -372,10 +406,12 @@ jobs:
           REGISTRY: ${{ inputs.registry }}
           CRATES: ${{ inputs.crates }}
           BUMP: ${{ needs.version.outputs.bump }}
+          REQUIRED_LEVEL: ${{ inputs.level-check != '' && needs.build.outputs.required-level || '' }}
         run: |
           node "$RELEASE_TOOLS/package-release.mjs" publish --channel staging --directory "$RUNNER_TEMP/package-release" \
             --package "$PACKAGE" --package-selection "$PACKAGE_SELECTION" --tag-prefix "$TAG_PREFIX" \
-            --production-tag-prefix "$PRODUCTION_TAG_PREFIX" --registry "$REGISTRY" --crates="$CRATES" --bump "$BUMP"
+            --production-tag-prefix "$PRODUCTION_TAG_PREFIX" --registry "$REGISTRY" --crates="$CRATES" --bump "$BUMP" \
+            --required-level="$REQUIRED_LEVEL"
 
   notify-downstream:
     needs: publish

@@ -11,7 +11,10 @@ import {
   nextVersion,
   releaseBump,
   releaseChanges,
+  releaseLevel,
+  requireLevel,
   sourceCommit,
+  tagVersion,
   versionComment,
 } from "../.github/package-release/release-version.mjs";
 
@@ -59,8 +62,48 @@ test("the largest change since the latest release decides the next version", () 
   assert.equal(nextVersion(base, [change("fix: a"), change("feat: b"), change("docs: c")]).version, "1.27.0");
   assert.deepEqual(nextVersion(base, [change("feat!: a"), change("feat: b")]), { version: "2.0.0", level: "major", warnings: [] });
   assert.deepEqual(nextVersion(base, []), { version: "1.26.0", level: "none", warnings: [] });
-  assert.equal(nextVersion("0.9.3", [change("fix!: a")]).version, "1.0.0");
   assert.equal(nextVersion("0.9.3", [change("feat: a")]).version, "0.10.0");
+});
+
+test("below 1.0.0 a breaking change raises the minor, and Release-As: 1.0.0 leaves 0.x", () => {
+  assert.deepEqual(nextVersion("0.9.3", [change("fix!: a")]), { version: "0.10.0", level: "major", warnings: [] });
+  assert.equal(nextVersion("0.39.0", [change("chore: rework", "BREAKING CHANGE: gone")]).version, "0.40.0");
+  assert.equal(nextVersion("0.39.0", [change("feat!: stable", "Release-As: 1.0.0")]).version, "1.0.0");
+  assert.equal(nextVersion("1.0.0", [change("fix!: a")]).version, "2.0.0");
+  assert.deepEqual(
+    [["0.4.0", "major"], ["0.4.0", "minor"], ["0.4.0", "patch"], ["1.4.0", "major"], ["0.4.0", "none"]].map(([version, level]) => releaseLevel(version, level)),
+    ["minor", "minor", "patch", "major", "none"]
+  );
+});
+
+test("a level check raises the version the changes ask for, and never lowers it", () => {
+  const fixed = releaseBump({ from: "v1.4.2", base: "1.4.2", changes: [change("fix: a", "", 3)] });
+  assert.equal(requireLevel(fixed, "", "1.4.2"), fixed);
+  assert.deepEqual(requireLevel(fixed, "none", "1.4.2"), { ...fixed, required: "none" });
+  assert.deepEqual(requireLevel(fixed, "patch", "1.4.2"), { ...fixed, required: "patch" });
+  const raised = requireLevel(fixed, "major", "1.4.2");
+  assert.deepEqual([raised.version, raised.level, raised.required], ["2.0.0", "major", "major"]);
+  assert.deepEqual(raised.warnings, ["The level check requires a major release, more than the pull request titles ask for"]);
+  assert.equal(requireLevel(releaseBump({ from: "v0.39.0", base: "0.39.0", changes: [change("fix: a", "", 3)] }), "major", "0.39.0").version, "0.40.0");
+  assert.equal(requireLevel(releaseBump({ from: "v1.4.2", base: "1.4.2", changes: [] }), "patch", "1.4.2").version, "1.4.3");
+  assert.throws(() => requireLevel(fixed, "breaking", "1.4.2"), /reported "breaking"; report none, patch, minor or major/);
+});
+
+test("a level check that leaves the version as it is raises only the level, without a warning", () => {
+  const asked = releaseBump({ from: "v1.4.2", base: "1.4.2", changes: [change("chore: prepare", "Release-As: 3.0.0", 4)] });
+  const feature = releaseBump({ from: "v0.39.0", base: "0.39.0", changes: [change("feat: a", "", 5)] });
+  const first = releaseBump({ changes: [] });
+  for (const [bump, base, version] of [[asked, "1.4.2", "3.0.0"], [feature, "0.39.0", "0.40.0"], [first, undefined, "0.1.0"]]) {
+    assert.equal(bump.version, version);
+    assert.deepEqual(requireLevel(bump, "major", base), { ...bump, level: "major", required: "major" });
+  }
+});
+
+test("a release tag names its version only under the line's prefix", () => {
+  assert.equal(tagVersion("v1.4.2", "v"), "1.4.2");
+  assert.equal(tagVersion("adapter-v1.4.2", "adapter-v"), "1.4.2");
+  for (const [tag, prefix] of [["adapter-v1.4.2", "v"], ["v1.4.2", "adapter-v"], ["v1.4", "v"], ["v1.4.2-rc.1", "v"]])
+    assert.throws(() => tagVersion(tag, prefix), new RegExp(`${tag} is not a release tag under ${prefix}`));
 });
 
 test("a line without a release starts at 0.1.0", () => {
@@ -252,6 +295,61 @@ test("a bump's notes name a first release, an unchanged line, and every warning"
     "> [!WARNING]",
     '> ffffffffffff "Add retry" is not a Conventional Commit; it counts as a patch',
   ]);
+});
+
+test("below 1.0.0 the notes and the pull request comment say a major change raised the minor", () => {
+  const head = "c".repeat(40);
+  const bump = releaseBump({ from: "v0.39.0", base: "0.39.0", changes: [change("feat!: drop a field", "", 9)] });
+  assert.equal(bump.version, "0.40.0");
+  assert.equal(
+    bumpNotes(bump, REPOSITORY)[2],
+    "A minor release after [`v0.39.0`](https://github.com/photon-hq/adapter/releases/tag/v0.39.0): below 1.0.0, a major change raises the minor version. The changes since, with the release each asks for:"
+  );
+  const body = versionComment({ bump, number: 9, packages: ["@photon-hq/adapter"], repository: REPOSITORY, head });
+  assert.match(body, /^Merging publishes `@photon-hq\/adapter` \*\*0\.40\.0\*\*, a minor release after \[`v0\.39\.0`\]\([^)]+\): below 1\.0\.0, a major change raises the minor version\.$/m);
+  assert.match(body, /footer a major, which is a minor below 1\.0\.0\.<\/sub>$/);
+  const checked = versionComment({
+    bump: requireLevel(releaseBump({ from: "v0.39.0", base: "0.39.0", changes: [change("fix: rename a field", "", 9)] }), "major", "0.39.0"),
+    number: 9,
+    packages: ["@photon-hq/adapter"],
+    repository: REPOSITORY,
+    head,
+  });
+  assert.match(checked, /\*\*0\.40\.0\*\*, a minor release after/);
+  assert.match(checked, /> \[!WARNING\]\n> The level check requires a major release, more than the pull request titles ask for/);
+  assert.match(checked, /The repository's level check can only raise it\.<\/sub>$/);
+  const stable = releaseBump({ from: "v0.39.0", base: "0.39.0", changes: [change("feat!: stable", "Release-As: 1.0.0", 9)] });
+  assert.equal(stable.version, "1.0.0");
+  assert.equal(
+    bumpNotes(stable, REPOSITORY)[2],
+    "A major release after [`v0.39.0`](https://github.com/photon-hq/adapter/releases/tag/v0.39.0). The changes since, with the release each asks for:"
+  );
+  const leaving = versionComment({ bump: stable, number: 9, packages: ["@photon-hq/adapter"], repository: REPOSITORY, head });
+  assert.match(leaving, /^Merging publishes `@photon-hq\/adapter` \*\*1\.0\.0\*\*, a major release after \[`v0\.39\.0`\]\([^)]+\)\.$/m);
+});
+
+test("a release only the level check asks for is described without a list of changes", () => {
+  const head = "c".repeat(40);
+  const comment = (bump) => versionComment({ bump, number: 9, packages: ["@photon-hq/adapter"], repository: REPOSITORY, head });
+  const patch = requireLevel(releaseBump({ from: "v1.4.2", base: "1.4.2", changes: [] }), "patch", "1.4.2");
+  assert.deepEqual(bumpNotes(patch, REPOSITORY), [
+    "### Version `1.4.3`",
+    "",
+    "A patch release after [`v1.4.2`](https://github.com/photon-hq/adapter/releases/tag/v1.4.2).",
+    "",
+    "> [!WARNING]",
+    "> The level check requires a patch release, more than the pull request titles ask for",
+  ]);
+  const body = comment(patch);
+  assert.match(body, /^This pull request changes nothing that counts toward the version\. Merging it still publishes `@photon-hq\/adapter` \*\*1\.4\.3\*\*, a patch release after \[`v1\.4\.2`\]\([^)]+\)\.$/m);
+  assert.doesNotMatch(body, /earlier/);
+  assert.match(body, /> The level check requires a patch release, more than the pull request titles ask for/);
+  const minor = requireLevel(releaseBump({ from: "v0.39.0", base: "0.39.0", changes: [] }), "major", "0.39.0");
+  assert.equal(
+    bumpNotes(minor, REPOSITORY)[2],
+    "A minor release after [`v0.39.0`](https://github.com/photon-hq/adapter/releases/tag/v0.39.0): below 1.0.0, a major change raises the minor version."
+  );
+  assert.match(comment(minor), /\*\*0\.40\.0\*\*, a minor release after \[`v0\.39\.0`\]\([^)]+\): below 1\.0\.0, a major change raises the minor version\.$/m);
 });
 
 test("a package's source is the newest commit that touches the build's paths", () => {

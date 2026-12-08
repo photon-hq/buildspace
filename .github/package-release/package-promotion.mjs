@@ -9,6 +9,7 @@ import {
   STABLE, verifyManifest,
 } from "./package-artifacts.mjs";
 import { changesSince, tagCommit } from "./package-publish.mjs";
+import { releaseLevel } from "./release-version.mjs";
 
 const IMAGE_TAG = /^(?:main|hotfix-[a-f0-9]{40})-([a-f0-9]{40})$/;
 const RELEASE_TAG = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -90,9 +91,10 @@ export function releasedCrates({ repository, latest, run = exec }) {
 
 /**
  * A crate keeps its version only while its contents are unchanged, and
- * otherwise moves forward by at least the level of the build's bump. Cargo
- * reads a crate's version from its source at the release tag, so the version
- * is the one in Cargo.toml; the bump only says how far it must move.
+ * otherwise moves forward by at least the level of the build's bump, a major
+ * change raising the minor of a crate below 1.0.0. Cargo reads a crate's
+ * version from its source at the release tag, so the version is the one in
+ * Cargo.toml; the bump only says how far it must move.
  */
 export async function crateVersionFindings(manifest, directory, released) {
   const level = [undefined, "none"].includes(manifest.bump?.level) ? "patch" : manifest.bump.level;
@@ -100,7 +102,7 @@ export async function crateVersionFindings(manifest, directory, released) {
   for (const crate of manifest.crates) {
     const previous = await released(crate.name);
     if (!previous || previous.digest === readCrate(join(directory, crate.file)).digest) continue;
-    const lowest = semver.inc(previous.version, level);
+    const lowest = semver.inc(previous.version, releaseLevel(previous.version, level));
     if (previous.version === crate.version)
       findings.push(`${crate.name} ${crate.version} is already released in ${previous.tag} with other contents; set its Cargo.toml version to at least ${lowest} and stage again`);
     else if (!semver.gt(crate.version, previous.version))

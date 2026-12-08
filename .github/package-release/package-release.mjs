@@ -6,7 +6,7 @@ import semver from "semver";
 import { cached, collect, GITHUB_PACKAGES, registryMetadata, releasedAsPacked, releaseNames, reportedPackages, stampSource } from "./package-artifacts.mjs";
 import { crateVersionFindings, releasedCrates, resolveCandidate } from "./package-promotion.mjs";
 import { crateTable, packageTable, publish, pullRequestMoved, releaseNotes, upsertComment, waitForCi } from "./package-publish.mjs";
-import { bumpNotes, releaseBump, releaseChanges, sourceCommit, versionComment } from "./release-version.mjs";
+import { bumpNotes, releaseBump, releaseChanges, requireLevel, sourceCommit, tagVersion, versionComment } from "./release-version.mjs";
 
 export {
   sha256,
@@ -92,6 +92,7 @@ async function main() {
       "tag-prefix": { type: "string", default: "" },
       "production-tag-prefix": { type: "string", default: "" },
       registry: { type: "string", default: GITHUB_PACKAGES },
+      "required-level": { type: "string", default: "" },
       "timeout-minutes": { type: "string", default: "20" },
       version: { type: "string", default: "" },
       workflow: { type: "string" },
@@ -101,6 +102,15 @@ async function main() {
   const repository = env.GITHUB_REPOSITORY;
   const runUrl = `${env.GITHUB_SERVER_URL}/${repository}/actions/runs/${env.GITHUB_RUN_ID}/attempts/${env.GITHUB_RUN_ATTEMPT}`;
   const crates = values.crates?.split(/\s+/).filter(Boolean);
+  // The version job's bump, raised to the level the build's level-check
+  // script reported. The build ran repository code, so every job that uses
+  // the level checks it and applies it to the version job's bump itself.
+  const levelled = (bump) => {
+    const required = values["required-level"].trim();
+    if (!required) return bump;
+    const { productionTagPrefix: prefix } = releaseNames({ repository, productionTagPrefix: values["production-tag-prefix"] });
+    return requireLevel(bump, required, bump.from == null ? undefined : tagVersion(bump.from, prefix));
+  };
   switch (positionals[0]) {
     case "wait-ci":
       await waitForCi({
@@ -127,6 +137,16 @@ async function main() {
       });
       return;
     }
+    case "require-level": {
+      const computed = JSON.parse(values.bump);
+      const bump = levelled(computed);
+      for (const warning of bump.warnings.slice(computed.warnings.length)) console.log(`::warning::${warning}`);
+      if (bump.version !== computed.version) await summarize(bumpNotes(bump, repository).join("\n"));
+      else if (bump.required)
+        await summarize(`The level check requires ${bump.required === "none" ? "no" : `a ${bump.required}`} release; the version stays \`${bump.version}\`.`);
+      await outputs({ version: bump.version, bump: JSON.stringify(bump), "required-level": bump.required ?? "" });
+      return;
+    }
     case "stamp": {
       const kept = await releasedAsPacked({
         bump: JSON.parse(values.bump),
@@ -144,7 +164,7 @@ async function main() {
       if (!pull?.number) throw new Error("Only a pull request run comments its version");
       const names = releaseNames({ repository, packageInput: values.package, packageSelection: values["package-selection"], registryUrl: values.registry });
       const body = versionComment({
-        bump: JSON.parse(values.bump),
+        bump: levelled(JSON.parse(values.bump)),
         number: pull.number,
         packages: reportedPackages(values.packages, names),
         repository,
@@ -230,7 +250,7 @@ async function main() {
         crates,
         runId: env.GITHUB_RUN_ID,
         runAttempt: env.GITHUB_RUN_ATTEMPT,
-        bump: values.bump && JSON.parse(values.bump),
+        bump: values.bump && levelled(JSON.parse(values.bump)),
       });
       await summarize(values["dry-run"] ? `Verified the local ${values.channel} publish plan; nothing published.` : `Published ${values.channel} release [\`${tag}\`](${env.GITHUB_SERVER_URL}/${repository}/releases/tag/${tag}).`);
       return;
@@ -283,7 +303,7 @@ async function main() {
       return;
     }
     default:
-      throw new Error("Usage: package-release.mjs wait-ci|version|stamp|collect|publish|resolve|comment [options]");
+      throw new Error("Usage: package-release.mjs wait-ci|version|require-level|stamp|collect|publish|resolve|comment [options]");
   }
 }
 
