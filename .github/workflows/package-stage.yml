@@ -75,6 +75,10 @@ on:
         description: Verify and pack only; the only mode allowed outside main
         default: false
         type: boolean
+      announce-version:
+        description: Comment on each pull request with the version its merge publishes, for a caller whose promote call sets merge-approves; the call must grant pull-requests write
+        default: false
+        type: boolean
     secrets:
       APP_ID:
         required: false
@@ -89,9 +93,9 @@ on:
       production-version:
         value: ${{ jobs.build.outputs.production-version }}
 
-permissions:
-  contents: read
-
+# Every job declares its permissions but comment-version, which takes the
+# call's: requesting pull-requests: write there would fail every caller that
+# does not grant it.
 jobs:
   # Never runs the caller's code: computes the build's version from the pull
   # requests merged since the latest production release.
@@ -105,6 +109,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       bump: ${{ steps.version.outputs.bump }}
+      source-commit: ${{ steps.version.outputs.source-commit }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -170,6 +175,7 @@ jobs:
     outputs:
       staging-version: ${{ steps.collect.outputs.staging-version }}
       production-version: ${{ steps.collect.outputs.production-version }}
+      packages: ${{ steps.collect.outputs.packages }}
     env:
       GH_TOKEN: ${{ github.token }}
       NODE_AUTH_TOKEN: ${{ github.token }}
@@ -244,6 +250,19 @@ jobs:
               exit 1
             fi
           done
+      # npm records both when it publishes a Git checkout; a packed .tgz has
+      # neither. The commit is the newest to touch paths, so a build whose
+      # paths did not change packs the same bytes as the build released before.
+      # A package whose packed files already are its release, such as one
+      # released before this, is left as packed.
+      - name: Record the source commit and repository in every package
+        if: inputs.registry != 'https://registry.npmjs.org'
+        env:
+          SOURCE_COMMIT: ${{ needs.version.outputs.source-commit }}
+          BUMP: ${{ needs.version.outputs.bump }}
+        run: |
+          node "$RELEASE_TOOLS/package-release.mjs" stamp --git-head "$SOURCE_COMMIT" --bump "$BUMP" \
+            --staging "$RUNNER_TEMP/pack/staging" --production "$RUNNER_TEMP/pack/production"
       - name: Collect
         id: collect
         env:
@@ -268,6 +287,36 @@ jobs:
           path: ${{ runner.temp }}/package-release/
           if-no-files-found: error
           retention-days: 7
+
+  # Never runs the caller's code: tells a pull request what merging it publishes.
+  # The build job ran that code, so the package names it reports are checked
+  # against the inputs. A caller that does not grant pull-requests: write gets
+  # a warning instead.
+  comment-version:
+    needs: [version, build]
+    if: github.event_name == 'pull_request' && inputs.announce-version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # One comment per pull request and package: its runs queue, and a run
+    # whose pull request moved on since it started leaves it to the newer run.
+    concurrency:
+      group: package-version-${{ github.repository }}-${{ github.event.pull_request.number }}-${{ inputs.package }}
+      queue: max
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - *fetch-release-tools
+      - name: Comment what merging publishes
+        continue-on-error: true
+        env:
+          BUMP: ${{ needs.version.outputs.bump }}
+          PACKAGE: ${{ inputs.package }}
+          PACKAGE_SELECTION: ${{ inputs.package-selection }}
+          REGISTRY: ${{ inputs.registry }}
+          PACKAGES: ${{ needs.build.outputs.packages }}
+        run: |
+          node "$RELEASE_TOOLS/package-release.mjs" comment --bump "$BUMP" --package "$PACKAGE" \
+            --package-selection "$PACKAGE_SELECTION" --registry "$REGISTRY" --packages "$PACKAGES"
 
   # Never runs the caller's code: it attests and publishes the build job's files.
   publish:

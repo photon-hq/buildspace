@@ -234,10 +234,11 @@ export function stagedBuild({ repository, names, sourceSha, run = exec }) {
 
 /**
  * Promotion waits for people: the environment must exist and require a
- * reviewer, unless a trusted actor's own dispatch is the approval.
+ * reviewer, unless a trusted actor's own dispatch, or the reviewed merge to
+ * main that started the run, is the approval.
  */
-export function requireReviewers({ repository, environment, approvedBy = "", run = exec }) {
-  if (approvedBy) return;
+export function requireReviewers({ repository, environment, approvedBy = "", merged = false, run = exec }) {
+  if (approvedBy || merged) return;
   let rules;
   try {
     rules = JSON.parse(run("gh", ["api", `repos/${repository}/environments/${environment}`])).protection_rules ?? [];
@@ -264,6 +265,7 @@ export async function resolveCandidate({
   version: requested,
   imageTag = "",
   approvedBy = "",
+  merged = false,
   environment,
   signerWorkflow,
   output,
@@ -275,7 +277,7 @@ export async function resolveCandidate({
   if (imageTag && requested) throw new Error("Supply a staging version or an image tag, not both");
   if (imageTag && !sourceSha) throw new Error("Invalid immutable image tag");
   if (sourceSha && !imageTag.startsWith("main-")) return { pending: false };
-  requireReviewers({ repository, environment, approvedBy, run });
+  requireReviewers({ repository, environment, approvedBy, merged, run });
   const lookup = cached(registry ?? registryMetadata(names.registryUrl));
   const version =
     requested ||

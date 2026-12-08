@@ -364,3 +364,34 @@ export async function publish({
     run("npm", ["dist-tag", "rm", name, candidate, target]);
   return { manifest, tag };
 }
+
+/**
+ * Keep one comment on a pull request, found by its key: create or update it
+ * with `body`, or delete it when `body` is null.
+ */
+export function upsertComment({ repository, number, key, body, run = exec }) {
+  if (/[\r\n]|<!--|-->/.test(key)) throw new Error("A comment key cannot hold line breaks or HTML comment delimiters");
+  const marker = `<!-- comment-key: ${key} -->`;
+  const pages = JSON.parse(run("gh", ["api", "--paginate", "--slurp", `repos/${repository}/issues/${number}/comments?per_page=100`]));
+  // Only a bot's comment that opens with the marker: a person quoting it keeps the marker.
+  const existing = pages.flat().find((comment) => comment.user?.type === "Bot" && comment.body?.startsWith(`${marker}\n`));
+  if (body === null) {
+    if (existing) run("gh", ["api", "--method", "DELETE", `repos/${repository}/issues/comments/${existing.id}`]);
+    return existing ? "deleted" : "absent";
+  }
+  const text = `${marker}\n${body}`;
+  if (existing?.body === text) return "unchanged";
+  if (existing) run("gh", ["api", "--method", "PATCH", `repos/${repository}/issues/comments/${existing.id}`, "-f", `body=${text}`]);
+  else run("gh", ["api", "--method", "POST", `repos/${repository}/issues/${number}/comments`, "-f", `body=${text}`]);
+  return existing ? "updated" : "created";
+}
+
+/**
+ * Whether a pull request moved on from `pull`, the copy its run started from:
+ * a push, or an edited title or description, which can change the version.
+ * Its newer run then reports instead.
+ */
+export function pullRequestMoved({ repository, pull, run = exec }) {
+  const current = JSON.parse(run("gh", ["api", `repos/${repository}/pulls/${pull.number}`]));
+  return current.head?.sha !== pull.head?.sha || current.title !== pull.title || (current.body ?? "") !== (pull.body ?? "");
+}

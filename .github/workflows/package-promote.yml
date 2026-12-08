@@ -43,6 +43,10 @@ on:
         description: Actor whose workflow_dispatch is itself the approval, such as the GitHub App a release controller dispatches with; its runs publish without the environment
         default: ''
         type: string
+      merge-approves:
+        description: Publish a run started by a push to main without the environment, the reviewed merge being the approval, as a caller that promotes right after staging does; any other run still waits for the environment's reviewers
+        default: false
+        type: boolean
       downstream:
         description: Space-separated repositories of the same owner to notify after publishing
         default: ''
@@ -105,13 +109,14 @@ jobs:
           REGISTRY: ${{ inputs.registry }}
           ENVIRONMENT: ${{ inputs.environment }}
           APPROVED_BY: ${{ github.event_name == 'workflow_dispatch' && inputs.trusted-actor != '' && github.actor == inputs.trusted-actor && github.triggering_actor == inputs.trusted-actor && github.triggering_actor || '' }}
+          MERGED: ${{ inputs.merge-approves && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           SIGNER_WORKFLOW: ${{ job.workflow_repository }}/.github/workflows/package-stage.yml
         run: |
           node "$RELEASE_TOOLS/package-release.mjs" resolve \
             --version "$STAGING_VERSION" --image-tag "$IMAGE_TAG" \
             --package "$PACKAGE" --package-selection "$PACKAGE_SELECTION" --tag-prefix "$TAG_PREFIX" \
             --production-tag-prefix "$PRODUCTION_TAG_PREFIX" --registry "$REGISTRY" \
-            --environment "$ENVIRONMENT" --approved-by "$APPROVED_BY" \
+            --environment "$ENVIRONMENT" --approved-by "$APPROVED_BY" --merged "$MERGED" \
             --signer-workflow "$SIGNER_WORKFLOW" \
             --output "$RUNNER_TEMP/package-release"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -125,13 +130,14 @@ jobs:
   # Waits for the environment's reviewers, then publishes the verified files.
   # A build that is already released needs neither, and the trusted actor's
   # dispatch is the approval: an empty environment is no environment. It must
-  # have both dispatched the run and started this attempt.
+  # have both dispatched the run and started this attempt. With merge-approves,
+  # a push to main is the approval: the merge was reviewed.
   publish:
     needs: resolve
     if: needs.resolve.outputs.pending == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    environment: ${{ !(github.event_name == 'workflow_dispatch' && inputs.trusted-actor != '' && github.actor == inputs.trusted-actor && github.triggering_actor == inputs.trusted-actor) && inputs.environment || '' }}
+    environment: ${{ !(github.event_name == 'workflow_dispatch' && inputs.trusted-actor != '' && github.actor == inputs.trusted-actor && github.triggering_actor == inputs.trusted-actor || inputs.merge-approves && github.event_name == 'push' && github.ref == 'refs/heads/main') && inputs.environment || '' }}
     concurrency:
       group: package-production-${{ github.repository }}
       cancel-in-progress: false

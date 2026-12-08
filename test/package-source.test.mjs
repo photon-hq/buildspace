@@ -1,0 +1,263 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, test } from "node:test";
+import { gzipSync } from "node:zlib";
+import {
+  integrity,
+  pullRequestMoved,
+  readArchive,
+  readTarballManifest,
+  releasedAsPacked,
+  releaseNames,
+  replaceInArchive,
+  reportedPackages,
+  requireReviewers,
+  stampSource,
+  upsertComment,
+} from "../.github/package-release/package-release.mjs";
+
+const REPOSITORY = "photon-hq/adapter";
+const HEAD = "b".repeat(40);
+let root;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "package-source-"));
+});
+afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+/** A packed package as npm lays it out, with fixed times so packing twice gives the same bytes. */
+function pack(directory, manifest, { format = "gnu", extra = {} } = {}) {
+  const source = mkdtempSync(join(root, "source-"));
+  const files = { "package/package.json": JSON.stringify(manifest), "package/index.js": "export {};\n", ...extra };
+  for (const [path, contents] of Object.entries(files)) {
+    mkdirSync(join(source, path, ".."), { recursive: true });
+    writeFileSync(join(source, path), contents);
+  }
+  mkdirSync(directory, { recursive: true });
+  const file = join(directory, `${manifest.name.replace(/^@/, "").replace("/", "-")}-${manifest.version}.tgz`);
+  execFileSync("tar", [`--format=${format}`, "--mtime=1985-10-26 08:15:00", "--owner=0", "--group=0", "--sort=name", "-czf", file, "-C", source, "package"]);
+  return file;
+}
+
+test("stamping records the source commit and repository and keeps every other file", async () => {
+  const long = `package/${"deep/".repeat(25)}index.d.ts`;
+  const file = pack(join(root, "pack"), { name: "@photon-hq/adapter", version: "1.2.0", main: "index.js" }, { extra: { [long]: "export {};\n" } });
+  const before = readArchive(file);
+  const listing = () => execFileSync("tar", ["-tzf", file], { encoding: "utf8" });
+  const listed = listing();
+  await stampSource({ directory: join(root, "pack"), gitHead: HEAD, repository: REPOSITORY });
+  const after = readArchive(file);
+  assert.deepEqual([...after.keys()], [...before.keys()]);
+  for (const [path, contents] of before)
+    if (path !== "package/package.json") assert.deepEqual(after.get(path), contents, path);
+  assert.deepEqual(readTarballManifest(file), {
+    name: "@photon-hq/adapter",
+    version: "1.2.0",
+    main: "index.js",
+    repository: { type: "git", url: "git+https://github.com/photon-hq/adapter.git" },
+    gitHead: HEAD,
+  });
+  assert.equal(listing(), listed);
+});
+
+test("stamping the same pack twice gives the same bytes", async () => {
+  const manifest = { name: "@photon-hq/adapter", version: "1.2.0" };
+  const first = pack(join(root, "one"), manifest);
+  copyFileSync(first, join(root, "copy.tgz"));
+  mkdirSync(join(root, "two"));
+  copyFileSync(join(root, "copy.tgz"), join(root, "two", "adapter.tgz"));
+  await stampSource({ directory: join(root, "one"), gitHead: HEAD, repository: REPOSITORY });
+  await stampSource({ directory: join(root, "two"), gitHead: HEAD, repository: REPOSITORY });
+  assert.deepEqual(readFileSync(first), readFileSync(join(root, "two", "adapter.tgz")));
+});
+
+test("stamping keeps a directory declared for this repository and replaces another repository", async (t) => {
+  const stamped = async (repository) => {
+    const directory = mkdtempSync(join(root, "pack-"));
+    const file = pack(directory, { name: "@photon-hq/adapter", version: "1.2.0", repository });
+    const logs = [];
+    await stampSource({ directory, gitHead: HEAD, repository: REPOSITORY, log: (line) => logs.push(line) });
+    return { repository: readTarballManifest(file).repository, logs };
+  };
+  const ours = { type: "git", url: "git+https://github.com/photon-hq/adapter.git" };
+  const cases = {
+    "an https URL with a directory": [{ type: "git", url: "https://github.com/Photon-HQ/adapter", directory: "packages/adapter" }, { ...ours, directory: "packages/adapter" }],
+    "an ssh URL": [{ url: "git@github.com:photon-hq/adapter.git" }, ours],
+    "the shorthand": ["photon-hq/adapter", ours],
+    "a github: shorthand": ["github:photon-hq/adapter", ours],
+  };
+  for (const [name, [declared, expected]] of Object.entries(cases))
+    await t.test(name, async () => {
+      const { repository, logs } = await stamped(declared);
+      assert.deepEqual(repository, expected);
+      assert.deepEqual(logs, []);
+    });
+  await t.test("another repository", async () => {
+    const { repository, logs } = await stamped({ type: "git", url: "https://github.com/photon-hq/template.git", directory: "packages/x" });
+    assert.deepEqual(repository, ours);
+    assert.match(logs.join("\n"), /::warning::@photon-hq\/adapter declares repository https:\/\/github\.com\/photon-hq\/template\.git, but it is built from photon-hq\/adapter/);
+  });
+});
+
+test("a build that releases no new version leaves a package as packed when its files are the release", async () => {
+  const directory = join(root, "pack");
+  const adapter = pack(directory, { name: "@photon-hq/adapter", version: "1.1.0" });
+  pack(directory, { name: "@photon-hq/adapter-core", version: "1.1.0" });
+  const registry = {
+    // Released as packed; npm recorded the commit it was published from in the registry alone.
+    "@photon-hq/adapter": { versions: { "1.1.0": { gitHead: HEAD, dist: { integrity: integrity(readFileSync(adapter)) } } } },
+    // Released stamped: its packed files are not the release until they are stamped.
+    "@photon-hq/adapter-core": { versions: { "1.1.0": { gitHead: HEAD, dist: { integrity: "sha512-stamped" } } } },
+  };
+  const lookup = async (name) => registry[name];
+  const unchanged = { version: "1.1.0", from: "v1.1.0", level: "none", total: 0, changes: [], warnings: [] };
+  const kept = await releasedAsPacked({ bump: unchanged, directory, lookup });
+  assert.deepEqual([...kept], ["@photon-hq/adapter"]);
+  assert.deepEqual([...(await releasedAsPacked({ bump: { ...unchanged, version: "1.1.1", level: "patch" }, directory, lookup }))], []);
+  assert.deepEqual([...(await releasedAsPacked({ bump: { ...unchanged, from: null }, directory, lookup: () => assert.fail("no lookup") }))], []);
+
+  const before = readFileSync(adapter);
+  await stampSource({ directory, gitHead: HEAD, repository: REPOSITORY, kept });
+  assert.deepEqual(readFileSync(adapter), before);
+  assert.equal(readTarballManifest(join(directory, "photon-hq-adapter-core-1.1.0.tgz")).gitHead, HEAD);
+});
+
+test("an archive's file is replaced under ustar, GNU and PAX names", () => {
+  const long = `package/${"nested/".repeat(20)}package.json`;
+  // No ustar prefix can split it, so the PAX format names it in an extended header.
+  const unsplittable = `package/${"a".repeat(120)}.json`;
+  for (const format of ["ustar", "gnu", "posix"]) {
+    const extra = { [long]: "{}", ...(format === "posix" && { [unsplittable]: "{}" }) };
+    const file = pack(join(root, format), { name: "@photon-hq/adapter", version: "1.2.0" }, { format, extra });
+    for (const path of Object.keys(extra)) {
+      const contents = Buffer.from("x".repeat(700));
+      const replaced = join(root, `${format}.tgz`);
+      writeFileSync(replaced, replaceInArchive(readFileSync(file), path, contents));
+      const files = readArchive(replaced);
+      assert.deepEqual(files.get(path), contents, `${format} ${path}`);
+      assert.deepEqual(files.get("package/package.json"), readArchive(file).get("package/package.json"), format);
+      assert.equal(execFileSync("tar", ["-xOzf", replaced, path], { encoding: "utf8" }), contents.toString(), `${format} ${path}`);
+    }
+  }
+  assert.throws(() => replaceInArchive(readFileSync(join(root, "gnu", "photon-hq-adapter-1.2.0.tgz")), "package/missing.json", Buffer.from("{}")), /The archive has no package\/missing\.json/);
+});
+
+/** A tar entry as ustar lays it out: its header block, then its body padded to whole blocks. */
+function entry(name, body, type = "0") {
+  const header = Buffer.alloc(512);
+  header.write(name, 0, 100, "latin1");
+  for (const [offset, value] of [[100, "0000644"], [108, "0000000"], [116, "0000000"], [124, body.length.toString(8).padStart(11, "0")], [136, "00000000000"]])
+    header.write(`${value}\0`, offset, "latin1");
+  header.write(type, 156, "latin1");
+  header.write("ustar\u000000", 257, "latin1");
+  header.fill(" ", 148, 156);
+  header.write(`${header.reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, "0")}\0 `, 148, "latin1");
+  return Buffer.concat([header, body, Buffer.alloc((512 - (body.length % 512)) % 512)]);
+}
+
+/** A PAX extended header's records, each prefixed with its own length. */
+function pax(records) {
+  return Buffer.from(Object.entries(records).map(([key, value]) => {
+    const record = ` ${key}=${value}\n`;
+    let length = record.length + 1;
+    while (`${length}${record}`.length !== length) length += 1;
+    return `${length}${record}`;
+  }).join(""));
+}
+
+const tgz = (...entries) => gzipSync(Buffer.concat([...entries, Buffer.alloc(1024)]));
+
+test("an archive that holds the file twice, or sizes it in an extended header, is not changed", () => {
+  const manifest = Buffer.from('{"name":"adapter"}');
+  const twice = tgz(entry("package/package.json", manifest), entry("package/package.json", Buffer.from("{}")));
+  writeFileSync(join(root, "twice.tgz"), twice);
+  assert.throws(() => replaceInArchive(twice, "package/package.json", Buffer.from("{}")), /The archive holds package\/package\.json more than once/);
+  assert.throws(() => readArchive(join(root, "twice.tgz")), /holds package\/package\.json more than once/);
+
+  for (const header of [entry("PaxHeaders/package.json", pax({ size: manifest.length }), "x"), entry("pax_global_header", pax({ size: manifest.length }), "g")]) {
+    const sized = tgz(header, entry("package/package.json", manifest));
+    writeFileSync(join(root, "sized.tgz"), sized);
+    assert.deepEqual(readArchive(join(root, "sized.tgz")).get("package/package.json"), manifest);
+    assert.throws(() => replaceInArchive(sized, "package/package.json", Buffer.from("{}")), /has its size in an extended header/);
+  }
+
+  const renamed = tgz(entry("PaxHeaders/file", pax({ path: "package/renamed.json" }), "x"), entry("package/file", manifest));
+  writeFileSync(join(root, "renamed.tgz"), replaceInArchive(renamed, "package/renamed.json", Buffer.from("{}")));
+  assert.deepEqual([...readArchive(join(root, "renamed.tgz"))], [["package/renamed.json", Buffer.from("{}")]]);
+});
+
+test("stamping needs an exact source commit", async () => {
+  pack(join(root, "pack"), { name: "@photon-hq/adapter", version: "1.2.0" });
+  await assert.rejects(stampSource({ directory: join(root, "pack"), gitHead: "main", repository: REPOSITORY }), /An exact source commit is required/);
+});
+
+/** GitHub's comments on one pull request, as `gh api` serves and changes them. */
+function comments(existing = []) {
+  const calls = [];
+  const run = (command, args) => {
+    assert.equal(command, "gh");
+    calls.push(args);
+    if (args.includes("--paginate")) return JSON.stringify([existing.slice(0, 1), existing.slice(1)]);
+    return "{}";
+  };
+  return { calls, run };
+}
+
+test("a pull request keeps one version comment, found by its key", () => {
+  const key = "package-version:@photon-hq/adapter";
+  const marker = `<!-- comment-key: ${key} -->`;
+  const bot = { type: "Bot" };
+  // A person quoting the comment keeps its marker; only the bot's own comment is the one to keep.
+  const quoted = { id: 3, user: { type: "User" }, body: `> ${marker}\n> Merging publishes 1.1.1` };
+  const create = comments([{ id: 1, user: bot, body: "unrelated" }, quoted]);
+  assert.equal(upsertComment({ repository: REPOSITORY, number: 8, key, body: "Merging publishes 1.2.0", run: create.run }), "created");
+  assert.deepEqual(create.calls.at(-1), ["api", "--method", "POST", "repos/photon-hq/adapter/issues/8/comments", "-f", `body=${marker}\nMerging publishes 1.2.0`]);
+
+  const existing = [{ id: 1, user: bot, body: "unrelated" }, quoted, { id: 2, user: bot, body: `${marker}\nMerging publishes 1.1.1` }];
+  const update = comments(existing);
+  assert.equal(upsertComment({ repository: REPOSITORY, number: 8, key, body: "Merging publishes 1.2.0", run: update.run }), "updated");
+  assert.deepEqual(update.calls.at(-1).slice(0, 4), ["api", "--method", "PATCH", "repos/photon-hq/adapter/issues/comments/2"]);
+
+  const same = comments(existing);
+  assert.equal(upsertComment({ repository: REPOSITORY, number: 8, key, body: "Merging publishes 1.1.1", run: same.run }), "unchanged");
+  assert.equal(same.calls.length, 1);
+
+  const remove = comments(existing);
+  assert.equal(upsertComment({ repository: REPOSITORY, number: 8, key, body: null, run: remove.run }), "deleted");
+  assert.deepEqual(remove.calls.at(-1), ["api", "--method", "DELETE", "repos/photon-hq/adapter/issues/comments/2"]);
+  assert.equal(upsertComment({ repository: REPOSITORY, number: 8, key, body: null, run: comments([quoted]).run }), "absent");
+
+  assert.throws(() => upsertComment({ repository: REPOSITORY, number: 8, key: "a-->b", body: "x", run: comments().run }), /comment key/);
+});
+
+test("a run comments only while its pull request is as it started", () => {
+  const pull = { number: 8, title: "feat: add a field", body: null, head: { sha: HEAD } };
+  const moved = (current) => pullRequestMoved({ repository: REPOSITORY, pull, run: (command, args) => {
+    assert.deepEqual([command, ...args], ["gh", "api", "repos/photon-hq/adapter/pulls/8"]);
+    return JSON.stringify({ ...pull, body: "", ...current });
+  } });
+  assert.equal(moved({}), false);
+  assert.equal(moved({ head: { sha: "c".repeat(40) } }), true);
+  assert.equal(moved({ title: "fix: add a field" }), true);
+  assert.equal(moved({ body: "Release-As: 2.0.0" }), true);
+});
+
+test("the packages a build job reports are this release's", () => {
+  const names = releaseNames({ repository: REPOSITORY });
+  assert.deepEqual(reportedPackages("@photon-hq/adapter @photon-hq/adapter-core @photon-hq/adapter", names), ["@photon-hq/adapter", "@photon-hq/adapter-core"]);
+  assert.throws(() => reportedPackages("@photon-hq/adapter @other/adapter", names), /@other\/adapter is not a package of this release/);
+  assert.throws(() => reportedPackages("@photon-hq/adapter [x](https://example.com)", names), /is not a package of this release/);
+  assert.throws(() => reportedPackages("@photon-hq/adapter-core", names), /The build reported no @photon-hq\/adapter/);
+  assert.throws(() => reportedPackages("", names), /The build reported no @photon-hq\/adapter/);
+});
+
+test("a reviewed merge to main is the approval, as a trusted dispatch is", () => {
+  const unprotected = () => JSON.stringify({ protection_rules: [] });
+  assert.throws(() => requireReviewers({ repository: REPOSITORY, environment: "production", run: unprotected }), /must exist and require a reviewer/);
+  const untouched = () => assert.fail("no environment lookup");
+  requireReviewers({ repository: REPOSITORY, environment: "production", merged: true, run: untouched });
+  requireReviewers({ repository: REPOSITORY, environment: "production", approvedBy: "release-controller[bot]", run: untouched });
+});

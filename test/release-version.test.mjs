@@ -11,6 +11,8 @@ import {
   nextVersion,
   releaseBump,
   releaseChanges,
+  sourceCommit,
+  versionComment,
 } from "../.github/package-release/release-version.mjs";
 
 const REPOSITORY = "photon-hq/adapter";
@@ -250,4 +252,59 @@ test("a bump's notes name a first release, an unchanged line, and every warning"
     "> [!WARNING]",
     '> ffffffffffff "Add retry" is not a Conventional Commit; it counts as a patch',
   ]);
+});
+
+test("a package's source is the newest commit that touches the build's paths", () => {
+  const directory = join(root, "repository");
+  mkdirSync(directory);
+  const git = (...args) => execFileSync("git", ["-C", directory, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { encoding: "utf8" }).trim();
+  const commit = (path, message) => {
+    mkdirSync(join(directory, path, ".."), { recursive: true });
+    writeFileSync(join(directory, path), `${message}\n`);
+    git("add", ".");
+    git("commit", "-qm", message);
+    return git("rev-parse", "HEAD");
+  };
+  git("init", "-q", "-b", "main");
+  const feature = commit("pkg/index.js", "feat: start");
+  const service = commit("service/main.js", "fix: the service");
+  assert.equal(sourceCommit({ head: service, paths: ["pkg"], directory }), feature);
+  assert.equal(sourceCommit({ head: service, paths: ["pkg", "service"], directory }), service);
+  assert.equal(sourceCommit({ head: service, directory }), service);
+  assert.throws(() => sourceCommit({ head: service, paths: ["missing"], directory }), /No commit at or before/);
+  assert.throws(() => sourceCommit({ head: "main", directory }), /An exact source commit is required/);
+});
+
+test("a pull request is told what merging it publishes", async (t) => {
+  const HEAD = "c".repeat(40);
+  const comment = (bump, number = 8, packages = ["@photon-hq/adapter"]) =>
+    versionComment({ bump, number, packages, repository: REPOSITORY, head: HEAD });
+  const ours = { number: 8, title: "feat: add retry", level: "minor" };
+  const earlier = { number: 7, title: "fix: order", level: "patch" };
+  await t.test("its own change", () => {
+    const body = comment({ version: "1.2.0", from: "v1.1.0", level: "minor", total: 1, changes: [ours], warnings: [] });
+    assert.match(body, /^Merging publishes `@photon-hq\/adapter` \*\*1\.2\.0\*\*, a minor release after \[`v1\.1\.0`\]\(https:\/\/github\.com\/photon-hq\/adapter\/releases\/tag\/v1\.1\.0\)\.$/m);
+    assert.doesNotMatch(body, /earlier/);
+    assert.match(body, /Computed for cccccccccccc\./);
+  });
+  await t.test("with earlier unreleased changes, every package and a warning", () => {
+    const body = comment(
+      { version: "1.2.0", from: "v1.1.0", level: "minor", total: 2, changes: [earlier, ours], warnings: ['#8 "add retry" is not a Conventional Commit; it counts as a patch'] },
+      8,
+      ["@photon-hq/adapter-core", "@photon-hq/adapter"]
+    );
+    assert.match(body, /^Merging publishes `@photon-hq\/adapter-core`, `@photon-hq\/adapter` \*\*1\.2\.0\*\*/);
+    assert.match(body, /It also releases 1 earlier change merged since then\./);
+    assert.match(body, /> \[!WARNING\]\n> #8 "add retry" is not a Conventional Commit; it counts as a patch/);
+  });
+  await t.test("a first release", () => {
+    assert.match(comment({ version: "0.1.0", from: null, level: "minor", total: 1, changes: [ours], warnings: [] }), /\*\*0\.1\.0\*\*, the first release of this line\./);
+  });
+  await t.test("a pull request outside the paths, with earlier changes unreleased", () => {
+    const body = comment({ version: "1.1.1", from: "v1.1.0", level: "patch", total: 1, changes: [earlier], warnings: [] });
+    assert.match(body, /^This pull request changes nothing that counts toward the version\. Merging it still publishes `@photon-hq\/adapter` \*\*1\.1\.1\*\*: 1 earlier change merged since \[`v1\.1\.0`\]/);
+  });
+  await t.test("nothing to publish", () => {
+    assert.equal(comment({ version: "1.1.0", from: "v1.1.0", level: "none", total: 0, changes: [], warnings: [] }), null);
+  });
 });
