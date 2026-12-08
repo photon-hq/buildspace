@@ -143,6 +143,7 @@ function releasedBefore(fake, crates) {
   }));
   fake.state.releases["v1.1.0"] = { prerelease: false, files: [...files, manifest], assets: [] };
   fake.state.tags["v1.1.0"] = "c".repeat(40);
+  fake.state.history = ["c".repeat(40), SHA];
   fake.registry = ((registry) => async (name) => {
     const metadata = await registry(name);
     if (name === "@photon-hq/adapter") metadata["dist-tags"].latest = "1.1.0";

@@ -345,6 +345,11 @@ export async function resolveCandidate({
     published &&= Boolean(existing) && Boolean(latest) && !semver.gt(candidate, latest);
   }
   const latest = (await lookup(names.primary))["dist-tags"].latest;
+  // A build staged before a newer release lacks that release's changes, so its
+  // version, however high, must not be published above it.
+  const release = `${names.productionTagPrefix}${latest}`;
+  if (!published && latest && !followsRelease(run, repository, release, manifest.sourceSha))
+    findings.push(`${manifest.sourceSha.slice(0, 12)} does not follow the latest release ${release}, so it cannot be released after it; promote a build of a newer commit`);
   findings.push(...(await crateVersionFindings(manifest, output, releasedCrates({ repository, latest, run }))));
   for (const { file } of manifest.crates) {
     const crate = readCrate(join(output, file));
@@ -358,6 +363,14 @@ export async function resolveCandidate({
       ? changesSince(run, repository, `${names.productionTagPrefix}${latest}`, manifest.sourceSha)
       : undefined;
   return { manifest, changes, pending: !(published && productionReleaseExists(run, manifest)) };
+}
+
+/** Whether `sourceSha` is the commit a release tag names or comes after it. A release without a tag has no commit to follow. */
+function followsRelease(run, repository, tag, sourceSha) {
+  const commit = tagCommit(run, repository, tag);
+  if (commit === undefined) return true;
+  const { status } = JSON.parse(run("gh", ["api", `repos/${repository}/compare/${commit}...${sourceSha}`]));
+  return ["ahead", "identical"].includes(status);
 }
 
 /**

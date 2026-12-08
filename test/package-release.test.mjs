@@ -332,7 +332,7 @@ test("promotion shows the version a build's changes computed", async () => {
 });
 
 test("promotion lists the changes since the current production release", async () => {
-  const { fake } = await stagedWorld({ world: { tags: { "v1.1.0": "c".repeat(40) } } });
+  const { fake } = await stagedWorld({ world: { tags: { "v1.1.0": "c".repeat(40) }, history: ["c".repeat(40), SHA] } });
   // A build staged before versions were computed lists the commits instead.
   asLegacy();
   fake.registry = ((registry) => async (name) => {
@@ -349,7 +349,7 @@ test("promotion under a production tag prefix leaves the repository's vX.Y.Z tag
   // v1.2.0 and v1.1.0 already name the repository's own releases, on other commits.
   const { manifest, fake } = await stagedWorld({
     names,
-    world: { tags: { "v1.2.0": "b".repeat(40), "v1.1.0": "b".repeat(40), "adapter-v1.1.0": "c".repeat(40) } },
+    world: { tags: { "v1.2.0": "b".repeat(40), "v1.1.0": "b".repeat(40), "adapter-v1.1.0": "c".repeat(40) }, history: ["c".repeat(40), SHA] },
   });
   assert.equal(manifest.productionTag, "adapter-v1.2.0");
   asLegacy();
@@ -389,6 +389,21 @@ test("an image tag promotes the build its main commit carries", async () => {
   assert.deepEqual(resolved, manifest);
   assert.equal(pending, true);
   assert.deepEqual((await resolveWith(fake, { imageTag: `main-${SHA}` })).manifest, manifest);
+});
+
+test("promotion refuses a build that does not follow the latest release", async () => {
+  const world = (tags) => ({ history: HISTORY, latest: { "@photon-hq/adapter": "1.1.0" }, tags });
+  // 1.1.0 was released from a commit after this build's, so 1.2.0 would publish older code above it.
+  const { fake } = await stagedWorld({ world: world({ "v1.1.0": BETWEEN }) });
+  await assert.rejects(
+    resolveWith(fake),
+    new RegExp(`${SHA.slice(0, 12)} does not follow the latest release v1\\.1\\.0, so it cannot be released after it; promote a build of a newer commit`)
+  );
+  // A release from an earlier commit, or one without a tag, leaves the build free to follow it.
+  for (const tags of [{ "v1.1.0": OLDER }, {}]) {
+    const { manifest, fake } = await stagedWorld({ world: world(tags) });
+    assert.deepEqual((await resolveWith(fake)).manifest, manifest);
+  }
 });
 
 test("an image tag is refused when its commit carries no certain build", async (t) => {

@@ -226,6 +226,10 @@ test("a commit that does not follow the latest release is not released after it"
   assert.deepEqual(changes(commits.direct).changes, []);
   assert.equal(changes(commits.rebased[1]).changes.length, 2);
   assert.equal(changes(commits.squash, { number: 2, title: "feat: add retry" }).from, "v1.1.0");
+  // Another ref of the same name does not stand in for the release.
+  execFileSync("git", ["-C", directory, "update-ref", "refs/v1.1.0", commits.squash]);
+  assert.throws(() => changes(commits.squash), /does not follow the latest release v1\.1\.0/);
+  assert.equal(changes(commits.rebased[1]).changes.length, 2);
 });
 
 test("a line without a release reads its whole history, and commits are looked up in pages", () => {
