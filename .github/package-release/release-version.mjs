@@ -62,6 +62,13 @@ export function nextVersion(base, changes) {
   return { version, level, warnings };
 }
 
+/** The version a release tag under a prefix names, such as 1.4.0 for v1.4.0 under `v`. */
+export function tagVersion(tag, prefix) {
+  const version = tag.startsWith(prefix) ? tag.slice(prefix.length) : "";
+  if (!STABLE.test(version)) throw new Error(`${tag} is not a release tag under ${prefix}`);
+  return version;
+}
+
 /** The highest stable release tag under a prefix, such as v1.4.0 for `v`. */
 export function latestReleaseTag(tags, prefix) {
   return tags
@@ -178,7 +185,10 @@ export function releaseBump({ from, base, changes }) {
 /**
  * A bump raised to the level the caller's level-check script `required`,
  * which it records. The script can only raise the version the changes asked
- * for; when it does, a warning says so. `base` is the latest release's version.
+ * for, and a warning says when it does. A higher level that leaves the version
+ * as it is, such as a major below 1.0.0 after a feature, is still the bump's
+ * level, since a changed crate moves by it. `base` is the latest release's
+ * version.
  */
 export function requireLevel(bump, required, base) {
   if (!required) return bump;
@@ -186,9 +196,10 @@ export function requireLevel(bump, required, base) {
     throw new Error(`The level-check script reported "${String(required).slice(0, 40)}"; report none, patch, minor or major`);
   if (!higher(required, bump.level)) return { ...bump, required };
   const raised = base ? semver.inc(base, releaseLevel(base, required)) : bump.version;
+  if (!semver.gt(raised, bump.version)) return { ...bump, level: required, required };
   return {
     ...bump,
-    version: semver.gt(raised, bump.version) ? raised : bump.version,
+    version: raised,
     level: required,
     warnings: [...bump.warnings, `The level check requires a ${required} release, more than the pull request titles ask for`],
     required,
@@ -214,7 +225,7 @@ export function bumpNotes(bump, repository) {
   else if (bump.level === "none") lines.push(`No change since ${release(bump.from)} counts toward a new version.`);
   else {
     const { level, reason } = raisedPart(bump);
-    lines.push(`A ${level} release after ${release(bump.from)}${reason}. The changes since, with the release each asks for:`);
+    lines.push(`A ${level} release after ${release(bump.from)}${reason}.${bump.changes.length ? " The changes since, with the release each asks for:" : ""}`);
   }
   if (bump.changes.length) lines.push("");
   for (const change of bump.changes) {
@@ -241,14 +252,18 @@ export function versionComment({ bump, number, packages, repository, head }) {
   const counted = bump.changes.some((change) => change.number === number);
   const earlier = bump.total - (counted ? 1 : 0);
   const changes = (count) => (count === 1 ? "1 earlier change" : `${count} earlier changes`);
+  const { level, reason } = raisedPart(bump);
+  const after = release ? `a ${level} release after ${release}${reason}` : "the first release of this line";
   const lines = [];
+  // Uncounted and with no earlier change, it publishes only because the level check asked.
   if (!counted && release)
     lines.push(
-      `This pull request changes nothing that counts toward the version. Merging it still publishes ${names} **${bump.version}**: ${changes(earlier)} merged since ${release} ${earlier === 1 ? "is" : "are"} not released yet.`
+      `This pull request changes nothing that counts toward the version. Merging it still publishes ${names} **${bump.version}**${
+        earlier > 0 ? `: ${changes(earlier)} merged since ${release} ${earlier === 1 ? "is" : "are"} not released yet` : `, ${after}`
+      }.`
     );
   else {
-    const { level, reason } = raisedPart(bump);
-    lines.push(`Merging publishes ${names} **${bump.version}**, ${release ? `a ${level} release after ${release}${reason}` : "the first release of this line"}.`);
+    lines.push(`Merging publishes ${names} **${bump.version}**, ${after}.`);
     if (release && earlier > 0) lines.push("", `It also releases ${changes(earlier)} merged since then.`);
   }
   for (const warning of bump.warnings) lines.push("", "> [!WARNING]", `> ${warning}`);

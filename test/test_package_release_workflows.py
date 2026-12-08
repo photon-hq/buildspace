@@ -15,6 +15,9 @@ import yaml
 STAGE = yaml.load(Path('.github/workflows/package-stage.yml').read_text(), Loader=yaml.BaseLoader)
 PROMOTE = yaml.load(Path('.github/workflows/package-promote.yml').read_text(), Loader=yaml.BaseLoader)
 CALLER_SCRIPTS = re.compile(r'inputs\.(pack|verify|install|level-check)\b|cargo ')
+# Later jobs only ask whether the caller set a level check, and never run it:
+# a caller without one gets no level from the build, whatever the build says.
+LEVEL_GATE = "${{ inputs.level-check != '' && needs.build.outputs.required-level || '' }}"
 # GitHub states who dispatched the run and who started this attempt; no input
 # can claim either, and a re-run by or of someone else's run is not trusted.
 TRUSTED_DISPATCH = "github.event_name == 'workflow_dispatch' && inputs.trusted-actor != '' && github.actor == inputs.trusted-actor && github.triggering_actor == inputs.trusted-actor"
@@ -25,6 +28,14 @@ MERGED_PUSH = "inputs.merge-approves && github.event_name == 'push' && github.re
 
 def step(job, name):
     return next(s for s in job['steps'] if s.get('name') == name)
+
+
+def without_level_gate(value):
+    if isinstance(value, dict):
+        return {key: without_level_gate(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [without_level_gate(item) for item in value]
+    return '' if value == LEVEL_GATE else value
 
 
 class WorkflowTests(unittest.TestCase):
@@ -42,7 +53,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(build['if'], "github.ref == 'refs/heads/main' || inputs.dry-run")
         for name, job in STAGE['jobs'].items():
             if name != 'build':
-                self.assertIsNone(CALLER_SCRIPTS.search(yaml.dump(job)), name)
+                self.assertIsNone(CALLER_SCRIPTS.search(yaml.dump(without_level_gate(job))), name)
+        self.assertEqual(json.dumps(STAGE).count(LEVEL_GATE), 2)
 
     def test_the_install_token_reaches_only_the_install_script(self):
         self.assertEqual(STAGE['on']['workflow_call']['secrets']['INSTALL_TOKEN']['required'], 'false')
@@ -112,9 +124,9 @@ class WorkflowTests(unittest.TestCase):
         # The publish job takes the bump from the read-only job and applies the build's level itself.
         publish = step(STAGE['jobs']['publish'], 'Publish the staging build and attach its candidates')
         self.assertEqual(publish['env']['BUMP'], '${{ needs.version.outputs.bump }}')
-        self.assertEqual(publish['env']['REQUIRED_LEVEL'], '${{ needs.build.outputs.required-level }}')
+        self.assertEqual(publish['env']['REQUIRED_LEVEL'], LEVEL_GATE)
         self.assertIn('--bump "$BUMP"', publish['run'])
-        self.assertIn('--required-level "$REQUIRED_LEVEL"', publish['run'])
+        self.assertIn('--required-level="$REQUIRED_LEVEL"', publish['run'])
         self.assertEqual(build['outputs']['required-level'], '${{ steps.level.outputs.required-level }}')
 
     def test_the_level_check_runs_after_verification_and_before_the_packs(self):
@@ -147,14 +159,22 @@ class WorkflowTests(unittest.TestCase):
                 return result, [json.loads(line) for line in calls.read_text().splitlines()]
 
             def requested(arguments):
-                return arguments[arguments.index('--required-level') + 1]
+                return next(a for a in arguments if a.startswith('--required-level='))[len('--required-level='):]
 
             result, invoked = run('')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual([requested(arguments) for arguments in invoked], [''])
             result, invoked = run('test "$RELEASE_FROM" = v1.4.2; printf " major\\n" > "$RELEASE_LEVEL_FILE"')
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual([requested(arguments) for arguments in invoked], ['major'])
+            self.assertEqual([requested(arguments) for arguments in invoked], [' major'])
+            # The script's words reach the level's validation as written.
+            for written in ('ma jor', '--major', 'minor\npatch'):
+                result, invoked = run('printf %%s "%s" > "$RELEASE_LEVEL_FILE"' % written)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([requested(arguments) for arguments in invoked], [written])
+            result, invoked = run('printf " \n" > "$RELEASE_LEVEL_FILE"')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('wrote no level', result.stderr)
             result, invoked = run('test -z "$RELEASE_FROM"; echo none > "$RELEASE_LEVEL_FILE"', start='{"from":null}')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual([requested(arguments) for arguments in invoked], ['none'])
@@ -235,7 +255,7 @@ class WorkflowTests(unittest.TestCase):
         # release level come from it, and the script checks both.
         self.assertEqual(post['env'], {
             'BUMP': '${{ needs.version.outputs.bump }}',
-            'REQUIRED_LEVEL': '${{ needs.build.outputs.required-level }}',
+            'REQUIRED_LEVEL': LEVEL_GATE,
             'PRODUCTION_TAG_PREFIX': '${{ inputs.production-tag-prefix }}',
             'PACKAGE': '${{ inputs.package }}',
             'PACKAGE_SELECTION': '${{ inputs.package-selection }}',
@@ -243,7 +263,7 @@ class WorkflowTests(unittest.TestCase):
             'PACKAGES': '${{ needs.build.outputs.packages }}',
         })
         self.assertIn('--package "$PACKAGE"', post['run'])
-        self.assertIn('--required-level "$REQUIRED_LEVEL"', post['run'])
+        self.assertIn('--required-level="$REQUIRED_LEVEL"', post['run'])
         self.assertEqual(STAGE['jobs']['build']['outputs']['packages'], '${{ steps.collect.outputs.packages }}')
         self.assertNotIn('package', STAGE['jobs']['build']['outputs'])
 

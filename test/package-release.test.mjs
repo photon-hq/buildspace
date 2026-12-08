@@ -82,6 +82,7 @@ test("collect refuses packs that do not describe one build", async (t) => {
     packBoth();
     await assert.rejects(collectBoth({ bump: null }), /Invalid release version/);
     await assert.rejects(collectBoth({ bump: { ...BUMP, level: "huge" } }), /Invalid release version: level huge/);
+    await assert.rejects(collectBoth({ bump: { ...BUMP, required: "breaking" } }), /Invalid release version: required level breaking/);
   });
 });
 
@@ -236,6 +237,7 @@ test("the publishing job trusts no manifest claim the files and run do not suppo
     "unstable candidate": [(m) => { m.packages[0].production.version = "0.3.0-rc.1"; }, /versions/],
     "another release version": [(m) => { m.bump.version = "1.3.0"; }, /bump, which is not the version this run computed/],
     "bump dropped": [(m) => { delete m.bump; }, /bump version undefined/],
+    "unknown required level": [(m) => { m.bump.required = "breaking"; }, /bump required level breaking/],
     "file outside the release": [(m) => { m.packages[0].staging.file = "../escape.tgz"; }, /file/],
     "forged npm integrity": [(m) => { m.packages[0].production.integrity = "sha512-forged"; }, /does not match the release manifest/],
     "another package name": [(m) => { m.packages[0].name = "@photon-hq/other"; }, /holds|publish order|file/],

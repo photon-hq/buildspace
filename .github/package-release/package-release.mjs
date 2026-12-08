@@ -6,7 +6,7 @@ import semver from "semver";
 import { cached, collect, GITHUB_PACKAGES, registryMetadata, releasedAsPacked, releaseNames, reportedPackages, stampSource } from "./package-artifacts.mjs";
 import { crateVersionFindings, releasedCrates, resolveCandidate } from "./package-promotion.mjs";
 import { crateTable, packageTable, publish, pullRequestMoved, releaseNotes, upsertComment, waitForCi } from "./package-publish.mjs";
-import { bumpNotes, releaseBump, releaseChanges, requireLevel, sourceCommit, versionComment } from "./release-version.mjs";
+import { bumpNotes, releaseBump, releaseChanges, requireLevel, sourceCommit, tagVersion, versionComment } from "./release-version.mjs";
 
 export {
   sha256,
@@ -106,8 +106,10 @@ async function main() {
   // script reported. The build ran repository code, so every job that uses
   // the level checks it and applies it to the version job's bump itself.
   const levelled = (bump) => {
+    const required = values["required-level"].trim();
+    if (!required) return bump;
     const { productionTagPrefix: prefix } = releaseNames({ repository, productionTagPrefix: values["production-tag-prefix"] });
-    return requireLevel(bump, values["required-level"].trim(), bump.from?.slice(prefix.length));
+    return requireLevel(bump, required, bump.from == null ? undefined : tagVersion(bump.from, prefix));
   };
   switch (positionals[0]) {
     case "wait-ci":

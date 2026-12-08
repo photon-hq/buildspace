@@ -625,9 +625,11 @@ source commit, and moves `latest`.
     writes `major`, for example. The level can only raise the version the
     changes ask for, with the same rule below 1.0.0, and a higher `Release-As`
     still wins. When it raises the version, the staging release, the version
-    comment and the promotion summary warn that the titles asked for less. The
-    script runs repository code, so each later job takes only the level from
-    the build and applies it to the version job's result itself.
+    comment and the promotion summary warn that the titles asked for less; a
+    higher level that leaves the version as it is still sets how far a changed
+    crate moves. The script runs repository code, so each later job takes only
+    the level from the build, and only when `level-check` is set, and applies
+    it to the version job's result itself.
   - The staging release, the version job's summary and the promotion summary
     list each change with the release it asks for. The version job reads pull
     requests, so the stage call needs `pull-requests: read`.

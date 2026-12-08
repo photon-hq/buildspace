@@ -221,8 +221,8 @@ jobs:
             echo "::error::Set ci-workflow or verify for a real package release." >&2
             exit 1
           fi
-      # The level only raises the version job's bump, and every later job
-      # checks it and applies it to that bump again.
+      # The level only raises the version job's bump. Later jobs take it only
+      # when the caller set level-check, and apply it to that bump themselves.
       - name: Check the release level
         id: level
         env:
@@ -238,13 +238,13 @@ jobs:
             export RELEASE_FROM RELEASE_LEVEL_FILE
             : > "$RELEASE_LEVEL_FILE"
             bash -euo pipefail -c "$LEVEL_CHECK"
-            required="$(tr -d '[:space:]' < "$RELEASE_LEVEL_FILE")"
-            if [[ -z "$required" ]]; then
+            required="$(<"$RELEASE_LEVEL_FILE")"
+            if [[ -z "${required//[[:space:]]/}" ]]; then
               echo "::error::The level-check script wrote no level to \$RELEASE_LEVEL_FILE; write none, patch, minor or major" >&2
               exit 1
             fi
           fi
-          node "$RELEASE_TOOLS/package-release.mjs" require-level --bump "$BUMP" --required-level "$required" \
+          node "$RELEASE_TOOLS/package-release.mjs" require-level --bump "$BUMP" --required-level="$required" \
             --production-tag-prefix "$PRODUCTION_TAG_PREFIX"
       # Cargo records the commit in each .crate and refuses uncommitted changes.
       - name: Package the Rust crates
@@ -340,14 +340,14 @@ jobs:
         continue-on-error: true
         env:
           BUMP: ${{ needs.version.outputs.bump }}
-          REQUIRED_LEVEL: ${{ needs.build.outputs.required-level }}
+          REQUIRED_LEVEL: ${{ inputs.level-check != '' && needs.build.outputs.required-level || '' }}
           PRODUCTION_TAG_PREFIX: ${{ inputs.production-tag-prefix }}
           PACKAGE: ${{ inputs.package }}
           PACKAGE_SELECTION: ${{ inputs.package-selection }}
           REGISTRY: ${{ inputs.registry }}
           PACKAGES: ${{ needs.build.outputs.packages }}
         run: |
-          node "$RELEASE_TOOLS/package-release.mjs" comment --bump "$BUMP" --required-level "$REQUIRED_LEVEL" \
+          node "$RELEASE_TOOLS/package-release.mjs" comment --bump "$BUMP" --required-level="$REQUIRED_LEVEL" \
             --production-tag-prefix "$PRODUCTION_TAG_PREFIX" --package "$PACKAGE" \
             --package-selection "$PACKAGE_SELECTION" --registry "$REGISTRY" --packages "$PACKAGES"
 
@@ -405,12 +405,12 @@ jobs:
           REGISTRY: ${{ inputs.registry }}
           CRATES: ${{ inputs.crates }}
           BUMP: ${{ needs.version.outputs.bump }}
-          REQUIRED_LEVEL: ${{ needs.build.outputs.required-level }}
+          REQUIRED_LEVEL: ${{ inputs.level-check != '' && needs.build.outputs.required-level || '' }}
         run: |
           node "$RELEASE_TOOLS/package-release.mjs" publish --channel staging --directory "$RUNNER_TEMP/package-release" \
             --package "$PACKAGE" --package-selection "$PACKAGE_SELECTION" --tag-prefix "$TAG_PREFIX" \
             --production-tag-prefix "$PRODUCTION_TAG_PREFIX" --registry "$REGISTRY" --crates="$CRATES" --bump "$BUMP" \
-            --required-level "$REQUIRED_LEVEL"
+            --required-level="$REQUIRED_LEVEL"
 
   notify-downstream:
     needs: publish
