@@ -14,7 +14,7 @@ import yaml
 
 STAGE = yaml.load(Path('.github/workflows/package-stage.yml').read_text(), Loader=yaml.BaseLoader)
 PROMOTE = yaml.load(Path('.github/workflows/package-promote.yml').read_text(), Loader=yaml.BaseLoader)
-CALLER_SCRIPTS = re.compile(r'inputs\.(pack|verify|install)\b|cargo ')
+CALLER_SCRIPTS = re.compile(r'inputs\.(pack|verify|install|level-check)\b|cargo ')
 # GitHub states who dispatched the run and who started this attempt; no input
 # can claim either, and a re-run by or of someone else's run is not trusted.
 TRUSTED_DISPATCH = "github.event_name == 'workflow_dispatch' && inputs.trusted-actor != '' && github.actor == inputs.trusted-actor && github.triggering_actor == inputs.trusted-actor"
@@ -102,11 +102,69 @@ class WorkflowTests(unittest.TestCase):
         })
         self.assertEqual(STAGE['on']['workflow_call']['inputs']['paths']['default'], '')
         build = STAGE['jobs']['build']
+        level = step(build, 'Check the release level')
+        self.assertEqual(level['env']['BUMP'], '${{ needs.version.outputs.bump }}')
         pack = step(build, 'Pack the staging build and its production candidate')
-        self.assertEqual(pack['env']['RELEASE_VERSION'], '${{ needs.version.outputs.version }}')
-        for job, name in ((build, 'Collect'), (STAGE['jobs']['publish'], 'Publish the staging build and attach its candidates')):
-            self.assertEqual(step(job, name)['env']['BUMP'], '${{ needs.version.outputs.bump }}', name)
-            self.assertIn('--bump "$BUMP"', step(job, name)['run'], name)
+        self.assertEqual(pack['env']['RELEASE_VERSION'], '${{ steps.level.outputs.version }}')
+        collect = step(build, 'Collect')
+        self.assertEqual(collect['env']['BUMP'], '${{ steps.level.outputs.bump }}')
+        self.assertIn('--bump "$BUMP"', collect['run'])
+        # The publish job takes the bump from the read-only job and applies the build's level itself.
+        publish = step(STAGE['jobs']['publish'], 'Publish the staging build and attach its candidates')
+        self.assertEqual(publish['env']['BUMP'], '${{ needs.version.outputs.bump }}')
+        self.assertEqual(publish['env']['REQUIRED_LEVEL'], '${{ needs.build.outputs.required-level }}')
+        self.assertIn('--bump "$BUMP"', publish['run'])
+        self.assertIn('--required-level "$REQUIRED_LEVEL"', publish['run'])
+        self.assertEqual(build['outputs']['required-level'], '${{ steps.level.outputs.required-level }}')
+
+    def test_the_level_check_runs_after_verification_and_before_the_packs(self):
+        inputs = STAGE['on']['workflow_call']['inputs']
+        self.assertEqual((inputs['level-check']['type'], inputs['level-check']['default']), ('string', ''))
+        names = [s.get('name') for s in STAGE['jobs']['build']['steps']]
+        self.assertLess(names.index('Verify'), names.index('Check the release level'))
+        self.assertLess(names.index('Check the release level'), names.index('Package the Rust crates'))
+        level = step(STAGE['jobs']['build'], 'Check the release level')
+        self.assertNotIn('continue-on-error', level)
+        self.assertNotIn('if', level)
+        self.assertEqual(level['env'], {
+            'LEVEL_CHECK': '${{ inputs.level-check }}',
+            'BUMP': '${{ needs.version.outputs.bump }}',
+            'PRODUCTION_TAG_PREFIX': '${{ inputs.production-tag-prefix }}',
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            tools = Path(directory, 'tools')
+            tools.mkdir()
+            calls = Path(directory, 'calls')
+            Path(tools, 'package-release.mjs').write_text(
+                'import { appendFileSync } from "node:fs";\n'
+                'appendFileSync(process.env.CALLS, JSON.stringify(process.argv.slice(2)) + "\\n");\n')
+
+            def run(script, start='{"from":"v1.4.2"}'):
+                calls.write_text('')
+                env = dict(PATH=os.environ['PATH'], RUNNER_TEMP=directory, RELEASE_TOOLS=str(tools), CALLS=str(calls),
+                           LEVEL_CHECK=script, BUMP=start, PRODUCTION_TAG_PREFIX='')
+                result = subprocess.run(['bash', '-c', level['run']], env=env, capture_output=True, text=True, timeout=10)
+                return result, [json.loads(line) for line in calls.read_text().splitlines()]
+
+            def requested(arguments):
+                return arguments[arguments.index('--required-level') + 1]
+
+            result, invoked = run('')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([requested(arguments) for arguments in invoked], [''])
+            result, invoked = run('test "$RELEASE_FROM" = v1.4.2; printf " major\\n" > "$RELEASE_LEVEL_FILE"')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([requested(arguments) for arguments in invoked], ['major'])
+            result, invoked = run('test -z "$RELEASE_FROM"; echo none > "$RELEASE_LEVEL_FILE"', start='{"from":null}')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([requested(arguments) for arguments in invoked], ['none'])
+            result, invoked = run('echo "checked"')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('wrote no level', result.stderr)
+            self.assertEqual(invoked, [])
+            result, invoked = run('exit 7')
+            self.assertEqual(result.returncode, 7)
+            self.assertEqual(invoked, [])
 
     def test_crates_are_packaged_after_verification_and_before_the_npm_packs(self):
         names = [s.get('name') for s in STAGE['jobs']['build']['steps']]
@@ -154,7 +212,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(names.index('Pack the staging build and its production candidate'), names.index(stamp['name']))
         self.assertLess(names.index(stamp['name']), names.index('Collect'))
         self.assertEqual(stamp['if'], "inputs.registry != 'https://registry.npmjs.org'")
-        self.assertEqual(stamp['env'], {'SOURCE_COMMIT': '${{ needs.version.outputs.source-commit }}', 'BUMP': '${{ needs.version.outputs.bump }}'})
+        self.assertEqual(stamp['env'], {'SOURCE_COMMIT': '${{ needs.version.outputs.source-commit }}', 'BUMP': '${{ steps.level.outputs.bump }}'})
         self.assertIn('--git-head "$SOURCE_COMMIT" --bump "$BUMP"', stamp['run'])
         self.assertIn('--staging "$RUNNER_TEMP/pack/staging" --production "$RUNNER_TEMP/pack/production"', stamp['run'])
 
@@ -173,15 +231,19 @@ class WorkflowTests(unittest.TestCase):
         })
         post = step(comment, 'Comment what merging publishes')
         self.assertEqual(post['continue-on-error'], 'true')
-        # The build job ran the caller's code: only the package list comes from it, and the script checks it.
+        # The build job ran the caller's code: only the package list and the
+        # release level come from it, and the script checks both.
         self.assertEqual(post['env'], {
             'BUMP': '${{ needs.version.outputs.bump }}',
+            'REQUIRED_LEVEL': '${{ needs.build.outputs.required-level }}',
+            'PRODUCTION_TAG_PREFIX': '${{ inputs.production-tag-prefix }}',
             'PACKAGE': '${{ inputs.package }}',
             'PACKAGE_SELECTION': '${{ inputs.package-selection }}',
             'REGISTRY': '${{ inputs.registry }}',
             'PACKAGES': '${{ needs.build.outputs.packages }}',
         })
         self.assertIn('--package "$PACKAGE"', post['run'])
+        self.assertIn('--required-level "$REQUIRED_LEVEL"', post['run'])
         self.assertEqual(STAGE['jobs']['build']['outputs']['packages'], '${{ steps.collect.outputs.packages }}')
         self.assertNotIn('package', STAGE['jobs']['build']['outputs'])
 

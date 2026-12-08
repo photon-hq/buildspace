@@ -182,9 +182,19 @@ test("promotion keeps an unchanged crate's version and refuses reusing or loweri
   });
   await t.test("moved less than the build's level", async () => {
     const names = { bump: { ...BUMP, level: "major" } };
-    const { fake } = await stagedWorld({ crates: [{}], names });
+    const { fake } = await stagedWorld({ crates: [{ version: "1.4.0" }], names });
+    releasedBefore(fake, [{ version: "1.3.0" }]);
+    await assert.rejects(resolveWith(fake), /adapter 1\.4\.0 is below 2\.0\.0, which a major change since v1\.1\.0 requires; set its Cargo\.toml version to at least 2\.0\.0/);
+  });
+  await t.test("below 1.0.0 a major change asks for the next minor", async () => {
+    const { fake } = await stagedWorld({ crates: [{}], names: { bump: { ...BUMP, level: "major" } } });
     releasedBefore(fake, [{ version: "0.3.0" }]);
-    await assert.rejects(resolveWith(fake), /adapter 0\.4\.0 is below 1\.0\.0, which a major change since v1\.1\.0 requires; set its Cargo\.toml version to at least 1\.0\.0/);
+    await resolveWith(fake);
+  });
+  await t.test("below 1.0.0 a major change refuses a patch", async () => {
+    const { fake } = await stagedWorld({ crates: [{ version: "0.3.1" }], names: { bump: { ...BUMP, level: "major" } } });
+    releasedBefore(fake, [{ version: "0.3.0" }]);
+    await assert.rejects(resolveWith(fake), /adapter 0\.3\.1 is below 0\.4\.0, which a major change since v1\.1\.0 requires/);
   });
   await t.test("a build staged before versions were computed needs any newer version", async () => {
     const { fake } = await stagedWorld({ crates: [{}], names: { bump: { ...BUMP, level: "major" } } });

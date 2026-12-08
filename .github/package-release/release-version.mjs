@@ -30,6 +30,15 @@ export function classify({ title, body = "" }) {
 }
 
 const describe = (change) => (change.number ? `#${change.number}` : change.sha.slice(0, 12));
+const higher = (left, right) => LEVELS.indexOf(left) > LEVELS.indexOf(right);
+
+/**
+ * The part of a version that a change of `level` raises: below 1.0.0, a
+ * breaking change raises the minor, and `Release-As: 1.0.0` leaves 0.x.
+ */
+export function releaseLevel(version, level) {
+  return level === "major" && semver.major(version) === 0 ? "minor" : level;
+}
 
 /**
  * The next version of a release line: its latest release raised by the largest
@@ -37,8 +46,8 @@ const describe = (change) => (change.number ? `#${change.number}` : change.sha.s
  * no release yet starts at 0.1.0; one with no change since its release keeps it.
  */
 export function nextVersion(base, changes) {
-  const level = changes.reduce((top, { level }) => (LEVELS.indexOf(level) > LEVELS.indexOf(top) ? level : top), "none");
-  let version = !base ? "0.1.0" : level === "none" ? base : semver.inc(base, level);
+  const level = changes.reduce((top, { level }) => (higher(level, top) ? level : top), "none");
+  let version = !base ? "0.1.0" : level === "none" ? base : semver.inc(base, releaseLevel(base, level));
   const warnings = [];
   for (const change of changes) {
     if (!change.conventional)
@@ -166,6 +175,36 @@ export function releaseBump({ from, base, changes }) {
   };
 }
 
+/**
+ * A bump raised to the level the caller's level-check script `required`,
+ * which it records. The script can only raise the version the changes asked
+ * for; when it does, a warning says so. `base` is the latest release's version.
+ */
+export function requireLevel(bump, required, base) {
+  if (!required) return bump;
+  if (!LEVELS.includes(required))
+    throw new Error(`The level-check script reported "${String(required).slice(0, 40)}"; report none, patch, minor or major`);
+  if (!higher(required, bump.level)) return { ...bump, required };
+  const raised = base ? semver.inc(base, releaseLevel(base, required)) : bump.version;
+  return {
+    ...bump,
+    version: semver.gt(raised, bump.version) ? raised : bump.version,
+    level: required,
+    warnings: [...bump.warnings, `The level check requires a ${required} release, more than the pull request titles ask for`],
+    required,
+  };
+}
+
+/**
+ * The part of the version a bump raised, and why when it is not its level: a
+ * major change below 1.0.0 raises the minor. Only then does a major bump stay
+ * at 0.x, since Release-As never lowers a version.
+ */
+function raisedPart(bump) {
+  const level = releaseLevel(bump.version, bump.level);
+  return { level, reason: level === bump.level ? "" : ": below 1.0.0, a major change raises the minor version" };
+}
+
 /** A bump as Markdown lines: the version, what it follows, and each change with the release it asks for. */
 export function bumpNotes(bump, repository) {
   const server = process.env.GITHUB_SERVER_URL ?? "https://github.com";
@@ -173,7 +212,10 @@ export function bumpNotes(bump, repository) {
   const lines = [`### Version \`${bump.version}\``, ""];
   if (!bump.from) lines.push("The first release of this line.");
   else if (bump.level === "none") lines.push(`No change since ${release(bump.from)} counts toward a new version.`);
-  else lines.push(`A ${bump.level} release after ${release(bump.from)}. The changes since, with the release each asks for:`);
+  else {
+    const { level, reason } = raisedPart(bump);
+    lines.push(`A ${level} release after ${release(bump.from)}${reason}. The changes since, with the release each asks for:`);
+  }
   if (bump.changes.length) lines.push("");
   for (const change of bump.changes) {
     const link = change.number
@@ -205,13 +247,14 @@ export function versionComment({ bump, number, packages, repository, head }) {
       `This pull request changes nothing that counts toward the version. Merging it still publishes ${names} **${bump.version}**: ${changes(earlier)} merged since ${release} ${earlier === 1 ? "is" : "are"} not released yet.`
     );
   else {
-    lines.push(`Merging publishes ${names} **${bump.version}**, ${release ? `a ${bump.level} release after ${release}` : "the first release of this line"}.`);
+    const { level, reason } = raisedPart(bump);
+    lines.push(`Merging publishes ${names} **${bump.version}**, ${release ? `a ${level} release after ${release}${reason}` : "the first release of this line"}.`);
     if (release && earlier > 0) lines.push("", `It also releases ${changes(earlier)} merged since then.`);
   }
   for (const warning of bump.warnings) lines.push("", "> [!WARNING]", `> ${warning}`);
   lines.push(
     "",
-    `<sub>Computed for ${head.slice(0, 12)}. The pull request title sets the release: \`fix\` is a patch, \`feat\` a minor, \`!\` or a \`BREAKING CHANGE:\` footer a major.</sub>`
+    `<sub>Computed for ${head.slice(0, 12)}. The pull request title sets the release: \`fix\` is a patch, \`feat\` a minor, \`!\` or a \`BREAKING CHANGE:\` footer a major, which is a minor below 1.0.0.${bump.required ? " The repository's level check can only raise it." : ""}</sub>`
   );
   return lines.join("\n");
 }

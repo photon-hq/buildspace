@@ -271,6 +271,7 @@ export function bumpProblem(bump) {
   if (bump.from !== null && typeof bump.from !== "string") return `from ${bump.from}`;
   if (!LEVELS.includes(bump.level)) return `level ${bump.level}`;
   if (!Number.isInteger(bump.total) || !Array.isArray(bump.changes) || !Array.isArray(bump.warnings)) return "changes";
+  if (bump.required !== undefined && !LEVELS.includes(bump.required)) return `required level ${bump.required}`;
 }
 
 export function dependencyTarget(name, spec) {

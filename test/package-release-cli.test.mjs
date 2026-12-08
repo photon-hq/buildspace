@@ -71,7 +71,7 @@ function version({ eventName = "pull_request", title = "feat: add a field", body
 
 for (const { title, body, expected, level } of [
   { title: "feat: add a field", body: null, expected: "0.2.0", level: "minor" },
-  { title: "fix: update fields", body: "BREAKING CHANGE: remove the old field", expected: "1.0.0", level: "major" },
+  { title: "fix: update fields", body: "BREAKING CHANGE: remove the old field\n\nRelease-As: 1.0.0", expected: "1.0.0", level: "major" },
   { title: "fix: update fields", body: "Release-As: 0.4.0", expected: "0.4.0", level: "patch" },
 ]) {
   test(`version CLI reads the pull request metadata for ${expected}`, () => {
@@ -162,11 +162,12 @@ test("stamp CLI leaves a package released with exactly these files as packed", (
 const PULL = { number: 8, title: "feat: add a field", body: null, head: { sha: SHA } };
 const MINOR = { version: "0.2.0", from: "v0.1.0", level: "minor", total: 1, changes: [{ number: 8, title: "feat: add a field", level: "minor" }], warnings: [] };
 
-function comment({ packages = "@photon-hq/adapter", pull = PULL, forbidden = false } = {}) {
+function comment({ packages = "@photon-hq/adapter", pull = PULL, forbidden = false, bump = MINOR, level = "" } = {}) {
   const calls = join(root, "calls");
   writeFileSync(calls, "");
   const result = command([
-    "comment", "--bump", JSON.stringify(MINOR), "--package", "", "--package-selection", "", "--registry", "https://npm.pkg.github.com", "--packages", packages,
+    "comment", "--bump", JSON.stringify(bump), "--required-level", level, "--production-tag-prefix", "",
+    "--package", "", "--package-selection", "", "--registry", "https://npm.pkg.github.com", "--packages", packages,
   ], { pull, comments: [], forbidden, calls }, "pull_request", PULL);
   return { ...result, calls: readFileSync(calls, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
 }
@@ -178,6 +179,45 @@ test("comment CLI tells the pull request what merging publishes", () => {
   const body = result.calls.at(-1).pop();
   assert.deepEqual(result.calls.at(-1), ["api", "--method", "POST", "repos/photon-hq/adapter/issues/8/comments", "-f"]);
   assert.match(body, /^body=<!-- comment-key: package-version:@photon-hq\/adapter -->\nMerging publishes `@photon-hq\/adapter` \*\*0\.2\.0\*\*, a minor release after/);
+});
+
+const PATCH = { version: "1.4.3", from: "adapter-v1.4.2", level: "patch", total: 1, changes: [{ number: 8, title: "fix: rename a field", level: "patch" }], warnings: [] };
+const outputValues = (output) => Object.fromEntries(output.split("\n").filter(Boolean).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+
+test("require-level CLI raises the version job's bump to the level the build reports", () => {
+  const raise = (level) => command(["require-level", "--bump", JSON.stringify(PATCH), "--required-level", level, "--production-tag-prefix", "adapter-v"], {});
+  const raised = raise("major\n");
+  assert.equal(raised.status, 0, raised.log);
+  const values = outputValues(raised.output);
+  assert.deepEqual([values.version, values["required-level"]], ["2.0.0", "major"]);
+  assert.deepEqual(JSON.parse(values.bump), {
+    ...PATCH,
+    version: "2.0.0",
+    level: "major",
+    warnings: ["The level check requires a major release, more than the pull request titles ask for"],
+    required: "major",
+  });
+  assert.match(raised.log, /::warning::The level check requires a major release/);
+  assert.match(readFileSync(join(root, "summary"), "utf8"), /^### Version `2\.0\.0`/);
+  const kept = raise("patch");
+  assert.equal(kept.status, 0, kept.log);
+  assert.deepEqual([outputValues(kept.output).version, JSON.parse(outputValues(kept.output).bump).required], ["1.4.3", "patch"]);
+  const unchecked = raise("");
+  assert.deepEqual(outputValues(unchecked.output), { version: "1.4.3", bump: JSON.stringify(PATCH), "required-level": "" });
+  const wrong = raise("breaking");
+  assert.equal(wrong.status, 1);
+  assert.match(wrong.log, /::error::The level-check script reported "breaking"; report none, patch, minor or major/);
+});
+
+test("comment CLI applies the level the build reports, and refuses one it does not know", () => {
+  const raised = comment({ bump: { ...PATCH, from: "v1.4.2" }, level: "minor" });
+  assert.equal(raised.status, 0, raised.log);
+  const body = raised.calls.at(-1).pop();
+  assert.match(body, /\*\*1\.5\.0\*\*, a minor release after/);
+  assert.match(body, /> The level check requires a minor release, more than the pull request titles ask for/);
+  const wrong = comment({ level: "breaking" });
+  assert.equal(wrong.status, 1, wrong.log);
+  assert.deepEqual(wrong.calls, []);
 });
 
 test("comment CLI leaves the comment to the newer run of a pull request that moved on", () => {

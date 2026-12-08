@@ -589,7 +589,8 @@ source commit, and moves `latest`.
   the tag, so the version stays the one in `Cargo.toml`; the build's bump says
   how far it must move. A crate whose packaged files changed since the latest
   production release must rise by at least the bump's level (a patch when no
-  change counted), for example `0.4.0` after `0.3.2` for a minor bump. Staging
+  change counted), for example `0.4.0` after `0.3.2` for a minor bump; a major
+  change raises a crate below 1.0.0 to its next minor. Staging
   fails before publishing anything when one does not, naming the version to
   set, and promotion checks again; a pull request can run the same check (see
   **Checking a pull request**). Promotion also refuses a crate whose normal or build
@@ -607,7 +608,8 @@ source commit, and moves `latest`.
     [Conventional Commits](https://www.conventionalcommits.org): `type!:` or a
     `BREAKING CHANGE:` footer is major, `feat` minor, and anything else a patch,
     including a title that does not parse, which the run warns about. Below
-    1.0 a breaking change releases `1.0.0`.
+    1.0.0 a major change raises the minor version, as `^0.x` ranges read it:
+    from `v0.39.0`, a `feat!` stages `0.40.0`. `Release-As: 1.0.0` leaves 0.x.
   - Merges between promotions do not add up: from `v1.26.0`, a `fix` stages
     `1.26.1`, a later `feat` `1.27.0`, a later `docs` still `1.27.0`, and
     promoting that build makes `v1.27.0` the next starting point.
@@ -615,6 +617,17 @@ source commit, and moves `latest`.
     `X.Y.Z`, for an intended major or a line's first version; one at or below the
     latest release is ignored with a warning. A line with no release yet starts at
     `0.1.0`, and one with no change since its release keeps its version.
+  - **A repository's own rule.** `level-check` names a script that the build
+    job runs after `verify`. It writes the lowest release the build needs,
+    `none`, `patch`, `minor` or `major`, to `$RELEASE_LEVEL_FILE`;
+    `$RELEASE_FROM` names the latest production release tag, empty before the
+    first. A contract package whose API check finds a changed declaration
+    writes `major`, for example. The level can only raise the version the
+    changes ask for, with the same rule below 1.0.0, and a higher `Release-As`
+    still wins. When it raises the version, the staging release, the version
+    comment and the promotion summary warn that the titles asked for less. The
+    script runs repository code, so each later job takes only the level from
+    the build and applies it to the version job's result itself.
   - The staging release, the version job's summary and the promotion summary
     list each change with the release it asks for. The version job reads pull
     requests, so the stage call needs `pull-requests: read`.
@@ -628,7 +641,9 @@ source commit, and moves `latest`.
   trigger filters on as `paths`, and packs at `$RELEASE_VERSION` instead of the
   `package.json` version. Where `package.json` is ahead of the latest release
   with an unpromoted bump, the moving pull request's description carries
-  `Release-As: <that version>` so the bump is kept.
+  `Release-As: <that version>` so the bump is kept. A repository that checked
+  its `package.json` bump against a rule of its own moves the rule into
+  `level-check`.
 - **Retries.** Every publish step accepts its own earlier work: a version already
   published with the same integrity, a tag on the same commit, an existing
   release missing assets. Anything else stops before writing. Channel tags never
@@ -755,7 +770,7 @@ jobs:
   call comments on a pull request what merging publishes, such as
   ``Merging publishes `@acme/adapter` **0.8.0**, a minor release after
   `v0.7.2`.``, with a warning when the title is not a Conventional Commit and
-  so counts as a patch. The comment is updated on every run and removed when
+  so counts as a patch, or when `level-check` raised the version. The comment is updated on every run and removed when
   merging would publish nothing; a run whose pull request was pushed to or
   edited after it started leaves it to the newer run. A run whose build fails
   leaves the comment as the last successful run wrote it, naming the commit it
