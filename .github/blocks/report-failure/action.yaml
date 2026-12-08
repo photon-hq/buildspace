@@ -1,15 +1,15 @@
 name: 'Report failure'
-description: 'Open or update one GitHub issue per alert title and post the alert to Slack'
+description: 'Open or update one GitHub issue per alert title, assigned to its owner, post the alert to Slack, and close the issue once the workflow passes'
 
 inputs:
   token:
-    description: '[secret] Token that can create issues and labels in the alert repository'
+    description: '[secret] Token that can create, edit and close issues and labels in the alert repository'
     required: true
   repository:
     description: 'Repository (owner/name) that receives the issue'
     required: true
   title:
-    description: 'Stable issue title; later alerts with the same title comment on the open issue'
+    description: 'Stable issue title; later alerts with the same title update the open issue'
     required: true
   details:
     description: 'Optional extra text, such as a pull request link'
@@ -23,6 +23,14 @@ inputs:
     description: 'Optional sentence for an alert that is not a workflow failure; it replaces the title line in the issue and in the Slack message'
     required: false
     default: ''
+  assignees:
+    description: 'Comma-separated GitHub logins assigned to a new alert issue, and to a reused one that has no assignee; empty assigns no one'
+    required: false
+    default: ''
+  outcome:
+    description: "['failure'/'success'] failure raises the alert; success closes the open alert issue with this title, naming this run, and posts nothing to Slack"
+    required: false
+    default: 'failure'
   slack-webhook-url:
     description: '[secret] Slack incoming-webhook URL; Slack is skipped when it is empty'
     required: false
@@ -31,7 +39,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Open or update the alert issue
+    - name: Open, update or close the alert issue
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
@@ -40,9 +48,28 @@ runs:
         DETAILS: ${{ inputs.details }}
         MESSAGE: ${{ inputs.message }}
         LABEL: ${{ inputs.label }}
+        ASSIGNEES: ${{ inputs.assignees }}
+        OUTCOME: ${{ inputs.outcome }}
       run: |
         set -euo pipefail
+        case "$OUTCOME" in
+          failure|success) ;;
+          *) echo "::error::outcome must be failure or success, not '$OUTCOME'"; exit 1 ;;
+        esac
         run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        if test "$OUTCOME" = failure; then
+          gh label create "$LABEL" --repo "$ALERT_REPOSITORY" --color B60205 --force >/dev/null
+        fi
+        issue="$(gh issue list --repo "$ALERT_REPOSITORY" --state open --label "$LABEL" \
+          --limit 500 --json number,title \
+          --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')"
+        if test "$OUTCOME" = success; then
+          if test -n "$issue"; then
+            gh issue close "$issue" --repo "$ALERT_REPOSITORY" --reason completed \
+              --comment "Recovered: ${GITHUB_WORKFLOW} (${GITHUB_EVENT_NAME}) in ${GITHUB_REPOSITORY} passed, ${run_url}"
+          fi
+          exit 0
+        fi
         if test -n "$MESSAGE"; then
           body="${MESSAGE}
 
@@ -53,18 +80,25 @@ runs:
         if test -n "$DETAILS"; then body="${body}
 
         ${DETAILS}"; fi
-        gh label create "$LABEL" --repo "$ALERT_REPOSITORY" --color B60205 --force >/dev/null
-        issue="$(gh issue list --repo "$ALERT_REPOSITORY" --state open --label "$LABEL" \
-          --limit 500 --json number,title \
-          --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')"
-        if test -n "$issue"; then
-          gh issue comment "$issue" --repo "$ALERT_REPOSITORY" --body "$body"
-        else
-          gh issue create --repo "$ALERT_REPOSITORY" --title "$TITLE" --label "$LABEL" --body "$body"
+        if test -z "$issue"; then
+          create=(--title "$TITLE" --label "$LABEL" --body "$body")
+          if test -n "$ASSIGNEES"; then create+=(--assignee "$ASSIGNEES"); fi
+          gh issue create --repo "$ALERT_REPOSITORY" "${create[@]}"
+          exit 0
         fi
-
+        marker='<!-- report-failure:'
+        current="$(gh issue view "$issue" --repo "$ALERT_REPOSITORY" --json body,assignees)"
+        previous="$(jq -r '.body' <<<"$current" | tr -d '\r')"
+        repeats="$(sed -n "s/^${marker} \([0-9][0-9]*\) repeats -->$/\1/p" <<<"$previous" | tail -n 1)"
+        repeats=$(( ${repeats:-0} + 1 ))
+        printf -v section '%s %d repeats -->\nRepeat failures: %d. The latest:\n\n%s' "$marker" "$repeats" "$repeats" "$body"
+        edit=(--body "${previous%%$'\n\n'"$marker"*}"$'\n\n'"$section")
+        if test -n "$ASSIGNEES" && test "$(jq '.assignees | length' <<<"$current")" = 0; then
+          edit+=(--add-assignee "$ASSIGNEES")
+        fi
+        gh issue edit "$issue" --repo "$ALERT_REPOSITORY" "${edit[@]}"
     - name: Post the alert to Slack
-      if: ${{ !cancelled() && inputs.slack-webhook-url != '' }}
+      if: ${{ !cancelled() && inputs.slack-webhook-url != '' && inputs.outcome != 'success' }}
       shell: bash
       env:
         SLACK_WEBHOOK_URL: ${{ inputs.slack-webhook-url }}

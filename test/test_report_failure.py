@@ -23,6 +23,8 @@ if args[:2] == ['issue', 'list']:
     issues = os.environ.get('OPEN_ISSUES', '[]')
     sys.stdout.write(subprocess.run(['jq', '-r', args[args.index('--jq') + 1]], input=issues,
                                     capture_output=True, text=True, check=True).stdout)
+if args[:2] == ['issue', 'view']:
+    sys.stdout.write(os.environ.get('ISSUE_VIEW', '{"body": "", "assignees": []}'))
 '''
 CURL = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -46,7 +48,8 @@ class ReportFailureTests(unittest.TestCase):
                         GITHUB_SERVER_URL='https://github.com', GITHUB_REPOSITORY='photon-hq/caller',
                         GITHUB_RUN_ID='42', GITHUB_WORKFLOW='Publish staging packages', GITHUB_EVENT_NAME='push',
                         GH_TOKEN='token', ALERT_REPOSITORY='photon-hq/alerts', TITLE='Staging publish failed',
-                        DETAILS='', MESSAGE='', LABEL='workflow-failure', SLACK_WEBHOOK_URL='https://hooks.slack.test/T/B/X')
+                        DETAILS='', MESSAGE='', LABEL='workflow-failure', ASSIGNEES='', OUTCOME='failure',
+                        SLACK_WEBHOOK_URL='https://hooks.slack.test/T/B/X')
 
     def run_step(self, step, **env):
         result = subprocess.run(['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', step['run']],
@@ -56,16 +59,20 @@ class ReportFailureTests(unittest.TestCase):
 
     def test_inputs_reach_each_step_and_slack_is_optional(self):
         self.assertEqual(ACTION['runs']['using'], 'composite')
-        self.assertEqual(set(ACTION['inputs']), {'token', 'repository', 'title', 'details', 'label', 'message', 'slack-webhook-url'})
+        self.assertEqual(set(ACTION['inputs']), {'token', 'repository', 'title', 'details', 'label', 'message', 'assignees',
+                                                 'outcome', 'slack-webhook-url'})
         self.assertEqual(ACTION['inputs']['label']['default'], 'workflow-failure')
+        self.assertEqual(ACTION['inputs']['assignees']['default'], '')
+        self.assertEqual(ACTION['inputs']['outcome']['default'], 'failure')
         for name in ('token', 'repository', 'title'):
             self.assertEqual(ACTION['inputs'][name]['required'], 'true')
         self.assertEqual(ISSUE['env'], {'GH_TOKEN': '${{ inputs.token }}', 'ALERT_REPOSITORY': '${{ inputs.repository }}',
                                         'TITLE': '${{ inputs.title }}', 'DETAILS': '${{ inputs.details }}',
-                                        'MESSAGE': '${{ inputs.message }}', 'LABEL': '${{ inputs.label }}'})
+                                        'MESSAGE': '${{ inputs.message }}', 'LABEL': '${{ inputs.label }}',
+                                        'ASSIGNEES': '${{ inputs.assignees }}', 'OUTCOME': '${{ inputs.outcome }}'})
         self.assertNotIn('if', ISSUE)
-        self.assertEqual(SLACK['if'], "${{ !cancelled() && inputs.slack-webhook-url != '' }}",
-                         'Slack still gets the alert when the issue step fails')
+        self.assertEqual(SLACK['if'], "${{ !cancelled() && inputs.slack-webhook-url != '' && inputs.outcome != 'success' }}",
+                         'Slack still gets the alert when the issue step fails, and a recovery posts nothing')
         self.assertEqual(SLACK['env'], {'SLACK_WEBHOOK_URL': '${{ inputs.slack-webhook-url }}', 'TITLE': '${{ inputs.title }}',
                                         'DETAILS': '${{ inputs.details }}', 'MESSAGE': '${{ inputs.message }}'})
 
@@ -95,20 +102,82 @@ class ReportFailureTests(unittest.TestCase):
         self.assertEqual(calls[1][calls[1].index('--label') + 1], 'openapi-sync-failure')
         self.assertEqual(calls[2][calls[2].index('--label') + 1], 'openapi-sync-failure')
 
-    def test_a_repeated_alert_comments_on_the_open_issue_with_the_exact_title(self):
+    def test_a_new_alert_issue_is_assigned_to_its_owners(self):
+        result, calls = self.run_step(ISSUE, ASSIGNEES='vincent-ycw,octocat')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        create = calls[-1]
+        self.assertEqual(create[1:3], ['issue', 'create'])
+        self.assertEqual(create[create.index('--assignee') + 1], 'vincent-ycw,octocat')
+
+    def test_a_repeated_alert_updates_the_open_issue_in_place_without_a_comment(self):
         issues = json.dumps([{'number': 3, 'title': 'Staging publish failed again'},
                              {'number': 5, 'title': 'Staging publish failed'}])
-        result, calls = self.run_step(ISSUE, OPEN_ISSUES=issues)
+        opened = f'Staging publish failed: Publish staging packages (push) in photon-hq/caller, {RUN_URL}'
+        view = json.dumps({'body': opened, 'assignees': [{'login': 'vincent-ycw'}]})
+        result, calls = self.run_step(ISSUE, OPEN_ISSUES=issues, ISSUE_VIEW=view, ASSIGNEES='vincent-ycw',
+                                      DETAILS='Pull request 7')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls[-1], ['gh', 'issue', 'comment', '5', '--repo', 'photon-hq/alerts', '--body',
-                                     f'Staging publish failed: Publish staging packages (push) in photon-hq/caller, {RUN_URL}'])
-        self.assertFalse(any(call[1:3] == ['issue', 'create'] for call in calls))
+        self.assertEqual(calls[-2], ['gh', 'issue', 'view', '5', '--repo', 'photon-hq/alerts', '--json', 'body,assignees'])
+        self.assertEqual(calls[-1], ['gh', 'issue', 'edit', '5', '--repo', 'photon-hq/alerts', '--body',
+                                     f'{opened}\n\n<!-- report-failure: 1 repeats -->\nRepeat failures: 1. The latest:\n\n'
+                                     f'Staging publish failed: Publish staging packages (push) in photon-hq/caller, {RUN_URL}\n\n'
+                                     'Pull request 7'])
+        self.assertFalse(any(call[1:3] in (['issue', 'create'], ['issue', 'comment']) for call in calls),
+                         'a comment would notify the assignee on every repeat; an edit notifies no one')
+
+    def test_each_repeat_replaces_the_last_one_and_counts_up(self):
+        opened = 'Opened by the first failure'
+        edited = f'{opened}\r\n\r\n<!-- report-failure: 4 repeats -->\r\nRepeat failures: 4. The latest:\r\n\r\nolder run'
+        view = json.dumps({'body': edited, 'assignees': [{'login': 'someone-else'}]})
+        result, calls = self.run_step(ISSUE, OPEN_ISSUES=json.dumps([{'number': 5, 'title': 'Staging publish failed'}]),
+                                      ISSUE_VIEW=view, ASSIGNEES='vincent-ycw')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        edit = calls[-1]
+        self.assertEqual(edit[edit.index('--body') + 1],
+                         f'{opened}\n\n<!-- report-failure: 5 repeats -->\nRepeat failures: 5. The latest:\n\n'
+                         f'Staging publish failed: Publish staging packages (push) in photon-hq/caller, {RUN_URL}')
+        self.assertNotIn('--add-assignee', edit, 'an issue handed to someone else stays theirs')
+
+    def test_a_reused_issue_without_an_assignee_gets_its_owners_once(self):
+        view = json.dumps({'body': 'Opened before alerts had owners', 'assignees': []})
+        result, calls = self.run_step(ISSUE, OPEN_ISSUES=json.dumps([{'number': 5, 'title': 'Staging publish failed'}]),
+                                      ISSUE_VIEW=view, ASSIGNEES='vincent-ycw')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        edit = calls[-1]
+        self.assertEqual(edit[1:4], ['issue', 'edit', '5'])
+        self.assertEqual(edit[edit.index('--add-assignee') + 1], 'vincent-ycw')
+        result, calls = self.run_step(ISSUE, OPEN_ISSUES=json.dumps([{'number': 5, 'title': 'Staging publish failed'}]),
+                                      ISSUE_VIEW=view)
+        self.assertNotIn('--add-assignee', calls[-1], 'no assignees input assigns no one')
+
+    def test_a_success_closes_the_open_alert_issue_naming_the_passing_run(self):
+        issues = json.dumps([{'number': 3, 'title': 'Staging publish failed again'},
+                             {'number': 5, 'title': 'Staging publish failed'}])
+        result, calls = self.run_step(ISSUE, OUTCOME='success', OPEN_ISSUES=issues, ASSIGNEES='vincent-ycw')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[0][1:3], ['issue', 'list'], 'a recovery creates no label')
+        self.assertEqual(calls[0][calls[0].index('--label') + 1], 'workflow-failure')
+        self.assertEqual(calls[-1], ['gh', 'issue', 'close', '5', '--repo', 'photon-hq/alerts', '--reason', 'completed',
+                                     '--comment', f'Recovered: Publish staging packages (push) in photon-hq/caller passed, {RUN_URL}'])
+        self.assertEqual(len(calls), 2)
+
+    def test_a_success_without_an_open_alert_issue_changes_nothing(self):
+        result, calls = self.run_step(ISSUE, OUTCOME='success',
+                                      OPEN_ISSUES=json.dumps([{'number': 3, 'title': 'Staging publish failed again'}]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([call[1:3] for call in calls], [['issue', 'list']])
+
+    def test_an_unknown_outcome_fails_before_any_github_call(self):
+        result, calls = self.run_step(ISSUE, OUTCOME='skipped')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("outcome must be failure or success, not 'skipped'", result.stdout)
+        self.assertEqual(calls, [])
 
     def test_a_title_with_quotes_still_finds_its_open_issue(self):
         title = 'Release "v1" failed'
         result, calls = self.run_step(ISSUE, TITLE=title, OPEN_ISSUES=json.dumps([{'number': 9, 'title': title}]))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls[-1][:4], ['gh', 'issue', 'comment', '9'])
+        self.assertEqual(calls[-1][:4], ['gh', 'issue', 'edit', '9'])
 
     def test_an_issue_with_a_similar_title_does_not_absorb_the_alert(self):
         result, calls = self.run_step(ISSUE, OPEN_ISSUES=json.dumps([{'number': 3, 'title': 'Staging publish failed again'}]))
@@ -118,7 +187,11 @@ class ReportFailureTests(unittest.TestCase):
     def test_github_errors_fail_the_step_before_any_issue_is_written(self):
         result, calls = self.run_step(ISSUE, GH_FAIL='issue list')
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(any(call[1:3] in (['issue', 'create'], ['issue', 'comment']) for call in calls))
+        self.assertFalse(any(call[1:3] in (['issue', 'create'], ['issue', 'comment'], ['issue', 'edit']) for call in calls))
+        result, calls = self.run_step(ISSUE, GH_FAIL='issue view',
+                                      OPEN_ISSUES=json.dumps([{'number': 5, 'title': 'Staging publish failed'}]))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(call[1:3] in (['issue', 'create'], ['issue', 'edit']) for call in calls))
 
     def test_slack_receives_the_title_run_and_details_as_json(self):
         result, calls = self.run_step(SLACK, DETAILS='Pull request 7')

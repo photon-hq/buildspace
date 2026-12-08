@@ -2533,18 +2533,26 @@ Without a key, the default `present` state creates an unmarked comment.
 
 **Path:** `.github/blocks/report-failure/action.yaml`
 
-Raises an alert: opens one GitHub issue per alert title in the alert repository, or comments on the open one, and posts the same alert to a Slack incoming webhook. The issue carries the `label` input (`workflow-failure` by default), a label the block creates or updates. Only an open issue with that label whose title matches exactly is reused, so a closed issue or a similar title gets a new issue. The block looks through the 500 newest open issues with the label, so in a repository with more than that open, an older matching issue is missed and a new one is opened. The issue text names the title, the calling workflow and event, the run URL and the details; the Slack message names the title, the calling repository, the run URL and the details. For an alert that is not a workflow failure, such as an overdue pull request, `message` replaces the title line: the issue text becomes the message, the calling workflow and event and the run URL, then the details, and the Slack message becomes the message and the details. A GitHub or Slack error fails the block; Slack still gets the alert when the GitHub step fails. The webhook URL reaches `curl` on standard input, never as an argument. It needs `gh`, `jq` and `curl`, which GitHub-hosted runners provide, and no checkout.
+Raises an alert: opens one GitHub issue per alert title in the alert repository, assigned to the alert's owners, or updates the open one, and posts the same alert to a Slack incoming webhook. With `outcome: success` it closes the open alert issue instead. The issue carries the `label` input (`workflow-failure` by default), a label the block creates or updates. Only an open issue with that label whose title matches exactly is reused, so a closed issue or a similar title gets a new issue. The block looks through the 500 newest open issues with the label, so in a repository with more than that open, an older matching issue is missed and a new one is opened. The issue text names the title, the calling workflow and event, the run URL and the details; the Slack message names the title, the calling repository, the run URL and the details. For an alert that is not a workflow failure, such as an overdue pull request, `message` replaces the title line: the issue text becomes the message, the calling workflow and event and the run URL, then the details, and the Slack message becomes the message and the details.
+
+A new issue is assigned to the `assignees` input. A reused issue that has no assignee gets them too, so an issue opened before its alert had an owner gets one; an issue someone has assigned to another person stays theirs. A repeat doesn't comment: GitHub notifies everyone subscribed to an issue, its assignees included, of each new comment, and it sends no notification when an issue's text is edited. So a repeat rewrites one section at the end of the issue text, with the number of repeats and the latest run, and only the first failure notifies anyone. The Slack message goes out on every failure.
+
+With `outcome: success`, run from a step or job that passes, the block closes the open issue with the same title and label, with a comment naming the passing run, and posts nothing to Slack; when no such issue is open it changes nothing. It creates no label then. Any `outcome` other than `failure` or `success` fails the block.
+
+A GitHub or Slack error fails the block; Slack still gets the alert when the GitHub step fails. The webhook URL reaches `curl` on standard input, never as an argument. It needs `gh`, `jq` and `curl`, which GitHub-hosted runners provide, and no checkout.
 
 #### Inputs
 
 | Input | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `token` | secret | Yes | — | Token that can create issues and labels in the alert repository (`issues: write`) |
+| `token` | secret | Yes | — | Token that can create, edit and close issues and labels in the alert repository (`issues: write`) |
 | `repository` | string | Yes | — | Repository (`owner/name`) that receives the issue |
-| `title` | string | Yes | — | Stable issue title; later alerts with the same title comment on the open issue |
+| `title` | string | Yes | — | Stable issue title; later alerts with the same title update the open issue |
 | `details` | string | No | `""` | Extra text for the issue and the Slack message, such as a pull request link |
 | `label` | string | No | `workflow-failure` | Label that marks alert issues; only an open issue with this label is reused |
 | `message` | string | No | `""` | Sentence for an alert that is not a workflow failure; replaces the title line in the issue and the Slack message |
+| `assignees` | string | No | `""` | Comma-separated GitHub logins assigned to a new alert issue, and to a reused one that has no assignee; each must be assignable in the alert repository |
+| `outcome` | string | No | `failure` | `failure` raises the alert; `success` closes the open alert issue with this title, naming the run, and posts nothing to Slack |
 | `slack-webhook-url` | secret | No | `""` | Slack incoming-webhook URL; Slack is skipped when it is empty |
 
 #### Usage
@@ -2558,12 +2566,21 @@ Raises an alert: opens one GitHub issue per alert title in the alert repository,
     repository: ${{ github.repository }}
     title: Staging publish failed
     details: Pull request ${{ github.event.pull_request.html_url }}
+    assignees: octocat
     slack-webhook-url: ${{ secrets.ALERTS_SLACK_WEBHOOK_URL }}
+- name: Close the alert after a passing run
+  if: success()
+  uses: photon-hq/buildspace/.github/blocks/report-failure@<buildspace-commit-sha>
+  with:
+    token: ${{ github.token }}
+    repository: ${{ github.repository }}
+    title: Staging publish failed
+    outcome: success
 ```
 
 #### Concurrent failures
 
-The block looks for the open issue and then opens one, and it can't lock across runs. So two runs that fail at the same moment with the same title can both find no open issue and open two. If a caller's runs can fail at the same time, report from a job whose `concurrency` group is keyed on the title, with `queue: max`, which keeps up to 100 pending jobs: the reports then run one at a time, and each later one comments on the issue the first one opened. Without `queue: max`, GitHub keeps only one pending job per group and cancels the others, and their alerts are lost. A concurrency group covers one repository, so it doesn't serialize reports that several repositories send to the same alert repository.
+The block looks for the open issue and then opens one, and it can't lock across runs. So two runs that fail at the same moment with the same title can both find no open issue and open two. If a caller's runs can fail at the same time, report from a job whose `concurrency` group is keyed on the title, with `queue: max`, which keeps up to 100 pending jobs: the reports then run one at a time, and each later one updates the issue the first one opened. Without `queue: max`, GitHub keeps only one pending job per group and cancels the others, and their alerts are lost. A concurrency group covers one repository, so it doesn't serialize reports that several repositories send to the same alert repository.
 
 ```yaml
 report-failure:
