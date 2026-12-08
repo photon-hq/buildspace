@@ -217,6 +217,17 @@ test("changes since the release are read from the pull requests that merged them
   assert.equal(releaseBump(service).version, "1.0.0");
 });
 
+test("a commit that does not follow the latest release is not released after it", () => {
+  const { directory, commits } = history();
+  execFileSync("git", ["-C", directory, "tag", "v1.1.0", commits.direct]);
+  const changes = (head, pending) => releaseChanges({ repository: REPOSITORY, prefix: "v", head, pending, directory, exec: github({}) });
+  assert.throws(() => changes(commits.squash), new RegExp(`${commits.squash.slice(0, 12)} does not follow the latest release v1\\.1\\.0`));
+  // A re-run of the released commit, a newer commit, and a pull request's run still read their changes.
+  assert.deepEqual(changes(commits.direct).changes, []);
+  assert.equal(changes(commits.rebased[1]).changes.length, 2);
+  assert.equal(changes(commits.squash, { number: 2, title: "feat: add retry" }).from, "v1.1.0");
+});
+
 test("a line without a release reads its whole history, and commits are looked up in pages", () => {
   const { directory } = history();
   const git = (...args) => execFileSync("git", ["-C", directory, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { encoding: "utf8" }).trim();

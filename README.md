@@ -613,6 +613,8 @@ source commit, and moves `latest`.
   - Merges between promotions do not add up: from `v1.26.0`, a `fix` stages
     `1.26.1`, a later `feat` `1.27.0`, a later `docs` still `1.27.0`, and
     promoting that build makes `v1.27.0` the next starting point.
+  - Only a commit that follows the latest release is released: a re-run of an
+    older merge, after a newer one released, fails in the version job.
   - A `Release-As: X.Y.Z` line in a description raises the version to at least
     `X.Y.Z`, for an intended major or a line's first version; one at or below the
     latest release is ignored with a warning. A line with no release yet starts at

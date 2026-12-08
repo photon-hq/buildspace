@@ -112,6 +112,16 @@ test("version CLI does not need an event file for a push", () => {
   assert.match(result.output, /^version=0\.1\.1\n/);
 });
 
+test("version CLI refuses a push older than the latest release, but not a pull request's run", () => {
+  const commits = [{ sha: SHA, subject: "fix: update fields", paths: ["crate/src/lib.rs"] }];
+  const older = command(["version"], { commits, older: true });
+  assert.equal(older.status, 1);
+  assert.match(older.log, /::error::aaaaaaaaaaaa does not follow the latest release v0\.1\.0, so it cannot be released after it/);
+  assert.equal(older.output, "");
+  const pull = command(["version"], { commits, older: true }, "pull_request", { number: 8, title: "fix: update fields", body: "" });
+  assert.equal(pull.status, 0, pull.log);
+});
+
 function pack(directory, version) {
   const source = mkdtempSync(join(root, "package-"));
   mkdirSync(join(source, "package"));
