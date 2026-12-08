@@ -24,7 +24,7 @@ inputs:
     required: false
     default: ''
   assignees:
-    description: 'Comma-separated GitHub logins assigned to a new alert issue, and to a reused one that has no assignee; empty assigns no one'
+    description: 'Comma-separated GitHub logins assigned to a new alert issue; empty assigns no one'
     required: false
     default: ''
   outcome:
@@ -81,22 +81,20 @@ runs:
 
         ${DETAILS}"; fi
         if test -z "$issue"; then
-          create=(--title "$TITLE" --label "$LABEL" --body "$body")
-          if test -n "$ASSIGNEES"; then create+=(--assignee "$ASSIGNEES"); fi
-          gh issue create --repo "$ALERT_REPOSITORY" "${create[@]}"
+          create=(--repo "$ALERT_REPOSITORY" --title "$TITLE" --label "$LABEL" --body "$body")
+          if test -n "$ASSIGNEES" && gh issue create "${create[@]}" --assignee "$ASSIGNEES"; then exit 0; fi
+          if test -n "$ASSIGNEES"; then
+            echo "::warning::Could not assign the alert issue to $ASSIGNEES; opening it without an assignee"
+          fi
+          gh issue create "${create[@]}"
           exit 0
         fi
         marker='<!-- report-failure:'
-        current="$(gh issue view "$issue" --repo "$ALERT_REPOSITORY" --json body,assignees)"
-        previous="$(jq -r '.body' <<<"$current" | tr -d '\r')"
+        previous="$(gh issue view "$issue" --repo "$ALERT_REPOSITORY" --json body --jq '.body' | tr -d '\r')"
         repeats="$(sed -n "s/^${marker} \([0-9][0-9]*\) repeats -->$/\1/p" <<<"$previous" | tail -n 1)"
         repeats=$(( ${repeats:-0} + 1 ))
         printf -v section '%s %d repeats -->\nRepeat failures: %d. The latest:\n\n%s' "$marker" "$repeats" "$repeats" "$body"
-        edit=(--body "${previous%%$'\n\n'"$marker"*}"$'\n\n'"$section")
-        if test -n "$ASSIGNEES" && test "$(jq '.assignees | length' <<<"$current")" = 0; then
-          edit+=(--add-assignee "$ASSIGNEES")
-        fi
-        gh issue edit "$issue" --repo "$ALERT_REPOSITORY" "${edit[@]}"
+        gh issue edit "$issue" --repo "$ALERT_REPOSITORY" --body "${previous%%$'\n\n'"$marker"*}"$'\n\n'"$section"
     - name: Post the alert to Slack
       if: ${{ !cancelled() && inputs.slack-webhook-url != '' && inputs.outcome != 'success' }}
       shell: bash

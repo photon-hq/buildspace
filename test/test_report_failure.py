@@ -19,12 +19,16 @@ with open(os.environ['CALLS'], 'a') as calls:
     calls.write(json.dumps(['gh', *args]) + '\n')
 if os.environ.get('GH_FAIL') == ' '.join(args[:2]):
     sys.exit(1)
+if os.environ.get('GH_FAIL_ASSIGNEE') and '--assignee' in args:
+    sys.exit(1)
 if args[:2] == ['issue', 'list']:
     issues = os.environ.get('OPEN_ISSUES', '[]')
     sys.stdout.write(subprocess.run(['jq', '-r', args[args.index('--jq') + 1]], input=issues,
                                     capture_output=True, text=True, check=True).stdout)
 if args[:2] == ['issue', 'view']:
-    sys.stdout.write(os.environ.get('ISSUE_VIEW', '{"body": "", "assignees": []}'))
+    view = os.environ.get('ISSUE_VIEW', '{"body": ""}')
+    sys.stdout.write(subprocess.run(['jq', '-r', args[args.index('--jq') + 1]], input=view,
+                                    capture_output=True, text=True, check=True).stdout)
 '''
 CURL = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -108,16 +112,27 @@ class ReportFailureTests(unittest.TestCase):
         create = calls[-1]
         self.assertEqual(create[1:3], ['issue', 'create'])
         self.assertEqual(create[create.index('--assignee') + 1], 'vincent-ycw,octocat')
+        self.assertEqual(len([call for call in calls if call[1:3] == ['issue', 'create']]), 1)
+
+    def test_an_owner_who_cannot_be_assigned_still_gets_the_alert_issue(self):
+        result, calls = self.run_step(ISSUE, ASSIGNEES='not-a-collaborator', GH_FAIL_ASSIGNEE='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('::warning::Could not assign the alert issue to not-a-collaborator', result.stdout)
+        creates = [call for call in calls if call[1:3] == ['issue', 'create']]
+        self.assertEqual(len(creates), 2)
+        self.assertIn('--assignee', creates[0])
+        self.assertNotIn('--assignee', creates[1])
+        self.assertEqual(creates[1][creates[1].index('--title') + 1], 'Staging publish failed')
 
     def test_a_repeated_alert_updates_the_open_issue_in_place_without_a_comment(self):
         issues = json.dumps([{'number': 3, 'title': 'Staging publish failed again'},
                              {'number': 5, 'title': 'Staging publish failed'}])
         opened = f'Staging publish failed: Publish staging packages (push) in photon-hq/caller, {RUN_URL}'
-        view = json.dumps({'body': opened, 'assignees': [{'login': 'vincent-ycw'}]})
+        view = json.dumps({'body': opened})
         result, calls = self.run_step(ISSUE, OPEN_ISSUES=issues, ISSUE_VIEW=view, ASSIGNEES='vincent-ycw',
                                       DETAILS='Pull request 7')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls[-2], ['gh', 'issue', 'view', '5', '--repo', 'photon-hq/alerts', '--json', 'body,assignees'])
+        self.assertEqual(calls[-2], ['gh', 'issue', 'view', '5', '--repo', 'photon-hq/alerts', '--json', 'body', '--jq', '.body'])
         self.assertEqual(calls[-1], ['gh', 'issue', 'edit', '5', '--repo', 'photon-hq/alerts', '--body',
                                      f'{opened}\n\n<!-- report-failure: 1 repeats -->\nRepeat failures: 1. The latest:\n\n'
                                      f'Staging publish failed: Publish staging packages (push) in photon-hq/caller, {RUN_URL}\n\n'
@@ -128,7 +143,7 @@ class ReportFailureTests(unittest.TestCase):
     def test_each_repeat_replaces_the_last_one_and_counts_up(self):
         opened = 'Opened by the first failure'
         edited = f'{opened}\r\n\r\n<!-- report-failure: 4 repeats -->\r\nRepeat failures: 4. The latest:\r\n\r\nolder run'
-        view = json.dumps({'body': edited, 'assignees': [{'login': 'someone-else'}]})
+        view = json.dumps({'body': edited})
         result, calls = self.run_step(ISSUE, OPEN_ISSUES=json.dumps([{'number': 5, 'title': 'Staging publish failed'}]),
                                       ISSUE_VIEW=view, ASSIGNEES='vincent-ycw')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -136,19 +151,18 @@ class ReportFailureTests(unittest.TestCase):
         self.assertEqual(edit[edit.index('--body') + 1],
                          f'{opened}\n\n<!-- report-failure: 5 repeats -->\nRepeat failures: 5. The latest:\n\n'
                          f'Staging publish failed: Publish staging packages (push) in photon-hq/caller, {RUN_URL}')
-        self.assertNotIn('--add-assignee', edit, 'an issue handed to someone else stays theirs')
+        self.assertEqual(edit[:6], ['gh', 'issue', 'edit', '5', '--repo', 'photon-hq/alerts'])
+        self.assertEqual(len(edit), 8, 'a repeat changes only the text: no assignee, label or other field')
 
-    def test_a_reused_issue_without_an_assignee_gets_its_owners_once(self):
-        view = json.dumps({'body': 'Opened before alerts had owners', 'assignees': []})
+    def test_a_repeat_keeps_percent_signs_and_backslashes_as_written(self):
+        opened = 'Path C:\\alerts at 100% (\\n stays literal)'
+        view = json.dumps({'body': opened})
         result, calls = self.run_step(ISSUE, OPEN_ISSUES=json.dumps([{'number': 5, 'title': 'Staging publish failed'}]),
-                                      ISSUE_VIEW=view, ASSIGNEES='vincent-ycw')
+                                      ISSUE_VIEW=view, DETAILS='Disk at 99% in C:\\tmp')
         self.assertEqual(result.returncode, 0, result.stderr)
-        edit = calls[-1]
-        self.assertEqual(edit[1:4], ['issue', 'edit', '5'])
-        self.assertEqual(edit[edit.index('--add-assignee') + 1], 'vincent-ycw')
-        result, calls = self.run_step(ISSUE, OPEN_ISSUES=json.dumps([{'number': 5, 'title': 'Staging publish failed'}]),
-                                      ISSUE_VIEW=view)
-        self.assertNotIn('--add-assignee', calls[-1], 'no assignees input assigns no one')
+        body = calls[-1][calls[-1].index('--body') + 1]
+        self.assertTrue(body.startswith(opened + '\n\n<!-- report-failure: 1 repeats -->'))
+        self.assertTrue(body.endswith('\n\nDisk at 99% in C:\\tmp'))
 
     def test_a_success_closes_the_open_alert_issue_naming_the_passing_run(self):
         issues = json.dumps([{'number': 3, 'title': 'Staging publish failed again'},
