@@ -103,9 +103,8 @@ runs:
         if test -z "$issue"; then
           url="$(gh issue create --repo "$ALERT_REPOSITORY" --title "$TITLE" --label "$LABEL" --body "$body")"
           assign=()
-          IFS=',' read -ra logins <<<"$ASSIGNEES"
+          IFS=',' read -ra logins <<<"${ASSIGNEES//[[:space:]]/}"
           for login in "${logins[@]}"; do
-            login="${login//[[:space:]]/}"
             if test -n "$login"; then assign+=(--add-assignee "$login"); fi
           done
           if test "${#assign[@]}" -gt 0 && ! gh issue edit "${url##*/}" --repo "$ALERT_REPOSITORY" "${assign[@]}"; then

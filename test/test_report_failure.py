@@ -128,6 +128,10 @@ class ReportFailureTests(unittest.TestCase):
         result, calls = self.run_step(ISSUE, ASSIGNEES=' vincent-ycw , octocat,, ')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls[-1][-4:], ['--add-assignee', 'vincent-ycw', '--add-assignee', 'octocat'])
+        result, calls = self.run_step(ISSUE, ASSIGNEES='\n vincent-ycw,\n  octocat\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[-1][-4:], ['--add-assignee', 'vincent-ycw', '--add-assignee', 'octocat'],
+                         'a YAML block string over several lines keeps every login')
         result, calls = self.run_step(ISSUE, ASSIGNEES='  ,  ')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls[-1][1:3], ['issue', 'create'], 'no login left, so no assignment and no warning')
