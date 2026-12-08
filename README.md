@@ -2535,9 +2535,9 @@ Without a key, the default `present` state creates an unmarked comment.
 
 Raises an alert: opens one GitHub issue per alert title in the alert repository, assigned to the alert's owners, or updates the open one, and posts the same alert to a Slack incoming webhook. With `outcome: success` it closes the open alert issue instead. The issue carries the `label` input (`workflow-failure` by default), a label the block creates or updates. Only an open issue with that label whose title matches exactly is reused, so a closed issue or a similar title gets a new issue. The block looks through the 500 newest open issues with the label, so in a repository with more than that open, an older matching issue is missed and a new one is opened. The issue text names the title, the calling workflow and event, the run URL and the details; the Slack message names the title, the calling repository, the run URL and the details. For an alert that is not a workflow failure, such as an overdue pull request, `message` replaces the title line: the issue text becomes the message, the calling workflow and event and the run URL, then the details, and the Slack message becomes the message and the details.
 
-A new issue is assigned to the `assignees` input. If GitHub refuses an assignee, for example a login that can't be assigned in the alert repository, the block logs a warning and opens the issue without one, so the alert isn't lost. A repeat neither comments nor assigns: GitHub notifies everyone subscribed to an issue, its assignees included, of each new comment, and it sends no notification when an issue's text is edited. So a repeat rewrites one section at the end of the issue text, with the number of repeats and the latest run, and only the first failure notifies anyone. Only the latest repeat's run stays in the issue; the workflow's run history has the others. Keep `@mentions` out of `details` and `message`: a mention added by an edit does notify. The Slack message goes out on every failure.
+A new issue is assigned to the `assignees` input. If GitHub refuses an assignee, for example a login that can't be assigned in the alert repository, the block logs a warning and opens the issue without one, so the alert isn't lost. A repeat neither comments nor assigns: GitHub notifies everyone subscribed to an issue, its assignees included, of each new comment, and it sends no notification when an issue's text is edited. So a repeat rewrites one section at the end of the issue text, with the number of repeats and the latest run, and only the first failure notifies anyone. Only the latest repeat's run stays in the issue; the workflow's run history has the others. Keep `@mentions` out of `details` and `message`: a mention added by an edit does notify. The Slack message goes out on every failure. A caller that raises an alert only when what it reports changed, so that each alert is news, sets `notify-repeats: true`: each later alert is then a comment on the open issue, which notifies its subscribers.
 
-With `outcome: success`, run from a step or job that passes, the block closes the open issue with the same title and label, with a comment naming the passing run, and posts nothing to Slack; when no such issue is open it changes nothing. It creates no label then. Any `outcome` other than `failure` or `success` fails the block.
+With `outcome: success`, run from a step or job that passes, the block closes the open issue with the same title and label, with a comment naming the passing run, and posts nothing to Slack; when no such issue is open it changes nothing. It creates no label then. Any `outcome` other than `failure` or `success`, or `notify-repeats` other than `true` or `false`, fails the block. One step that runs on both outcomes and passes the job's status as `outcome`, as in the usage below, states the title once, so the issue a failure opens is the one a later passing run closes.
 
 A GitHub or Slack error fails the block; Slack still gets the alert when the GitHub step fails. The webhook URL reaches `curl` on standard input, never as an argument. It needs `gh`, `jq` and `curl`, which GitHub-hosted runners provide, and no checkout.
 
@@ -2553,13 +2553,14 @@ A GitHub or Slack error fails the block; Slack still gets the alert when the Git
 | `message` | string | No | `""` | Sentence for an alert that is not a workflow failure; replaces the title line in the issue and the Slack message |
 | `assignees` | string | No | `""` | Comma-separated GitHub logins assigned to a new alert issue; an issue GitHub refuses them for is opened without an assignee |
 | `outcome` | string | No | `failure` | `failure` raises the alert; `success` closes the open alert issue with this title, naming the run, and posts nothing to Slack |
+| `notify-repeats` | string | No | `false` | `true` comments on the open issue for each later alert, which notifies its subscribers; `false` updates the issue text without notifying anyone |
 | `slack-webhook-url` | secret | No | `""` | Slack incoming-webhook URL; Slack is skipped when it is empty |
 
 #### Usage
 
 ```yaml
-- name: Report the failure
-  if: failure()
+- name: Open, update or close the alert issue
+  if: ${{ !cancelled() }}
   uses: photon-hq/buildspace/.github/blocks/report-failure@<buildspace-commit-sha>
   with:
     token: ${{ github.token }}
@@ -2567,16 +2568,11 @@ A GitHub or Slack error fails the block; Slack still gets the alert when the Git
     title: Staging publish failed
     details: Pull request ${{ github.event.pull_request.html_url }}
     assignees: octocat
+    outcome: ${{ job.status == 'success' && 'success' || 'failure' }}
     slack-webhook-url: ${{ secrets.ALERTS_SLACK_WEBHOOK_URL }}
-- name: Close the alert after a passing run
-  if: success()
-  uses: photon-hq/buildspace/.github/blocks/report-failure@<buildspace-commit-sha>
-  with:
-    token: ${{ github.token }}
-    repository: ${{ github.repository }}
-    title: Staging publish failed
-    outcome: success
 ```
+
+In a job of its own after the jobs it reports on, the outcome comes from their results instead, for example `${{ contains(needs.*.result, 'failure') && 'failure' || 'success' }}`.
 
 #### Concurrent failures
 

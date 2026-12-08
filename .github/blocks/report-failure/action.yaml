@@ -31,6 +31,10 @@ inputs:
     description: "['failure'/'success'] failure raises the alert; success closes the open alert issue with this title, naming this run, and posts nothing to Slack"
     required: false
     default: 'failure'
+  notify-repeats:
+    description: "['true'/'false'] true comments on the open issue for each later alert, which notifies its subscribers, for a caller that raises an alert only when what it reports changed; false updates the issue text without notifying anyone"
+    required: false
+    default: 'false'
   slack-webhook-url:
     description: '[secret] Slack incoming-webhook URL; Slack is skipped when it is empty'
     required: false
@@ -50,11 +54,16 @@ runs:
         LABEL: ${{ inputs.label }}
         ASSIGNEES: ${{ inputs.assignees }}
         OUTCOME: ${{ inputs.outcome }}
+        NOTIFY_REPEATS: ${{ inputs.notify-repeats }}
       run: |
         set -euo pipefail
         case "$OUTCOME" in
           failure|success) ;;
           *) echo "::error::outcome must be failure or success, not '$OUTCOME'"; exit 1 ;;
+        esac
+        case "$NOTIFY_REPEATS" in
+          true|false) ;;
+          *) echo "::error::notify-repeats must be true or false, not '$NOTIFY_REPEATS'"; exit 1 ;;
         esac
         run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
         if test "$OUTCOME" = failure; then
@@ -87,6 +96,10 @@ runs:
             echo "::warning::Could not assign the alert issue to $ASSIGNEES; opening it without an assignee"
           fi
           gh issue create "${create[@]}"
+          exit 0
+        fi
+        if test "$NOTIFY_REPEATS" = true; then
+          gh issue comment "$issue" --repo "$ALERT_REPOSITORY" --body "$body"
           exit 0
         fi
         marker='<!-- report-failure:'

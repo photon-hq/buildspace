@@ -52,7 +52,7 @@ class ReportFailureTests(unittest.TestCase):
                         GITHUB_SERVER_URL='https://github.com', GITHUB_REPOSITORY='photon-hq/caller',
                         GITHUB_RUN_ID='42', GITHUB_WORKFLOW='Publish staging packages', GITHUB_EVENT_NAME='push',
                         GH_TOKEN='token', ALERT_REPOSITORY='photon-hq/alerts', TITLE='Staging publish failed',
-                        DETAILS='', MESSAGE='', LABEL='workflow-failure', ASSIGNEES='', OUTCOME='failure',
+                        DETAILS='', MESSAGE='', LABEL='workflow-failure', ASSIGNEES='', OUTCOME='failure', NOTIFY_REPEATS='false',
                         SLACK_WEBHOOK_URL='https://hooks.slack.test/T/B/X')
 
     def run_step(self, step, **env):
@@ -64,16 +64,18 @@ class ReportFailureTests(unittest.TestCase):
     def test_inputs_reach_each_step_and_slack_is_optional(self):
         self.assertEqual(ACTION['runs']['using'], 'composite')
         self.assertEqual(set(ACTION['inputs']), {'token', 'repository', 'title', 'details', 'label', 'message', 'assignees',
-                                                 'outcome', 'slack-webhook-url'})
+                                                 'outcome', 'notify-repeats', 'slack-webhook-url'})
         self.assertEqual(ACTION['inputs']['label']['default'], 'workflow-failure')
         self.assertEqual(ACTION['inputs']['assignees']['default'], '')
         self.assertEqual(ACTION['inputs']['outcome']['default'], 'failure')
+        self.assertEqual(ACTION['inputs']['notify-repeats']['default'], 'false')
         for name in ('token', 'repository', 'title'):
             self.assertEqual(ACTION['inputs'][name]['required'], 'true')
         self.assertEqual(ISSUE['env'], {'GH_TOKEN': '${{ inputs.token }}', 'ALERT_REPOSITORY': '${{ inputs.repository }}',
                                         'TITLE': '${{ inputs.title }}', 'DETAILS': '${{ inputs.details }}',
                                         'MESSAGE': '${{ inputs.message }}', 'LABEL': '${{ inputs.label }}',
-                                        'ASSIGNEES': '${{ inputs.assignees }}', 'OUTCOME': '${{ inputs.outcome }}'})
+                                        'ASSIGNEES': '${{ inputs.assignees }}', 'OUTCOME': '${{ inputs.outcome }}',
+                                        'NOTIFY_REPEATS': '${{ inputs.notify-repeats }}'})
         self.assertNotIn('if', ISSUE)
         self.assertEqual(SLACK['if'], "${{ !cancelled() && inputs.slack-webhook-url != '' && inputs.outcome != 'success' }}",
                          'Slack still gets the alert when the issue step fails, and a recovery posts nothing')
@@ -163,6 +165,22 @@ class ReportFailureTests(unittest.TestCase):
         body = calls[-1][calls[-1].index('--body') + 1]
         self.assertTrue(body.startswith(opened + '\n\n<!-- report-failure: 1 repeats -->'))
         self.assertTrue(body.endswith('\n\nDisk at 99% in C:\\tmp'))
+
+    def test_a_caller_that_alerts_only_on_a_change_can_have_each_repeat_comment(self):
+        issues = json.dumps([{'number': 5, 'title': 'Staging publish failed'}])
+        result, calls = self.run_step(ISSUE, OPEN_ISSUES=issues, NOTIFY_REPEATS='true', ASSIGNEES='vincent-ycw',
+                                      DETAILS='Pull request 7')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[-1], ['gh', 'issue', 'comment', '5', '--repo', 'photon-hq/alerts', '--body',
+                                     f'Staging publish failed: Publish staging packages (push) in photon-hq/caller, {RUN_URL}\n\n'
+                                     'Pull request 7'])
+        self.assertFalse(any(call[1:3] in (['issue', 'create'], ['issue', 'edit'], ['issue', 'view']) for call in calls))
+
+    def test_an_unknown_notify_repeats_value_fails_before_any_github_call(self):
+        result, calls = self.run_step(ISSUE, NOTIFY_REPEATS='yes')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("notify-repeats must be true or false, not 'yes'", result.stdout)
+        self.assertEqual(calls, [])
 
     def test_a_success_closes_the_open_alert_issue_naming_the_passing_run(self):
         issues = json.dumps([{'number': 3, 'title': 'Staging publish failed again'},
