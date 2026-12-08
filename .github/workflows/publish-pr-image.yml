@@ -1,0 +1,205 @@
+name: Publish PR image
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: ECR repository name
+        required: true
+        type: string
+      dockerfile:
+        required: true
+        type: string
+      context:
+        default: .
+        type: string
+      platform:
+        default: linux/amd64
+        type: string
+      runner:
+        default: ubuntu-24.04
+        type: string
+      aws-role:
+        required: true
+        type: string
+      aws-region:
+        default: us-west-1
+        type: string
+      build-args:
+        description: Newline-delimited non-secret build arguments (NAME=value); GIT_SHA is always the PR's head commit
+        default: ''
+        type: string
+    secrets:
+      build-secrets:
+        description: Newline-delimited BuildKit secrets (NAME=value)
+        required: false
+    outputs:
+      tag:
+        description: dev-pr<N>-<head commit, 7 hex digits>
+        value: ${{ jobs.publish.outputs.tag }}
+      digest:
+        description: Published or reused image digest
+        value: ${{ jobs.publish.outputs.digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    # A fork's run gets no OIDC token, and bot PRs are not tested in dev lanes.
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.type != 'Bot'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+      attestations: write
+      id-token: write
+    # A new push replaces the build of the previous one.
+    concurrency:
+      group: publish-pr-${{ github.repository }}-${{ inputs.image }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    # Set only once the tag names an attested image.
+    outputs:
+      tag: ${{ steps.reuse.outputs.tag || steps.tag.outputs.tag }}
+      digest: ${{ steps.reuse.outputs.digest || steps.tag.outputs.digest }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ${{ inputs.image }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Name the image after the PR and its head commit
+        id: identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The PR's own branch picks the image name, and it reaches Buildx
+          # options and the ECR error check, so it must be a plain repository name.
+          [[ ${#IMAGE} -ge 2 && ${#IMAGE} -le 256 && "$IMAGE" =~ ^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*$ ]] || {
+            echo "Not an ECR repository name: '$IMAGE'" >&2
+            exit 1
+          }
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Not a pull request number: '$PR_NUMBER'" >&2; exit 1; }
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Not a commit SHA: '$HEAD_SHA'" >&2; exit 1; }
+          echo "tag=dev-pr$PR_NUMBER-${HEAD_SHA:0:7}" >> "$GITHUB_OUTPUT"
+      # The head commit, not the merge commit GitHub tests: the tag names what
+      # was pushed.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Read the commit time
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          created=$(TZ=UTC git show -s --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd "$HEAD_SHA")
+          [[ "$created" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
+          echo "created=$created" >> "$GITHUB_OUTPUT"
+      - uses: aws-actions/configure-aws-credentials@633526dcc9c26211a4282d6d8de3d8b5cb7ad07b
+        with:
+          role-to-assume: ${{ inputs.aws-role }}
+          aws-region: ${{ inputs.aws-region }}
+      - uses: aws-actions/amazon-ecr-login@d539f0932e70871a027e9d5a9d8fc38589180a64
+        id: registry
+      # A rerun of the same commit reuses its image, once the image is shown to
+      # be this workflow's build for this repository and PR. Provenance from a
+      # pull_request run names GitHub's merge commit, which moves with the base
+      # branch, so the source digest is not checked.
+      - name: Reuse an existing image with its attestation
+        id: reuse
+        env:
+          IMAGE_TAG: ${{ steps.identity.outputs.tag }}
+          REGISTRY: ${{ steps.registry.outputs.registry }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if aws ecr describe-images --repository-name "$IMAGE" --image-ids "imageTag=$IMAGE_TAG" > "$RUNNER_TEMP/image.json" 2> "$RUNNER_TEMP/ecr-error"; then
+            digest=$(jq -er '.imageDetails[0].imageDigest' "$RUNNER_TEMP/image.json")
+            gh attestation verify "oci://$REGISTRY/$IMAGE@$digest" --repo "$GITHUB_REPOSITORY" \
+              --source-ref "refs/pull/$PR_NUMBER/merge" \
+              --signer-workflow photon-hq/buildspace/.github/workflows/publish-pr-image.yml
+            printf 'tag=%s\ndigest=%s\n' "$IMAGE_TAG" "$digest" >> "$GITHUB_OUTPUT"
+          elif ! grep -qF 'An error occurred (ImageNotFoundException)' "$RUNNER_TEMP/ecr-error"; then
+            cat "$RUNNER_TEMP/ecr-error" >&2
+            exit 1
+          fi
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5
+        if: steps.reuse.outputs.digest == ''
+      - name: Build and push by digest
+        id: build
+        if: steps.reuse.outputs.digest == ''
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          outputs: type=image,name=${{ steps.registry.outputs.registry }}/${{ inputs.image }},push-by-digest=true,name-canonical=true,push=true
+          platforms: ${{ inputs.platform }}
+          provenance: false
+          # GIT_SHA last, so a caller cannot replace the head commit.
+          build-args: |
+            ${{ inputs.build-args }}
+            GIT_SHA=${{ github.event.pull_request.head.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.event.pull_request.head.sha }}
+            org.opencontainers.image.created=${{ steps.source.outputs.created }}
+          secrets: |
+            ${{ secrets.build-secrets }}
+          # Reads main's cache from publish-image and writes none, so PR pushes
+          # never evict it.
+          cache-from: type=gha,scope=${{ inputs.image }}
+      - name: Attest the new image
+        id: attest
+        if: steps.reuse.outputs.digest == ''
+        continue-on-error: true
+        # A hung attempt ends here, leaving time for the retry.
+        timeout-minutes: 10
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ steps.registry.outputs.registry }}/${{ inputs.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Retry attestation once for this newly built image
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (steps.attest.outcome == 'failure' || steps.attest.outcome == 'cancelled') }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ steps.registry.outputs.registry }}/${{ inputs.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      # Re-putting the same manifest bytes adds the tag without changing the
+      # digest, and --image-digest makes the registry refuse anything else.
+      - name: Tag the attested image
+        id: tag
+        if: steps.reuse.outputs.digest == ''
+        env:
+          IMAGE_TAG: ${{ steps.identity.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws ecr batch-get-image --repository-name "$IMAGE" --image-ids "imageDigest=$DIGEST" \
+            --accepted-media-types application/vnd.oci.image.manifest.v1+json application/vnd.docker.distribution.manifest.v2+json \
+              application/vnd.oci.image.index.v1+json application/vnd.docker.distribution.manifest.list.v2+json \
+            --output json > "$RUNNER_TEMP/built-image.json"
+          jq -ej '.images[0].imageManifest' "$RUNNER_TEMP/built-image.json" > "$RUNNER_TEMP/built-manifest.json"
+          media_type=$(jq -er '.images[0].imageManifestMediaType' "$RUNNER_TEMP/built-image.json")
+          [[ "sha256:$(sha256sum "$RUNNER_TEMP/built-manifest.json" | cut -d' ' -f1)" == "$DIGEST" ]] || {
+            echo "The manifest read back does not hash to the attested $DIGEST" >&2
+            exit 1
+          }
+          # A cancelled run of the same commit may have tagged this digest
+          # already; the registry then answers ImageAlreadyExistsException.
+          if ! aws ecr put-image --repository-name "$IMAGE" --image-tag "$IMAGE_TAG" --image-digest "$DIGEST" \
+            --image-manifest "file://$RUNNER_TEMP/built-manifest.json" --image-manifest-media-type "$media_type" \
+            > /dev/null 2> "$RUNNER_TEMP/put-error"; then
+            grep -qF 'An error occurred (ImageAlreadyExistsException)' "$RUNNER_TEMP/put-error" || {
+              cat "$RUNNER_TEMP/put-error" >&2
+              exit 1
+            }
+          fi
+          printf 'tag=%s\ndigest=%s\n' "$IMAGE_TAG" "$DIGEST" >> "$GITHUB_OUTPUT"
