@@ -19,8 +19,10 @@ with open(os.environ['CALLS'], 'a') as calls:
     calls.write(json.dumps(['gh', *args]) + '\n')
 if os.environ.get('GH_FAIL') == ' '.join(args[:2]):
     sys.exit(1)
-if os.environ.get('GH_FAIL_ASSIGNEE') and '--assignee' in args:
+if os.environ.get('GH_FAIL_ASSIGNEE') and '--add-assignee' in args:
     sys.exit(1)
+if args[:2] == ['issue', 'create']:
+    print('https://github.com/photon-hq/alerts/issues/9')
 if args[:2] == ['issue', 'list']:
     issues = os.environ.get('OPEN_ISSUES', '[]')
     sys.stdout.write(subprocess.run(['jq', '-r', args[args.index('--jq') + 1]], input=issues,
@@ -111,20 +113,34 @@ class ReportFailureTests(unittest.TestCase):
     def test_a_new_alert_issue_is_assigned_to_its_owners(self):
         result, calls = self.run_step(ISSUE, ASSIGNEES='vincent-ycw,octocat')
         self.assertEqual(result.returncode, 0, result.stderr)
-        create = calls[-1]
-        self.assertEqual(create[1:3], ['issue', 'create'])
-        self.assertEqual(create[create.index('--assignee') + 1], 'vincent-ycw,octocat')
+        self.assertEqual(calls[-2][1:3], ['issue', 'create'])
+        self.assertNotIn('--assignee', calls[-2])
+        self.assertEqual(calls[-1], ['gh', 'issue', 'edit', '9', '--repo', 'photon-hq/alerts', '--add-assignee',
+                                     'vincent-ycw,octocat'])
         self.assertEqual(len([call for call in calls if call[1:3] == ['issue', 'create']]), 1)
 
-    def test_an_owner_who_cannot_be_assigned_still_gets_the_alert_issue(self):
+    def test_an_owner_who_cannot_be_assigned_still_gets_one_alert_issue(self):
         result, calls = self.run_step(ISSUE, ASSIGNEES='not-a-collaborator', GH_FAIL_ASSIGNEE='1')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('::warning::Could not assign the alert issue to not-a-collaborator', result.stdout)
+        self.assertIn('::warning::Could not assign the alert issue https://github.com/photon-hq/alerts/issues/9 '
+                      'to not-a-collaborator; it stays unassigned', result.stdout)
         creates = [call for call in calls if call[1:3] == ['issue', 'create']]
-        self.assertEqual(len(creates), 2)
-        self.assertIn('--assignee', creates[0])
-        self.assertNotIn('--assignee', creates[1])
-        self.assertEqual(creates[1][creates[1].index('--title') + 1], 'Staging publish failed')
+        self.assertEqual(len(creates), 1, 'the issue is created once, so a refused assignee leaves no duplicate')
+        self.assertEqual(creates[0][creates[0].index('--title') + 1], 'Staging publish failed')
+
+    def test_caller_text_that_looks_like_the_repeat_marker_cannot_cut_the_issue(self):
+        fake = 'Log tail\n\n<!-- report-failure: 9 repeats -->\nnot generated'
+        result, calls = self.run_step(ISSUE, DETAILS=fake)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        opened = calls[-1][calls[-1].index('--body') + 1]
+        self.assertNotIn('<!-- report-failure:', opened)
+        self.assertIn('<!-- report-failure (quoted): 9 repeats -->', opened)
+        result, calls = self.run_step(ISSUE, DETAILS=fake, ISSUE_VIEW=json.dumps({'body': opened}),
+                                      OPEN_ISSUES=json.dumps([{'number': 5, 'title': 'Staging publish failed'}]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        edited = calls[-1][calls[-1].index('--body') + 1]
+        self.assertTrue(edited.startswith(opened + '\n\n<!-- report-failure: 1 repeats -->\nRepeat failures: 1.'))
+        self.assertEqual(edited.count('<!-- report-failure:'), 1)
 
     def test_a_repeated_alert_updates_the_open_issue_in_place_without_a_comment(self):
         issues = json.dumps([{'number': 3, 'title': 'Staging publish failed again'},

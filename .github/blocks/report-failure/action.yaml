@@ -89,20 +89,19 @@ runs:
         if test -n "$DETAILS"; then body="${body}
 
         ${DETAILS}"; fi
+        marker='<!-- report-failure:'
+        body="${body//"$marker"/<!-- report-failure (quoted):}"
         if test -z "$issue"; then
-          create=(--repo "$ALERT_REPOSITORY" --title "$TITLE" --label "$LABEL" --body "$body")
-          if test -n "$ASSIGNEES" && gh issue create "${create[@]}" --assignee "$ASSIGNEES"; then exit 0; fi
-          if test -n "$ASSIGNEES"; then
-            echo "::warning::Could not assign the alert issue to $ASSIGNEES; opening it without an assignee"
+          url="$(gh issue create --repo "$ALERT_REPOSITORY" --title "$TITLE" --label "$LABEL" --body "$body")"
+          if test -n "$ASSIGNEES" && ! gh issue edit "${url##*/}" --repo "$ALERT_REPOSITORY" --add-assignee "$ASSIGNEES"; then
+            echo "::warning::Could not assign the alert issue ${url} to $ASSIGNEES; it stays unassigned"
           fi
-          gh issue create "${create[@]}"
           exit 0
         fi
         if test "$NOTIFY_REPEATS" = true; then
           gh issue comment "$issue" --repo "$ALERT_REPOSITORY" --body "$body"
           exit 0
         fi
-        marker='<!-- report-failure:'
         previous="$(gh issue view "$issue" --repo "$ALERT_REPOSITORY" --json body --jq '.body' | tr -d '\r')"
         repeats="$(sed -n "s/^${marker} \([0-9][0-9]*\) repeats -->$/\1/p" <<<"$previous" | tail -n 1)"
         repeats=$(( ${repeats:-0} + 1 ))
