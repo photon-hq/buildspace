@@ -43,6 +43,22 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Check the inputs
+      id: validate
+      shell: bash
+      env:
+        OUTCOME: ${{ inputs.outcome }}
+        NOTIFY_REPEATS: ${{ inputs.notify-repeats }}
+      run: |
+        set -euo pipefail
+        case "$OUTCOME" in
+          failure|success) ;;
+          *) echo "::error::outcome must be failure or success, not '$OUTCOME'"; exit 1 ;;
+        esac
+        case "$NOTIFY_REPEATS" in
+          true|false) ;;
+          *) echo "::error::notify-repeats must be true or false, not '$NOTIFY_REPEATS'"; exit 1 ;;
+        esac
     - name: Open, update or close the alert issue
       shell: bash
       env:
@@ -57,28 +73,21 @@ runs:
         NOTIFY_REPEATS: ${{ inputs.notify-repeats }}
       run: |
         set -euo pipefail
-        case "$OUTCOME" in
-          failure|success) ;;
-          *) echo "::error::outcome must be failure or success, not '$OUTCOME'"; exit 1 ;;
-        esac
-        case "$NOTIFY_REPEATS" in
-          true|false) ;;
-          *) echo "::error::notify-repeats must be true or false, not '$NOTIFY_REPEATS'"; exit 1 ;;
-        esac
         run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
         if test "$OUTCOME" = failure; then
           gh label create "$LABEL" --repo "$ALERT_REPOSITORY" --color B60205 --force >/dev/null
         fi
-        issue="$(gh issue list --repo "$ALERT_REPOSITORY" --state open --label "$LABEL" \
+        issues="$(gh issue list --repo "$ALERT_REPOSITORY" --state open --label "$LABEL" \
           --limit 500 --json number,title \
-          --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')"
+          --jq 'map(select(.title == env.TITLE)) | .[].number')"
         if test "$OUTCOME" = success; then
-          if test -n "$issue"; then
+          for issue in $issues; do
             gh issue close "$issue" --repo "$ALERT_REPOSITORY" --reason completed \
               --comment "Recovered: ${GITHUB_WORKFLOW} (${GITHUB_EVENT_NAME}) in ${GITHUB_REPOSITORY} passed, ${run_url}"
-          fi
+          done
           exit 0
         fi
+        issue="${issues%%$'\n'*}"
         if test -n "$MESSAGE"; then
           body="${MESSAGE}
 
@@ -93,7 +102,13 @@ runs:
         body="${body//"$marker"/<!-- report-failure (quoted):}"
         if test -z "$issue"; then
           url="$(gh issue create --repo "$ALERT_REPOSITORY" --title "$TITLE" --label "$LABEL" --body "$body")"
-          if test -n "$ASSIGNEES" && ! gh issue edit "${url##*/}" --repo "$ALERT_REPOSITORY" --add-assignee "$ASSIGNEES"; then
+          assign=()
+          IFS=',' read -ra logins <<<"$ASSIGNEES"
+          for login in "${logins[@]}"; do
+            login="${login//[[:space:]]/}"
+            if test -n "$login"; then assign+=(--add-assignee "$login"); fi
+          done
+          if test "${#assign[@]}" -gt 0 && ! gh issue edit "${url##*/}" --repo "$ALERT_REPOSITORY" "${assign[@]}"; then
             echo "::warning::Could not assign the alert issue ${url} to $ASSIGNEES; it stays unassigned"
           fi
           exit 0
@@ -103,12 +118,23 @@ runs:
           exit 0
         fi
         previous="$(gh issue view "$issue" --repo "$ALERT_REPOSITORY" --json body --jq '.body' | tr -d '\r')"
-        repeats="$(sed -n "s/^${marker} \([0-9][0-9]*\) repeats -->$/\1/p" <<<"$previous" | tail -n 1)"
-        repeats=$(( ${repeats:-0} + 1 ))
+        mapfile -t lines <<<"$previous"
+        kept="$previous"
+        repeats=0
+        section_line='^<!-- report-failure: ([0-9]+) repeats -->$'
+        for ((i = ${#lines[@]} - 1; i >= 0; i--)); do
+          if [[ ${lines[i]} =~ $section_line ]]; then
+            repeats=$((10#${BASH_REMATCH[1]}))
+            kept="$(printf '%s\n' "${lines[@]:0:i}")"
+            break
+          fi
+        done
+        repeats=$((repeats + 1))
         printf -v section '%s %d repeats -->\nRepeat failures: %d. The latest:\n\n%s' "$marker" "$repeats" "$repeats" "$body"
-        gh issue edit "$issue" --repo "$ALERT_REPOSITORY" --body "${previous%%$'\n\n'"$marker"*}"$'\n\n'"$section"
+        if test -n "$kept"; then section="${kept}"$'\n\n'"${section}"; fi
+        gh issue edit "$issue" --repo "$ALERT_REPOSITORY" --body "$section"
     - name: Post the alert to Slack
-      if: ${{ !cancelled() && inputs.slack-webhook-url != '' && inputs.outcome != 'success' }}
+      if: ${{ !cancelled() && steps.validate.outcome == 'success' && inputs.slack-webhook-url != '' && inputs.outcome == 'failure' }}
       shell: bash
       env:
         SLACK_WEBHOOK_URL: ${{ inputs.slack-webhook-url }}

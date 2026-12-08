@@ -10,7 +10,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTION = yaml.load((ROOT / '.github/blocks/report-failure/action.yaml').read_text(), Loader=yaml.BaseLoader)
-ISSUE, SLACK = ACTION['runs']['steps']
+VALIDATE, ISSUE, SLACK = ACTION['runs']['steps']
 RUN_URL = 'https://github.com/photon-hq/caller/actions/runs/42'
 GH = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys
@@ -78,9 +78,14 @@ class ReportFailureTests(unittest.TestCase):
                                         'MESSAGE': '${{ inputs.message }}', 'LABEL': '${{ inputs.label }}',
                                         'ASSIGNEES': '${{ inputs.assignees }}', 'OUTCOME': '${{ inputs.outcome }}',
                                         'NOTIFY_REPEATS': '${{ inputs.notify-repeats }}'})
-        self.assertNotIn('if', ISSUE)
-        self.assertEqual(SLACK['if'], "${{ !cancelled() && inputs.slack-webhook-url != '' && inputs.outcome != 'success' }}",
-                         'Slack still gets the alert when the issue step fails, and a recovery posts nothing')
+        self.assertEqual(VALIDATE['id'], 'validate')
+        self.assertEqual(VALIDATE['env'], {'OUTCOME': '${{ inputs.outcome }}', 'NOTIFY_REPEATS': '${{ inputs.notify-repeats }}'})
+        self.assertNotIn('if', VALIDATE)
+        self.assertNotIn('if', ISSUE, 'invalid inputs skip the issue step')
+        self.assertEqual(SLACK['if'],
+                         "${{ !cancelled() && steps.validate.outcome == 'success' && inputs.slack-webhook-url != '' "
+                         "&& inputs.outcome == 'failure' }}",
+                         'Slack still gets the alert when the issue step fails; invalid inputs and a recovery post nothing')
         self.assertEqual(SLACK['env'], {'SLACK_WEBHOOK_URL': '${{ inputs.slack-webhook-url }}', 'TITLE': '${{ inputs.title }}',
                                         'DETAILS': '${{ inputs.details }}', 'MESSAGE': '${{ inputs.message }}'})
 
@@ -115,9 +120,25 @@ class ReportFailureTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls[-2][1:3], ['issue', 'create'])
         self.assertNotIn('--assignee', calls[-2])
-        self.assertEqual(calls[-1], ['gh', 'issue', 'edit', '9', '--repo', 'photon-hq/alerts', '--add-assignee',
-                                     'vincent-ycw,octocat'])
+        self.assertEqual(calls[-1], ['gh', 'issue', 'edit', '9', '--repo', 'photon-hq/alerts',
+                                     '--add-assignee', 'vincent-ycw', '--add-assignee', 'octocat'])
         self.assertEqual(len([call for call in calls if call[1:3] == ['issue', 'create']]), 1)
+
+    def test_assignees_are_trimmed_and_empty_entries_dropped(self):
+        result, calls = self.run_step(ISSUE, ASSIGNEES=' vincent-ycw , octocat,, ')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[-1][-4:], ['--add-assignee', 'vincent-ycw', '--add-assignee', 'octocat'])
+        result, calls = self.run_step(ISSUE, ASSIGNEES='  ,  ')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[-1][1:3], ['issue', 'create'], 'no login left, so no assignment and no warning')
+        self.assertNotIn('::warning::', result.stdout)
+
+    def test_the_input_check_accepts_only_the_exact_values(self):
+        for outcome, notify in (('failure', 'false'), ('success', 'true')):
+            result, calls = self.run_step(VALIDATE, OUTCOME=outcome, NOTIFY_REPEATS=notify)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        result, _ = self.run_step(VALIDATE, OUTCOME='FAILURE')
+        self.assertNotEqual(result.returncode, 0, 'bash is case-sensitive where an expression == is not')
 
     def test_an_owner_who_cannot_be_assigned_still_gets_one_alert_issue(self):
         result, calls = self.run_step(ISSUE, ASSIGNEES='not-a-collaborator', GH_FAIL_ASSIGNEE='1')
@@ -172,6 +193,23 @@ class ReportFailureTests(unittest.TestCase):
         self.assertEqual(edit[:6], ['gh', 'issue', 'edit', '5', '--repo', 'photon-hq/alerts'])
         self.assertEqual(len(edit), 8, 'a repeat changes only the text: no assignee, label or other field')
 
+    def test_a_repeat_finds_its_section_however_the_text_above_it_was_edited(self):
+        cases = {
+            'zero-padded count': ('Opened\n\n<!-- report-failure: 08 repeats -->\nolder', 'Opened', 9),
+            'single newline above': ('Opened\n<!-- report-failure: 2 repeats -->\nolder', 'Opened', 3),
+            'section on the first line': ('<!-- report-failure: 4 repeats -->\nolder', '', 5),
+        }
+        for name, (previous, kept, count) in cases.items():
+            with self.subTest(name):
+                self.calls.unlink(missing_ok=True)
+                result, calls = self.run_step(ISSUE, ISSUE_VIEW=json.dumps({'body': previous}),
+                                              OPEN_ISSUES=json.dumps([{'number': 5, 'title': 'Staging publish failed'}]))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                body = calls[-1][calls[-1].index('--body') + 1]
+                section = f'<!-- report-failure: {count} repeats -->\nRepeat failures: {count}. The latest:\n\n'
+                self.assertEqual(body, (f'{kept}\n\n' if kept else '') + section +
+                                 f'Staging publish failed: Publish staging packages (push) in photon-hq/caller, {RUN_URL}')
+
     def test_a_repeat_keeps_percent_signs_and_backslashes_as_written(self):
         opened = 'Path C:\\alerts at 100% (\\n stays literal)'
         view = json.dumps({'body': opened})
@@ -193,7 +231,7 @@ class ReportFailureTests(unittest.TestCase):
         self.assertFalse(any(call[1:3] in (['issue', 'create'], ['issue', 'edit'], ['issue', 'view']) for call in calls))
 
     def test_an_unknown_notify_repeats_value_fails_before_any_github_call(self):
-        result, calls = self.run_step(ISSUE, NOTIFY_REPEATS='yes')
+        result, calls = self.run_step(VALIDATE, NOTIFY_REPEATS='yes')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("notify-repeats must be true or false, not 'yes'", result.stdout)
         self.assertEqual(calls, [])
@@ -209,6 +247,13 @@ class ReportFailureTests(unittest.TestCase):
                                      '--comment', f'Recovered: Publish staging packages (push) in photon-hq/caller passed, {RUN_URL}'])
         self.assertEqual(len(calls), 2)
 
+    def test_a_success_closes_every_open_alert_issue_with_the_title(self):
+        issues = json.dumps([{'number': 7, 'title': 'Staging publish failed'}, {'number': 5, 'title': 'Staging publish failed'}])
+        result, calls = self.run_step(ISSUE, OUTCOME='success', OPEN_ISSUES=issues)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([call[1:4] for call in calls[1:]], [['issue', 'close', '7'], ['issue', 'close', '5']],
+                         'two runs that failed at once can open two issues; a recovery closes both')
+
     def test_a_success_without_an_open_alert_issue_changes_nothing(self):
         result, calls = self.run_step(ISSUE, OUTCOME='success',
                                       OPEN_ISSUES=json.dumps([{'number': 3, 'title': 'Staging publish failed again'}]))
@@ -216,7 +261,7 @@ class ReportFailureTests(unittest.TestCase):
         self.assertEqual([call[1:3] for call in calls], [['issue', 'list']])
 
     def test_an_unknown_outcome_fails_before_any_github_call(self):
-        result, calls = self.run_step(ISSUE, OUTCOME='skipped')
+        result, calls = self.run_step(VALIDATE, OUTCOME='skipped')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("outcome must be failure or success, not 'skipped'", result.stdout)
         self.assertEqual(calls, [])

@@ -2537,7 +2537,7 @@ Raises an alert: opens one GitHub issue per alert title in the alert repository,
 
 The block opens a new issue, then assigns it to the `assignees` input. If GitHub refuses an assignee, for example a login that can't be assigned in the alert repository, the block logs a warning and the issue stays unassigned, so the alert is neither lost nor opened twice. A repeat neither comments nor assigns: GitHub notifies everyone subscribed to an issue, its assignees included, of each new comment, and it sends no notification when an issue's text is edited. So a repeat rewrites one section at the end of the issue text, with the number of repeats and the latest run, and only the first failure notifies anyone. Only the latest repeat's run stays in the issue; the workflow's run history has the others. Keep `@mentions` out of `details` and `message`: a mention added by an edit does notify. The block writes any `<!-- report-failure:` in the title, `message` or `details` as `<!-- report-failure (quoted):`, so caller text can't be taken for that section. The Slack message goes out on every failure. A caller that raises an alert only when what it reports changed, so that each alert is news, sets `notify-repeats: true`: each later alert is then a comment on the open issue, which notifies its subscribers.
 
-With `outcome: success`, run from a step or job that passes, the block closes the open issue with the same title and label, with a comment naming the passing run, and posts nothing to Slack; when no such issue is open it changes nothing. It creates no label then. Any `outcome` other than `failure` or `success`, or `notify-repeats` other than `true` or `false`, fails the block. One step that runs on both outcomes and passes the job's status as `outcome`, as in the usage below, states the title once, so the issue a failure opens is the one a later passing run closes. Report `success` only from a run that did the work that failed and passed it: a run whose work was skipped, or found nothing to do, proves nothing, so its condition should skip the block.
+With `outcome: success`, run from a step or job that passes, the block closes every open issue with the same title and label (two runs that failed at once can have opened two), each with a comment naming the passing run, and posts nothing to Slack; when no such issue is open it changes nothing. It creates no label then. Any `outcome` other than `failure` or `success`, or `notify-repeats` other than `true` or `false` (both checked case-sensitively), fails the block's first step, before any GitHub call, and posts nothing to Slack. One step that runs on both outcomes and passes the job's status as `outcome`, as in the usage below, states the title once, so the issue a failure opens is the one a later passing run closes. Report `success` only from a run that did the work that failed and passed it: a run whose work was skipped, or found nothing to do, proves nothing, so its condition should skip the block.
 
 A GitHub or Slack error fails the block; Slack still gets the alert when the GitHub step fails. The webhook URL reaches `curl` on standard input, never as an argument. It needs `gh`, `jq` and `curl`, which GitHub-hosted runners provide, and no checkout.
 
@@ -2551,7 +2551,7 @@ A GitHub or Slack error fails the block; Slack still gets the alert when the Git
 | `details` | string | No | `""` | Extra text for the issue and the Slack message, such as a pull request link |
 | `label` | string | No | `workflow-failure` | Label that marks alert issues; only an open issue with this label is reused |
 | `message` | string | No | `""` | Sentence for an alert that is not a workflow failure; replaces the title line in the issue and the Slack message |
-| `assignees` | string | No | `""` | Comma-separated GitHub logins assigned to a new alert issue; if GitHub refuses them, the issue stays unassigned |
+| `assignees` | string | No | `""` | Comma-separated GitHub logins assigned to a new alert issue; spaces and empty entries are ignored, and if GitHub refuses them, the issue stays unassigned |
 | `outcome` | string | No | `failure` | `failure` raises the alert; `success` closes the open alert issue with this title, naming the run, and posts nothing to Slack |
 | `notify-repeats` | string | No | `false` | `true` comments on the open issue for each later alert, which notifies its subscribers; `false` updates the issue text without notifying anyone |
 | `slack-webhook-url` | secret | No | `""` | Slack incoming-webhook URL; Slack is skipped when it is empty |
@@ -2577,7 +2577,7 @@ In a job of its own after the job it reports on, gate the job on a failure or on
 ```yaml
 report:
   needs: publish
-  if: ${{ failure() || needs.publish.result == 'success' }}
+  if: ${{ !cancelled() && (failure() || needs.publish.result == 'success') }}
   runs-on: ubuntu-latest
   permissions:
     issues: write
@@ -2593,7 +2593,7 @@ report:
 
 #### Concurrent failures
 
-The block looks for the open issue and then opens one, and it can't lock across runs. So two runs that fail at the same moment with the same title can both find no open issue and open two. If a caller's runs can fail at the same time, report from a job whose `concurrency` group is keyed on the title, with `queue: max`, which keeps up to 100 pending jobs: the reports then run one at a time, and each later one updates the issue the first one opened. Without `queue: max`, GitHub keeps only one pending job per group and cancels the others, and their alerts are lost. A concurrency group covers one repository, so it doesn't serialize reports that several repositories send to the same alert repository.
+The block looks for the open issue and then opens one, and it can't lock across runs. So two runs that fail at the same moment with the same title can both find no open issue and open two. If a caller's runs can fail at the same time, report from a job whose `concurrency` group is keyed on the title, with `queue: max`, which keeps up to 100 pending jobs: the reports then run one at a time, and each later one updates the issue the first one opened. If two issues were opened anyway, a failure updates the newest, and a recovery closes both. Without `queue: max`, GitHub keeps only one pending job per group and cancels the others, and their alerts are lost. A concurrency group covers one repository, so it doesn't serialize reports that several repositories send to the same alert repository.
 
 ```yaml
 report-failure:
