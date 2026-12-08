@@ -759,12 +759,17 @@ jobs:
   merging would publish nothing; a run whose pull request was pushed to or
   edited after it started leaves it to the newer run. A run whose build fails
   leaves the comment as the last successful run wrote it, naming the commit it
-  was computed for. It needs `pull-requests: write` on the stage call; with
-  only `pull-requests: read`, which the stage call always needs, the run
-  passes and warns. Add `edited` to the trigger so a title change updates it.
-  Leave `announce-version` off where merging only stages a candidate.
-- **Staging builds are still published.** Each run publishes the staging build
-  before its candidate, so pins on a staging version keep resolving.
+  was computed for. The version is computed against `main` as the run found it:
+  a release from another merge since then shows only once the pull request runs
+  again, after a push, an edit or a rerun of its latest run. The merge's own
+  run computes the version again from the latest release. It needs
+  `pull-requests: write` on the stage call; with only `pull-requests: read`,
+  which the stage call always needs, the run passes and warns. Add `edited` to
+  the trigger so a title change updates it. Leave `announce-version` off where
+  merging only stages a candidate.
+- **Staging builds are still published.** Each `main` run publishes the staging
+  build before its candidate, so pins on a staging version keep resolving. A
+  pull request's dry run publishes nothing.
 
 ---
 
