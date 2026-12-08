@@ -11,6 +11,10 @@ childProcess.execFileSync = (command, args, options) => {
   if (command === "git") {
     const operation = args[2];
     if (operation === "tag") return "v0.1.0\n";
+    if (operation === "merge-base") {
+      if (fixture.older) throw Object.assign(new Error("Command failed: git merge-base"), { status: 1 });
+      return "";
+    }
     if (operation === "log") {
       const paths = args.slice(args.indexOf("--") + 1);
       const commits = fixture.commits

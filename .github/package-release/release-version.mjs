@@ -127,6 +127,12 @@ export function releaseChanges({ repository, prefix, paths = [], head, branch = 
   if (!SHA.test(head)) throw new Error("An exact source commit is required");
   const git = (...args) => exec("git", ["-C", directory, ...args]);
   const from = latestReleaseTag(git("tag", "--list", `${prefix}*`).split("\n").filter(Boolean), prefix);
+  // An older commit, such as a re-run of a merge that a newer release already
+  // includes, differs from that release, and a level check would count the
+  // difference as a change. A pull request's run publishes nothing, and GitHub
+  // may not have rebuilt its merge commit on the newest main yet.
+  if (from && !pending && !follows(git, from, head))
+    throw new Error(`${head.slice(0, 12)} does not follow the latest release ${from}, so it cannot be released after it; release a newer commit of ${branch}`);
   const commits = git("log", "--first-parent", "--format=%H%x00%s%x00%b%x1e", from ? `${from}..${head}` : head, "--", ...paths)
     .split("\x1e")
     .map((entry) => entry.replace(/^\n/, ""))
@@ -150,6 +156,17 @@ export function releaseChanges({ repository, prefix, paths = [], head, branch = 
     changes.push({ number: pull.number, title: pull.title, ...classify(pull) });
   }
   return { from, base: from?.slice(prefix.length), changes };
+}
+
+/** Whether `commit` is `release` or comes after it. */
+function follows(git, release, commit) {
+  try {
+    git("merge-base", "--is-ancestor", release, commit);
+    return true;
+  } catch (error) {
+    if (error.status === 1) return false;
+    throw error;
+  }
 }
 
 /**
