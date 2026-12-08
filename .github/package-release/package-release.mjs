@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import semver from "semver";
 import {
-  cached, collect, GITHUB_PACKAGES, registryMetadata, releasedAsPacked, releaseNames, reportedPackages, stagedChannels, stagingVersion,
+  cached, collect, GITHUB_PACKAGES, registryMetadata, releasedAsPacked, releaseNames, reportedPackages, stagingVersion,
   stampSource,
 } from "./package-artifacts.mjs";
 import { crateVersionFindings, releasedCrates, resolveCandidate } from "./package-promotion.mjs";
@@ -51,6 +51,7 @@ export {
   workspaceManifest,
   crateDependencyFindings,
   stagedBuild,
+  latestStagingBuild,
   requireReviewers,
   resolveCandidate,
 } from "./package-promotion.mjs";
@@ -90,8 +91,6 @@ async function main() {
       paths: { type: "string", default: "" },
       production: { type: "string" },
       "signer-workflow": { type: "string" },
-      staging: { type: "string" },
-      "staging-package": { type: "string", default: "true" },
       suffix: { type: "string" },
       "tag-prefix": { type: "string", default: "" },
       "production-tag-prefix": { type: "string", default: "" },
@@ -159,8 +158,7 @@ async function main() {
       });
       for (const name of kept)
         console.log(`::notice::${name} is released with exactly these files; it is left as packed so it still matches its release`);
-      for (const directory of [values.staging, values.production].filter(Boolean))
-        await stampSource({ directory: resolve(directory), gitHead: values["git-head"], repository, kept, log: console.log });
+      await stampSource({ directory: resolve(values.production), gitHead: values["git-head"], repository, kept, log: console.log });
       return;
     }
     case "comment": {
@@ -188,7 +186,6 @@ async function main() {
     }
     case "collect": {
       const manifest = await collect({
-        stagingDirectory: values.staging ? resolve(values.staging) : undefined,
         productionDirectory: resolve(values.production),
         crateDirectory: values["crate-directory"] && resolve(values["crate-directory"]),
         crates: crates ?? [],
@@ -225,7 +222,7 @@ async function main() {
         [
           "### Staged packages",
           "",
-          ...packageTable(manifest, stagedChannels(manifest)),
+          ...packageTable(manifest, ["production"]),
           ...crateTable(manifest, manifest.stagingTag),
           "",
           `Promote with \`staging-version: ${stagingVersion(manifest)}\`.`,
@@ -243,7 +240,6 @@ async function main() {
       const { tag } = await publish({
         directory: resolve(values.directory),
         channel: values.channel,
-        stagingPackage: values["staging-package"] !== "false",
         dryRun: values["dry-run"],
         repository,
         sourceSha: values.channel === "staging" ? env.GITHUB_SHA : undefined,

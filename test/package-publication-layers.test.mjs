@@ -13,18 +13,20 @@ const a = "@photon-hq/b-plugin";
 const b = "@photon-hq/c-plugin";
 const umbrella = "@photon-hq/adapter";
 
-function packGraph(stagingOverride = {}, suffix = SUFFIX) {
-  for (const [channel, version] of [["production", BUMP.version], ["staging", BUMP.version + suffix]]) {
-    const graph = {
-      [umbrella]: { dependencies: { [a]: version, external: "^1" }, optionalDependencies: { [b]: version } },
-      [a]: { peerDependencies: { [base]: version } },
-      [b]: { optionalDependencies: { [base]: version } },
-      [base]: { devDependencies: { [umbrella]: "workspace:*" } },
-      ...(channel === "staging" ? stagingOverride : {}),
-    };
-    for (const [name, fields] of Object.entries(graph)) pack(join(root, channel), { name, version, ...fields });
-  }
+function packGraph(override = {}) {
+  const version = BUMP.version;
+  const graph = {
+    [umbrella]: { dependencies: { [a]: version, external: "^1" }, optionalDependencies: { [b]: version } },
+    [a]: { peerDependencies: { [base]: version } },
+    [b]: { optionalDependencies: { [base]: version } },
+    [base]: { devDependencies: { [umbrella]: "workspace:*" } },
+    ...override,
+  };
+  for (const [name, fields] of Object.entries(graph)) pack(join(root, "production"), { name, version, ...fields });
 }
+
+const publishProduction = (fake, overrides = {}) =>
+  publishWith(fake, { channel: "production", sourceSha: undefined, runId: "901", ...overrides });
 
 test("a failed production wave drains its siblings without releasing, then resumes from verified bytes", async () => {
   packGraph();
@@ -77,9 +79,9 @@ test("no dependent starts while a sibling is waiting for registry integrity", as
   const fake = world();
   const seen = Promise.withResolvers();
   const visible = Promise.withResolvers();
-  const version = BUMP.version + SUFFIX;
+  const version = BUMP.version;
   let wait = true;
-  const attempt = publishWith(fake, {
+  const attempt = publishProduction(fake, {
     registry: async (name) => {
       const metadata = await fake.registry(name);
       if (name === b && metadata.versions[version] && wait) delete metadata.versions[version];
@@ -96,43 +98,41 @@ test("no dependent starts while a sibling is waiting for registry integrity", as
   wait = false;
   visible.resolve();
   await attempt;
-  for (const pkg of packages) assert.equal(fake.state.published[`${pkg.name}@${version}`], pkg.staging.integrity);
+  for (const pkg of packages) assert.equal(fake.state.published[`${pkg.name}@${version}`], pkg.production.integrity);
 });
 
-test("retrying a failed stage job reuses the stored version; rebuilding stages a new attempt", async () => {
+test("retrying a failed publish job reuses the stored version; rebuilding stages a new attempt", async () => {
   packGraph();
   const { packages } = await collectBoth();
   const fake = world();
-  const byFile = new Map(packages.map((pkg) => [pkg.staging.file, pkg.name]));
-  await assert.rejects(publishWith(fake, { runPublish: (args) => {
+  const byFile = new Map(packages.map((pkg) => [pkg.production.file, pkg.name]));
+  await assert.rejects(publishProduction(fake, { runPublish: (args) => {
     if (byFile.get(basename(args[1])) === b) throw new Error("unavailable");
     fake.run("npm", args);
   } }), /unavailable/);
   fake.calls.length = 0;
-  await publishWith(fake, { runAttempt: "2" });
+  await publishProduction(fake, { runAttempt: "2" });
   assert.deepEqual(commands(fake.calls, "npm", "publish").map((call) => byFile.get(basename(call[2]))), [b, umbrella]);
   for (const { name } of packages) {
-    assert.equal((await fake.registry(name))["dist-tags"].staging, BUMP.version + SUFFIX);
+    assert.equal((await fake.registry(name))["dist-tags"].latest, BUMP.version);
     assert.deepEqual(fake.state.parking[name], {});
   }
 
-  for (const dir of ["staging", "production", "release"]) rmSync(join(root, dir), { recursive: true });
+  for (const dir of ["production", "release"]) rmSync(join(root, dir), { recursive: true });
   const suffix = "-staging.900.3";
-  packGraph({}, suffix);
+  packGraph();
   const rebuilt = await collectBoth({ suffix });
   fake.calls.length = 0;
   await publishWith(fake, { runAttempt: "3" });
-  assert.equal(commands(fake.calls, "npm", "publish").length, packages.length);
-  for (const { name, staging } of rebuilt.packages)
-    assert.equal((await fake.registry(name))["dist-tags"].staging, staging.version);
+  assert.equal(fake.state.releases[rebuilt.stagingTag].prerelease, true);
 });
 
 test("a corrupt registry response after publication blocks the next wave and every release tag", async () => {
   packGraph();
   await collectBoth();
   const fake = world();
-  const version = BUMP.version + SUFFIX;
-  await assert.rejects(publishWith(fake, { registry: async (name) => {
+  const version = BUMP.version;
+  await assert.rejects(publishProduction(fake, { registry: async (name) => {
     const metadata = await fake.registry(name);
     if (name === b && metadata.versions[version]) metadata.versions[version].dist.integrity = "wrong";
     return metadata;
@@ -144,17 +144,15 @@ test("a corrupt registry response after publication blocks the next wave and eve
 
 test("an HTTP 429 drains the first five publishers; a retry finishes the remaining batch", async (t) => {
   const plugins = Array.from({ length: 6 }, (_, i) => `@photon-hq/plugin-${i}`);
-  for (const [channel, version] of [["staging", BUMP.version + SUFFIX], ["production", BUMP.version]]) {
-    const directory = join(root, channel);
-    for (const name of plugins) pack(directory, { name, version });
-    pack(directory, { name: umbrella, version, dependencies: Object.fromEntries(plugins.map((name) => [name, version])) });
-  }
+  const directory = join(root, "production");
+  for (const name of plugins) pack(directory, { name, version: BUMP.version });
+  pack(directory, { name: umbrella, version: BUMP.version, dependencies: Object.fromEntries(plugins.map((name) => [name, BUMP.version])) });
   const { packages } = await collectBoth();
-  const files = new Map(packages.map((pkg) => [pkg.staging.file, pkg.name]));
+  const files = new Map(packages.map((pkg) => [pkg.production.file, pkg.name]));
   const fake = world();
   t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 429 }));
   const limited = registryMetadata("https://registry.npmjs.org");
-  await assert.rejects(publishWith(fake, {
+  await assert.rejects(publishProduction(fake, {
     registry: async (name) => {
       const data = await fake.registry(name);
       if (name === plugins[0] && Object.keys(data.versions).length) return limited(name);
@@ -168,33 +166,29 @@ test("an HTTP 429 drains the first five publishers; a retry finishes the remaini
   assert.deepEqual(commands(fake.calls, "npm", "dist-tag"), []);
 
   fake.calls.length = 0;
-  await publishWith(fake, { runAttempt: "2" });
+  await publishProduction(fake, { runAttempt: "2" });
   assert.deepEqual(sent(), [plugins[5], umbrella]);
-  for (const pkg of packages) assert.equal((await fake.registry(pkg.name))["dist-tags"].staging, pkg.staging.version);
+  for (const pkg of packages) assert.equal((await fake.registry(pkg.name))["dist-tags"].latest, pkg.production.version);
 });
 
-test("the offline dry run derives each channel's layers from that channel's verified tarballs", async () => {
-  packGraph({ [b]: { dependencies: { [a]: BUMP.version + SUFFIX } } });
+test("the offline dry run derives production layers from the verified tarballs", async () => {
+  packGraph({ [b]: { dependencies: { [a]: BUMP.version } } });
   await collectBoth();
   const forbidden = () => assert.fail("dry run attempted an external read or write");
-  for (const [channel, layers] of [["staging", [[base], [a], [b], [umbrella]]], ["production", [[base], [a, b], [umbrella]]]]) {
-    const logs = [];
-    await publishWith(world(), { channel, dryRun: true, registry: forbidden, run: forbidden, runPublish: forbidden, log: (line) => logs.push(line) });
-    assert.deepEqual(logs, layers.map((layer, index) => `${channel} layer ${index + 1}: ${layer.join(", ")}`));
-  }
+  const logs = [];
+  await publishProduction(world(), { dryRun: true, registry: forbidden, run: forbidden, runPublish: forbidden, log: (line) => logs.push(line) });
+  assert.deepEqual(logs, [[base], [a], [b], [umbrella]].map((layer, index) => `production layer ${index + 1}: ${layer.join(", ")}`));
 });
 
 test("a packed npm alias depends on its target, not its local import name", async () => {
-  for (const [channel, version] of [["production", BUMP.version], ["staging", BUMP.version + SUFFIX]]) {
-    const directory = join(root, channel);
-    pack(directory, { name: umbrella, version, dependencies: { sdk: `npm:${base}@${version}` } });
-    pack(directory, { name: base, version, optionalDependencies: { [umbrella]: "npm:third-party@^2" } });
-  }
+  const directory = join(root, "production");
+  pack(directory, { name: umbrella, version: BUMP.version, dependencies: { sdk: `npm:${base}@${BUMP.version}` } });
+  pack(directory, { name: base, version: BUMP.version, optionalDependencies: { [umbrella]: "npm:third-party@^2" } });
   const { packages } = await collectBoth();
   assert.deepEqual(packages.map((pkg) => pkg.name), [umbrella, base]);
   const fake = world();
-  await publishWith(fake);
-  assert.deepEqual(commands(fake.calls, "npm", "publish").map((call) => basename(call[2])), [packages[1].staging.file, packages[0].staging.file]);
+  await publishProduction(fake);
+  assert.deepEqual(commands(fake.calls, "npm", "publish").map((call) => basename(call[2])), [packages[1].production.file, packages[0].production.file]);
   assert.deepEqual(await dependencyFindings([
     { name: base, version: BUMP.version, manifest: { optionalDependencies: { [umbrella]: "npm:third-party@^2" } } },
     { name: umbrella, version: BUMP.version, manifest: { optionalDependencies: { sdk: `npm:${base}@0.0.1` } } },
@@ -202,7 +196,7 @@ test("a packed npm alias depends on its target, not its local import name", asyn
 });
 
 for (const [description, fields, message] of [
-  ["a cycle in staging", { peerDependencies: { [umbrella]: "*" } }, /depend on each other/],
+  ["a dependency cycle", { peerDependencies: { [umbrella]: "*" } }, /depend on each other/],
   ["a self-cycle", { dependencies: { [base]: "*" } }, /depend on each other/],
   ["malformed optional dependencies", { optionalDependencies: [a] }, /invalid optionalDependencies/],
 ]) {
@@ -211,14 +205,14 @@ for (const [description, fields, message] of [
     const manifest = await collectBoth();
     packGraph({ [base]: fields });
     await assert.rejects(collectBoth(), message);
-    const staged = manifest.packages.find(({ name }) => name === base).staging;
-    const from = join(root, "staging", staged.file);
-    copyFileSync(from, join(root, "release", staged.file));
+    const candidate = manifest.packages.find(({ name }) => name === base).production;
+    const from = join(root, "production", candidate.file);
+    copyFileSync(from, join(root, "release", candidate.file));
     const bytes = readFileSync(from);
-    Object.assign(staged, { integrity: integrity(bytes), sha256: sha256(bytes) });
+    Object.assign(candidate, { integrity: integrity(bytes), sha256: sha256(bytes) });
     writeFileSync(join(root, "release", "release-manifest.json"), JSON.stringify(manifest));
     const fake = world();
-    await assert.rejects(publishWith(fake), message);
+    await assert.rejects(publishProduction(fake), message);
     assert.deepEqual(fake.calls, []);
   });
 }
@@ -257,8 +251,8 @@ test("npm child processes overlap and keep private scratch state without changin
   process.env = { PATH: `${bin}:${env.PATH}`, HOME: root, RECORDS: records, NPM_CONFIG_USERCONFIG: join(root, "npmrc") };
   t.after(() => { process.env = env; });
   const fake = world();
-  const candidates = new Map(packages.map((pkg) => [pkg.name, pkg.staging]));
-  await publishWith(fake, {
+  const candidates = new Map(packages.map((pkg) => [pkg.name, pkg.production]));
+  await publishProduction(fake, {
     runPublish: undefined,
     registry: async (name) => {
       const { version, file, integrity } = candidates.get(name);
@@ -267,8 +261,8 @@ test("npm child processes overlap and keep private scratch state without changin
     },
   });
   const dirs = new Set();
-  for (const { staging } of packages) {
-    const { cwd, cache, tmp, data, config } = JSON.parse(readFileSync(join(records, staging.file)));
+  for (const { production } of packages) {
+    const { cwd, cache, tmp, data, config } = JSON.parse(readFileSync(join(records, production.file)));
     assert.equal(config, "registry=https://registry.invalid\n");
     assert.deepEqual([tmp, data, cache], [cwd, cwd, join(cwd, "cache")]);
     assert.equal(existsSync(cwd), false);

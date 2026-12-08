@@ -369,15 +369,14 @@ the same commit are staged and promoted with them.
 
 Each main push computes the build's version `X.Y.Z` from the pull requests merged
 since the latest production release (see **Versions** below), then packs the
-caller's packages twice from the same checkout: a staging build
-`X.Y.Z-staging.<run id>.<attempt>`, published under the `staging` dist-tag, and
-the production candidate `X.Y.Z`. With `staging-package: false` it packs and
-publishes only the candidate (see [publishing on merge](#publishing-on-merge)).
-The packs are attested and attached to
+caller's production candidate `X.Y.Z` from the checkout. No `X.Y.Z-staging.*`
+package is published to the registry, and the `staging` dist-tag is left
+untouched. The packs are attested and attached to
 a GitHub prerelease, `<repository>-staging-<staging version>`, with a
 `release-manifest.json` holding their checksums and source commit. Promotion
 publishes a build's stored candidates under `latest` after an environment
-reviewer approves; nothing is rebuilt.
+reviewer approves (or right after staging when [publishing on merge](#publishing-on-merge));
+nothing is rebuilt.
 
 ```yaml
 # .github/workflows/publish-staging.yml
@@ -390,7 +389,7 @@ jobs:
     uses: photon-hq/buildspace/.github/workflows/package-stage.yml@<reviewed-commit-sha>
     permissions:
       contents: write
-      packages: write
+      packages: read
       actions: read
       attestations: write
       id-token: write
@@ -401,10 +400,6 @@ jobs:
       pack: pnpm release:pack
       paths: packages/adapter scripts/pack.mjs # optional: what counts toward the version
       crates: acme-adapter # optional: Rust crates released with the packages
-      downstream: api web
-    secrets:
-      APP_ID: ${{ secrets.APP_ID }}
-      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 ```
 
 ```yaml
@@ -414,7 +409,7 @@ on:
   workflow_dispatch:
     inputs:
       staging-version:
-        description: Staging build to promote; blank promotes the current staging tag
+        description: Staging build to promote; blank promotes the latest staging prerelease
         default: ''
 jobs:
   promote:
@@ -427,6 +422,10 @@ jobs:
       # id-token: write  # required when registry: https://registry.npmjs.org
     with:
       staging-version: ${{ inputs.staging-version }}
+      downstream: api web
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 ```
 
 These were `npm-stage.yml` and `npm-promote.yml` before crates joined them. A caller
@@ -449,14 +448,13 @@ was computed from, then the run waits for the `production` environment's
 reviewers. After approval it publishes the candidates, creates the `vX.Y.Z` tag and Release on the
 source commit, and moves `latest`.
 
-- **The `pack` script** is the caller's. It runs twice, with `RELEASE_CHANNEL`
-  (`staging` or `production`), `RELEASE_VERSION` (the build's `X.Y.Z`),
-  `RELEASE_SUFFIX` (`-staging.<run id>.<attempt>`, or empty) and
-  `PACK_DESTINATION`. It must write one `.tgz` per package to
-  `PACK_DESTINATION`, each versioned `$RELEASE_VERSION$RELEASE_SUFFIX`, and
-  test what it packed. It must leave tracked files unchanged; the job fails
-  otherwise. `verify` runs once before both packs. Both run with
-  `NODE_AUTH_TOKEN` able to read packages.
+- **The `pack` script** is the caller's. It runs once for the production
+  candidate, with `RELEASE_CHANNEL` (`production`), `RELEASE_VERSION` (the
+  build's `X.Y.Z`), `RELEASE_SUFFIX` (empty) and `PACK_DESTINATION`. It must
+  write one `.tgz` per package to `PACK_DESTINATION`, each versioned
+  `$RELEASE_VERSION`, and test what it packed. It must leave tracked files
+  unchanged; the job fails otherwise. `verify` runs once before packing. Both
+  run with `NODE_AUTH_TOKEN` able to read packages.
 - **Another private registry.** When the lockfile also resolves packages from a
   registry other than GitHub Packages, pass a read-only token for it as the
   `INSTALL_TOKEN` secret and use it in `install`, for example
@@ -489,8 +487,6 @@ source commit, and moves `latest`.
   gives each promote call its own `artifact-name` as well. Give each its own
   `paths` too, usually the paths its push trigger filters on, so a change to one
   package, or to a service beside them, does not version the others.
-  The calls share the run's staging suffix, so a later one (`needs:` the
-  earlier) can depend on the staging version the earlier one publishes.
 - **A repository whose `vX.Y.Z` tags already name something else**, such as a
   service that has its own releases, sets `production-tag-prefix` to `<name>-v`
   in both workflows. Its packages are then released as `<name>-vX.Y.Z`, and
@@ -499,9 +495,9 @@ source commit, and moves `latest`.
   under another. Crates always use `vX.Y.Z`, so a build with `crates` cannot
   set a prefix.
 - **Trust boundaries.** Only the build job runs caller code, and it can read but
-  not write. A separate job attests the files and publishes them, after
+  not write. A separate job attests the files and attaches them, after
   rebuilding every manifest claim (source commit, run, scope, versions, tags,
-  order, staging packages) from the files themselves and its own run. The staging
+  order) from the files themselves and its own run. The staging
   job uses the `environment` input (default `staging`); restrict that
   environment to `main`. Promotion requires `main`, verifies each candidate's
   checksum and its attestation (signer `photon-hq/buildspace/.github/workflows/package-stage.yml`,
@@ -543,13 +539,13 @@ source commit, and moves `latest`.
   must match at promotion, ignoring order and duplicate entries. Older manifests
   without it retain the selection derived from their package and registry.
   Names that map to one release filename, such as `@app/core` and `app-core`,
-  are rejected before collection writes any files. The staging build and the promoted
+  are rejected before collection writes any files. The promoted
   candidates are published through npm trusted publishing, with provenance and
   no token, by npm 11.21.1: trusted publishing manages dist-tags from npm 11.21.0.
-  Before enabling staging publication, give every selected package a trusted
-  publisher for the staging caller, for example `publish.yml` with environment
-  `staging`. Configure each package's promotion publisher shortly before its
-  first promotion, for example `promote.yml` with environment `production`.
+  Configure each selected package's trusted publisher for the promotion caller
+  shortly before its first promotion, for example `promote.yml` with environment
+  `production`. Staging attaches the candidates to a GitHub prerelease and does
+  not publish to npmjs, so no staging publisher is needed.
   [New publishers expire](https://docs.npmjs.com/trusted-publishers/#trusted-publisher-configuration-expiry)
   unless their first successful publish occurs within two days of creation;
   staging does not validate the separate promotion publisher. Delete and recreate
@@ -733,7 +729,7 @@ jobs:
     uses: photon-hq/buildspace/.github/workflows/package-stage.yml@<reviewed-commit-sha>
     permissions:
       contents: write
-      packages: write
+      packages: read
       actions: read
       attestations: write
       id-token: write
@@ -743,7 +739,6 @@ jobs:
       pack: pnpm release:pack
       dry-run: ${{ github.event_name == 'pull_request' }}
       announce-version: true
-      staging-package: false
   promote:
     needs: stage
     if: github.event_name == 'push'
@@ -789,15 +784,15 @@ jobs:
   which the stage call always needs, the run passes and warns. Add `edited` to
   the trigger so a title change updates it. Leave `announce-version` off where
   merging only stages a candidate.
-- **Only the stable version is published.** With `staging-package: false`, a
-  `main` run publishes no `X.Y.Z-staging.*` package and leaves the `staging`
-  dist-tag where it was. The stage call still creates the build's prerelease,
-  which holds the candidates and names the build, and outputs its
-  `staging-version`; pass it to promote as above, because promote's blank
-  default reads the `staging` dist-tag. Downstream repositories are notified
-  when promote publishes the release. Leave `staging-package` on while anything
-  installs this package's staging versions. A pull request's dry run publishes
-  nothing.
+- **Only the stable version is published.** Upgrading a repository's BuildSpace
+  pin to this version stops publishing `X.Y.Z-staging.*` packages and leaves the
+  `staging` dist-tag untouched. Move the pin in the same pull request that
+  switches the repository to publishing on merge (or once nothing installs its
+  staging versions). The stage call still creates the build's prerelease, which
+  holds the candidates and names the build, and outputs its `staging-version`;
+  a manual promote call with a blank `staging-version` promotes the latest
+  staging prerelease. Downstream repositories are notified when promote
+  publishes the release. A pull request's dry run publishes nothing.
 
 ---
 

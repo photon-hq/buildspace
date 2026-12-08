@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       pack:
-        description: Script that packs the caller's packages into $PACK_DESTINATION at version $RELEASE_VERSION$RELEASE_SUFFIX
+        description: Script that packs the caller's packages into $PACK_DESTINATION at version $RELEASE_VERSION
         required: true
         type: string
       verify:
@@ -71,10 +71,6 @@ on:
       environment:
         default: staging
         type: string
-      downstream:
-        description: Space-separated repositories of the same owner to notify after publishing
-        default: ''
-        type: string
       dry-run:
         description: Verify and pack only; the only mode allowed outside main
         default: false
@@ -83,15 +79,7 @@ on:
         description: Comment on each pull request with the version its merge publishes, for a caller whose promote call sets merge-approves; the call must grant pull-requests write
         default: false
         type: boolean
-      staging-package:
-        description: Publish the build's packages as X.Y.Z-staging.<run>.<attempt> under the staging dist-tag; a caller whose promote call sets merge-approves turns it off, and its staging release still holds the candidates and names the build for promote
-        default: true
-        type: boolean
     secrets:
-      APP_ID:
-        required: false
-      APP_PRIVATE_KEY:
-        required: false
       INSTALL_TOKEN:
         description: Read-only token for a registry the install script needs besides GitHub Packages; only that script sees it, as $INSTALL_TOKEN
         required: false
@@ -264,30 +252,22 @@ jobs:
           done
           mkdir -p "$RUNNER_TEMP/pack/crates"
           cp "$RUNNER_TEMP"/cargo/package/*.crate "$RUNNER_TEMP/pack/crates/"
-      # Both packs come from the same checkout; neither may change tracked files.
-      - name: Pack the staging build and its production candidate
+      # The pack comes from a clean checkout and may not change tracked files.
+      - name: Pack the production candidate
         env:
           PACK: ${{ inputs.pack }}
           RELEASE_VERSION: ${{ steps.level.outputs.version }}
-          STAGING_SUFFIX: -staging.${{ github.run_id }}.${{ github.run_attempt }}
-          STAGING_PACKAGE: ${{ inputs.staging-package }}
         run: |
           set -euo pipefail
           test -z "$(git status --porcelain --untracked-files=no)"
-          channels=(production)
-          if [[ "$STAGING_PACKAGE" == true ]]; then channels=(staging production); fi
-          for channel in "${channels[@]}"; do
-            suffix=""
-            if [[ "$channel" == staging ]]; then suffix="$STAGING_SUFFIX"; fi
-            mkdir -p "$RUNNER_TEMP/pack/$channel"
-            RELEASE_CHANNEL="$channel" RELEASE_SUFFIX="$suffix" PACK_DESTINATION="$RUNNER_TEMP/pack/$channel" \
-              bash -euo pipefail -c "$PACK"
-            if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
-              git status --short --untracked-files=no >&2
-              echo "::error::The pack script changed tracked files; restore them before it exits" >&2
-              exit 1
-            fi
-          done
+          mkdir -p "$RUNNER_TEMP/pack/production"
+          RELEASE_CHANNEL=production RELEASE_SUFFIX="" PACK_DESTINATION="$RUNNER_TEMP/pack/production" \
+            bash -euo pipefail -c "$PACK"
+          if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+            git status --short --untracked-files=no >&2
+            echo "::error::The pack script changed tracked files; restore them before it exits" >&2
+            exit 1
+          fi
       # npm records both when it publishes a Git checkout; a packed .tgz has
       # neither. The commit is the newest to touch paths, so a build whose
       # paths did not change packs the same bytes as the build released before.
@@ -298,10 +278,9 @@ jobs:
         env:
           SOURCE_COMMIT: ${{ needs.version.outputs.source-commit }}
           BUMP: ${{ steps.level.outputs.bump }}
-          STAGING_DIRECTORY: ${{ inputs.staging-package && format('{0}/pack/staging', runner.temp) || '' }}
         run: |
           node "$RELEASE_TOOLS/package-release.mjs" stamp --git-head "$SOURCE_COMMIT" --bump "$BUMP" \
-            --staging="$STAGING_DIRECTORY" --production "$RUNNER_TEMP/pack/production"
+            --production "$RUNNER_TEMP/pack/production"
       - name: Collect
         id: collect
         env:
@@ -313,10 +292,9 @@ jobs:
           CRATES: ${{ inputs.crates }}
           BUMP: ${{ steps.level.outputs.bump }}
           STAGING_SUFFIX: -staging.${{ github.run_id }}.${{ github.run_attempt }}
-          STAGING_DIRECTORY: ${{ inputs.staging-package && format('{0}/pack/staging', runner.temp) || '' }}
         run: |
           node "$RELEASE_TOOLS/package-release.mjs" collect \
-            --staging="$STAGING_DIRECTORY" --production "$RUNNER_TEMP/pack/production" \
+            --production "$RUNNER_TEMP/pack/production" \
             --crates="$CRATES" --crate-directory "$RUNNER_TEMP/pack/crates" --bump "$BUMP" \
             --suffix="$STAGING_SUFFIX" --package "$PACKAGE" --package-selection "$PACKAGE_SELECTION" --tag-prefix "$TAG_PREFIX" \
             --production-tag-prefix "$PRODUCTION_TAG_PREFIX" --registry "$REGISTRY" \
@@ -361,7 +339,7 @@ jobs:
             --production-tag-prefix "$PRODUCTION_TAG_PREFIX" --package "$PACKAGE" \
             --package-selection "$PACKAGE_SELECTION" --registry "$REGISTRY" --packages "$PACKAGES"
 
-  # Never runs the caller's code: it attests and publishes the build job's files.
+  # Never runs the caller's code: it attests and attaches the build job's files.
   publish:
     needs: [version, build, verify-ci]
     if: github.ref == 'refs/heads/main' && !inputs.dry-run
@@ -370,7 +348,6 @@ jobs:
     environment: ${{ inputs.environment }}
     permissions:
       contents: write
-      packages: write
       attestations: write
       id-token: write
     concurrency:
@@ -378,20 +355,11 @@ jobs:
       cancel-in-progress: false
     env:
       GH_TOKEN: ${{ github.token }}
-      NODE_AUTH_TOKEN: ${{ github.token }}
     steps:
       - *fetch-release-tools
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
-          # npm sends a scoped package to its scope's registry whatever --registry says,
-          # so the owner's scope maps to GitHub Packages only when publishing there.
-          registry-url: ${{ inputs.registry != 'https://registry.npmjs.org' && 'https://npm.pkg.github.com' || '' }}
-          scope: ${{ inputs.registry != 'https://registry.npmjs.org' && format('@{0}', github.repository_owner) || '' }}
-      # Trusted publishing manages dist-tags from npm 11.21.0.
-      - name: Install the npm that publishes through trusted publishing
-        if: inputs.registry == 'https://registry.npmjs.org'
-        run: npm install --global npm@11.21.1 --ignore-scripts --no-audit --no-fund
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ inputs.artifact-name }}
@@ -416,48 +384,8 @@ jobs:
           CRATES: ${{ inputs.crates }}
           BUMP: ${{ needs.version.outputs.bump }}
           REQUIRED_LEVEL: ${{ inputs.level-check != '' && needs.build.outputs.required-level || '' }}
-          STAGING_PACKAGE: ${{ inputs.staging-package }}
         run: |
           node "$RELEASE_TOOLS/package-release.mjs" publish --channel staging --directory "$RUNNER_TEMP/package-release" \
             --package "$PACKAGE" --package-selection "$PACKAGE_SELECTION" --tag-prefix "$TAG_PREFIX" \
             --production-tag-prefix "$PRODUCTION_TAG_PREFIX" --registry "$REGISTRY" --crates="$CRATES" --bump "$BUMP" \
-            --required-level="$REQUIRED_LEVEL" --staging-package="$STAGING_PACKAGE"
-
-  # Without staging packages there is nothing new to update to until promote
-  # publishes the release, and promote notifies downstream itself.
-  notify-downstream:
-    needs: publish
-    if: inputs.downstream != '' && inputs.staging-package
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    continue-on-error: true
-    permissions: {}
-    steps:
-      - name: List downstream repositories
-        id: downstream
-        env:
-          DOWNSTREAM: ${{ inputs.downstream }}
-        run: echo "repositories=$(echo $DOWNSTREAM | tr ' ' ',')" >> "$GITHUB_OUTPUT"
-      - name: Mint dispatch token
-        id: app
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.downstream.outputs.repositories }}
-          permission-contents: write
-          permission-metadata: read
-      - name: Ask downstream repositories to check for updates
-        env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-          DOWNSTREAM: ${{ inputs.downstream }}
-        run: |
-          failed=0
-          for repo in $DOWNSTREAM; do
-            gh api "repos/$GITHUB_REPOSITORY_OWNER/$repo/dispatches" --method POST \
-              -f event_type=internal-package-published \
-              -f "client_payload[source]=$GITHUB_REPOSITORY" \
-              -f "client_payload[sha]=$GITHUB_SHA" || failed=1
-          done
-          exit "$failed"
+            --required-level="$REQUIRED_LEVEL"

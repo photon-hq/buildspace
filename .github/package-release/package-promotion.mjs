@@ -234,6 +234,19 @@ export function stagedBuild({ repository, names, sourceSha, run = exec }) {
   throw new Error(`${build.tag} is more than 1000 stage runs old; promote it by its staging version`);
 }
 
+/** The newest staging prerelease of this package line, as its staging version. */
+export function latestStagingBuild({ repository, names, run = exec }) {
+  for (let page = 1; ; page++) {
+    const releases = JSON.parse(run("gh", ["api", `repos/${repository}/releases?per_page=100&page=${page}`]));
+    for (const release of releases) {
+      if (!release.prerelease || release.draft || !release.tag_name?.startsWith(names.tagPrefix)) continue;
+      const version = release.tag_name.slice(names.tagPrefix.length);
+      if (/-staging\.(\d+)\.(\d+)$/.test(version) && semver.valid(version)) return version;
+    }
+    if (releases.length < 100) return undefined;
+  }
+}
+
 /**
  * Promotion waits for people: the environment must exist and require a
  * reviewer, unless a trusted actor's own dispatch, or the reviewed merge to
@@ -285,7 +298,7 @@ export async function resolveCandidate({
     requested ||
     (sourceSha
       ? stagedBuild({ repository, names, sourceSha, run })
-      : (await lookup(names.primary))["dist-tags"].staging);
+      : latestStagingBuild({ repository, names, run }));
   if (!version) throw new Error(`${names.primary} has no staging build`);
   const tag = `${names.tagPrefix}${version}`;
   await mkdir(output, { recursive: true });
@@ -308,7 +321,7 @@ export async function resolveCandidate({
   const files = [...manifest.packages.map((pkg) => pkg.production.file), ...manifest.crates.map(({ file }) => file)];
   for (const file of files)
     run("gh", ["release", "download", tag, "--repo", repository, "--pattern", file, "--dir", output, "--clobber"]);
-  await verifyManifest(output, manifest, { repository, packageInput, packageSelection, tagPrefix, productionTagPrefix, registryUrl, channels: ["production"] });
+  await verifyManifest(output, manifest, { repository, packageInput, packageSelection, tagPrefix, productionTagPrefix, registryUrl });
   for (const file of files)
     run("gh", [
       "attestation",

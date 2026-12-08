@@ -13,7 +13,6 @@ const PUBLIC = { packageInput: "@photon-ai/otel", registryUrl: NPMJS, bump: bump
 const PUBLIC_STAGING = `3.9.0${SUFFIX}`;
 
 function packPublic() {
-  pack(join(root, "staging"), { name: "@photon-ai/otel", version: PUBLIC_STAGING });
   pack(join(root, "production"), { name: "@photon-ai/otel", version: "3.9.0" });
 }
 
@@ -33,7 +32,6 @@ test("a public package is named by the package input and keeps to its scope on n
   assert.equal(manifest.productionTag, "v3.9.0");
   await assert.rejects(collectBoth({ registryUrl: NPMJS }), /named by the package input/);
   await assert.rejects(collectBoth({ ...PUBLIC, registryUrl: "https://registry.example.com" }), /Unsupported registry/);
-  pack(join(root, "staging"), { name: "@photon-hq/adapter", version: `1.0.0${SUFFIX}` });
   pack(join(root, "production"), { name: "@photon-hq/adapter", version: "1.0.0" });
   await assert.rejects(collectBoth(PUBLIC), /not in the release selection @photon-ai\//);
 });
@@ -55,29 +53,28 @@ test("npmjs accepts an unscoped package input and still rejects invalid names", 
 
 test("an unscoped npmjs build stages and promotes exactly its named package", async () => {
   const options = { ...PUBLIC, packageInput: "dsh-imessage" };
-  for (const [directory, version] of [["staging", PUBLIC_STAGING], ["production", "3.9.0"]])
-    pack(join(root, directory), { name: options.packageInput, version, dependencies: { "dsh-imessage-helper": "^1.0.0" } });
+  pack(join(root, "production"), { name: options.packageInput, version: "3.9.0", dependencies: { "dsh-imessage-helper": "^1.0.0" } });
   const manifest = await collectBoth(options);
   assert.deepEqual(manifest.packages.map(({ name }) => name), [options.packageInput]);
-  assert.equal(manifest.packages[0].staging.file, `dsh-imessage-${PUBLIC_STAGING}.tgz`);
+  assert.equal(manifest.packages[0].staging, undefined);
   assert.equal(manifest.packages[0].production.file, "dsh-imessage-3.9.0.tgz");
   await assert.rejects(verifyManifest(join(root, "release"), {
     ...manifest, packages: [{ ...manifest.packages[0], name: "dsh-imessage-helper" }],
-  }, { repository: REPOSITORY, ...options, channels: ["staging", "production"] }), /package dsh-imessage-helper/);
+  }, { repository: REPOSITORY, ...options }), /package dsh-imessage-helper/);
 
   const fake = world();
   await publishWith(fake, options);
-  const { manifest: resolved } = await resolveWith(fake, { ...options, version: PUBLIC_STAGING });
+  assert.deepEqual(commands(fake.calls, "npm", "publish"), []);
+  const { manifest: resolved } = await resolveWith(fake, options);
   assert.deepEqual(resolved, manifest);
   const [attestation] = commands(fake.calls, "gh", "attestation");
   assert.equal(attestation[3], join(root, "candidate/dsh-imessage-3.9.0.tgz"));
   for (const [flag, value] of [["--repo", REPOSITORY], ["--signer-workflow", "photon-hq/buildspace/.github/workflows/package-stage.yml"], ["--source-digest", SHA], ["--source-ref", "refs/heads/main"]])
     assert.equal(attestation[attestation.indexOf(flag) + 1], value);
   await publishWith(fake, { ...options, directory: join(root, "candidate"), channel: "production", sourceSha: undefined, runId: "901" });
-  assert.deepEqual(Object.keys(fake.state.published).sort(), [`dsh-imessage@${PUBLIC_STAGING}`, "dsh-imessage@3.9.0"].sort());
+  assert.deepEqual(Object.keys(fake.state.published).sort(), ["dsh-imessage@3.9.0"]);
   assert.ok(commands(fake.calls, "npm", "publish").every((call) => call.includes("--provenance") && call.includes(`--registry=${NPMJS}`)));
   assert.deepEqual(commands(fake.calls, "npm", "dist-tag").filter((call) => call[2] === "add").map((call) => call.slice(3)), [
-    [`dsh-imessage@${PUBLIC_STAGING}`, "staging", `--registry=${NPMJS}`],
     ["dsh-imessage@3.9.0", "latest", `--registry=${NPMJS}`],
   ]);
   assert.deepEqual(fake.state.releases["v3.9.0"].assets.sort(), ["dsh-imessage-3.9.0.tgz", "release-manifest.json"]);
@@ -85,10 +82,9 @@ test("an unscoped npmjs build stages and promotes exactly its named package", as
 
 test("an unscoped npmjs pack refuses other packages, including a matching name prefix", async () => {
   const options = { ...PUBLIC, packageInput: "dsh-imessage" };
-  for (const [directory, version] of [["staging", PUBLIC_STAGING], ["production", "3.9.0"]])
-    pack(join(root, directory), { name: options.packageInput, version });
+  pack(join(root, "production"), { name: options.packageInput, version: "3.9.0" });
   for (const name of ["dsh-imessage-helper", "@photon-ai/otel"]) {
-    const extra = pack(join(root, "staging"), { name, version: PUBLIC_STAGING });
+    const extra = pack(join(root, "production"), { name, version: "3.9.0" });
     await assert.rejects(collectBoth(options), /not in the release selection dsh-imessage$/);
     rmSync(extra);
   }
@@ -97,33 +93,28 @@ test("an unscoped npmjs pack refuses other packages, including a matching name p
 
 test("a mixed npmjs build releases exactly the names and scopes its package selection lists", async () => {
   const options = { ...PUBLIC, packageInput: "app", packageSelection: "app @app/" };
-  for (const [directory, version] of [["staging", PUBLIC_STAGING], ["production", "3.9.0"]]) {
-    pack(join(root, directory), { name: "app", version, dependencies: { "@app/core": version } });
-    pack(join(root, directory), { name: "@app/core", version });
-  }
+  pack(join(root, "production"), { name: "app", version: "3.9.0", dependencies: { "@app/core": "3.9.0" } });
+  pack(join(root, "production"), { name: "@app/core", version: "3.9.0" });
   const manifest = await collectBoth(options);
   assert.deepEqual(manifest.packages.map(({ name }) => name), ["@app/core", "app"]);
   const fake = world();
   await publishWith(fake, options);
-  const { manifest: resolved } = await resolveWith(fake, { ...options, version: PUBLIC_STAGING });
+  const { manifest: resolved } = await resolveWith(fake, options);
   assert.deepEqual(resolved, manifest);
   await publishWith(fake, { ...options, packageSelection: "@app/ app app", directory: join(root, "candidate"), channel: "production", sourceSha: undefined, runId: "901" });
   assert.deepEqual(commands(fake.calls, "npm", "dist-tag").filter((call) => call[2] === "add").map((call) => call.slice(3, 5)), [
-    [`@app/core@${PUBLIC_STAGING}`, "staging"], [`app@${PUBLIC_STAGING}`, "staging"],
     ["@app/core@3.9.0", "latest"], ["app@3.9.0", "latest"],
   ]);
 
-  pack(join(root, "staging"), { name: "app-helper", version: PUBLIC_STAGING });
+  pack(join(root, "production"), { name: "app-helper", version: "3.9.0" });
   await assert.rejects(collectBoth(options), /app-helper is not in the release selection app @app\//);
   assert.throws(() => releaseNames({ repository: REPOSITORY, packageInput: "app", packageSelection: "@app/", registryUrl: NPMJS }), /must include the package input app/);
 });
 
 test("collect refuses package names that would overwrite one release artifact", async () => {
-  for (const [channel, version] of [["staging", PUBLIC_STAGING], ["production", "3.9.0"]]) {
-    const directory = join(root, channel);
-    renameSync(pack(directory, { name: "@app/core", version }), join(directory, "scoped.tgz"));
-    pack(directory, { name: "app-core", version });
-  }
+  const directory = join(root, "production");
+  renameSync(pack(directory, { name: "@app/core", version: "3.9.0" }), join(directory, "scoped.tgz"));
+  pack(directory, { name: "app-core", version: "3.9.0" });
   await assert.rejects(
     collectBoth({ ...PUBLIC, packageInput: "app-core", packageSelection: "app-core @app/" }),
     /app-core-3\.9\.0\.tgz: multiple packages map to the same release filename/
@@ -132,8 +123,7 @@ test("collect refuses package names that would overwrite one release artifact", 
 
 test("every exact selection is required in the packs and the published manifest", async () => {
   const options = { ...PUBLIC, packageInput: "app", packageSelection: "app @app/core" };
-  for (const [channel, version] of [["staging", PUBLIC_STAGING], ["production", "3.9.0"]])
-    pack(join(root, channel), { name: "app", version });
+  pack(join(root, "production"), { name: "app", version: "3.9.0" });
   await assert.rejects(collectBoth(options), /@app\/core was not packed/);
 
   const manifest = await collectBoth({ ...options, packageSelection: "app @app/" });
@@ -146,10 +136,8 @@ test("every exact selection is required in the packs and the published manifest"
 
 test("promotion cannot narrow the staged dependency policy", async () => {
   const options = { ...PUBLIC, packageInput: "app", packageSelection: "app @app/" };
-  for (const [channel, version] of [["staging", PUBLIC_STAGING], ["production", "3.9.0"]]) {
-    pack(join(root, channel), { name: "app", version, dependencies: { "@app/core": version } });
-    pack(join(root, channel), { name: "@app/core", version, dependencies: { "@app/helper": "1.0.0" } });
-  }
+  pack(join(root, "production"), { name: "app", version: "3.9.0", dependencies: { "@app/core": "3.9.0" } });
+  pack(join(root, "production"), { name: "@app/core", version: "3.9.0", dependencies: { "@app/helper": "1.0.0" } });
   const manifest = await collectBoth(options);
   const fake = world();
   await publishWith(fake, options);
@@ -161,7 +149,7 @@ test("promotion cannot narrow the staged dependency policy", async () => {
   await assert.rejects(publishWith(fake, { ...narrowed, channel: "production", sourceSha: undefined, runId: "901" }), /package selection/);
   assert.equal(fake.calls.length, 0);
   const { selection: _, ...legacy } = manifest;
-  await assert.rejects(verifyManifest(join(root, "release"), legacy, { repository: REPOSITORY, ...options, channels: ["production"] }), /package selection/);
+  await assert.rejects(verifyManifest(join(root, "release"), legacy, { repository: REPOSITORY, ...options }), /package selection/);
 });
 
 test("npmjs is read without credentials and past its CDN", async (t) => {
@@ -179,7 +167,7 @@ test("npmjs is read without credentials and past its CDN", async (t) => {
   ]);
 });
 
-test("staging on npmjs publishes with provenance and waits until the registry serves the version", async () => {
+test("promotion on npmjs publishes with provenance and waits until the registry serves the version", async () => {
   packPublic();
   await collectBoth(PUBLIC);
   const fake = world();
@@ -187,19 +175,22 @@ test("staging on npmjs publishes with provenance and waits until the registry se
   let clock = 0;
   await publishWith(fake, {
     ...PUBLIC,
-    registry: processing(fake, PUBLIC_STAGING, 2),
+    channel: "production",
+    sourceSha: undefined,
+    runId: "901",
+    registry: processing(fake, "3.9.0", 2),
     now: () => clock,
     sleep: async (ms) => { sleeps.push(ms); clock += ms; },
   });
   assert.deepEqual(commands(fake.calls, "npm", "publish").map((call) => call.slice(3)), [
-    ["--tag", "candidate-900-1", "--ignore-scripts", "--access", "public", "--provenance", `--registry=${NPMJS}`],
+    ["--tag", "candidate-901-1", "--ignore-scripts", "--access", "public", "--provenance", `--registry=${NPMJS}`],
   ]);
   assert.deepEqual(sleeps, [15_000, 15_000]);
   assert.deepEqual(commands(fake.calls, "npm", "dist-tag").map((call) => call.slice(2)), [
-    ["add", `@photon-ai/otel@${PUBLIC_STAGING}`, "staging", `--registry=${NPMJS}`],
-    ["rm", "@photon-ai/otel", "candidate-900-1", `--registry=${NPMJS}`],
+    ["add", "@photon-ai/otel@3.9.0", "latest", `--registry=${NPMJS}`],
+    ["rm", "@photon-ai/otel", "candidate-901-1", `--registry=${NPMJS}`],
   ]);
-  assert.equal(fake.state.releases[`adapter-staging-${PUBLIC_STAGING}`].title, `@photon-ai/otel ${PUBLIC_STAGING}`);
+  assert.equal(fake.state.releases["v3.9.0"].title, "@photon-ai/otel 3.9.0");
 });
 
 test("a version the registry never serves stops publication before any tag or release", async () => {
@@ -208,7 +199,7 @@ test("a version the registry never serves stops publication before any tag or re
   const fake = world();
   let clock = 0;
   await assert.rejects(
-    publishWith(fake, { ...PUBLIC, registry: processing(fake, PUBLIC_STAGING, Number.POSITIVE_INFINITY), now: () => clock, sleep: async (ms) => { clock += ms; } }),
+    publishWith(fake, { ...PUBLIC, channel: "production", sourceSha: undefined, runId: "901", registry: processing(fake, "3.9.0", Number.POSITIVE_INFINITY), now: () => clock, sleep: async (ms) => { clock += ms; } }),
     /did not serve it within 30 minutes/
   );
   assert.equal(clock, 30 * 60_000);
