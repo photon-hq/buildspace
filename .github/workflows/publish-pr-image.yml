@@ -62,10 +62,12 @@ jobs:
     concurrency:
       group: publish-pr-${{ github.repository }}-${{ inputs.image }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
+    # Set only once the tag names an attested image.
     outputs:
-      tag: ${{ steps.identity.outputs.tag }}
-      digest: ${{ steps.reuse.outputs.digest || steps.build.outputs.digest }}
+      tag: ${{ steps.reuse.outputs.tag || steps.tag.outputs.tag }}
+      digest: ${{ steps.reuse.outputs.digest || steps.tag.outputs.digest }}
     env:
+      GH_TOKEN: ${{ github.token }}
       IMAGE: ${{ inputs.image }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -75,6 +77,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The PR's own branch picks the image name, and it reaches Buildx
+          # options and the ECR error check, so it must be a plain repository name.
+          [[ ${#IMAGE} -ge 2 && ${#IMAGE} -le 256 && "$IMAGE" =~ ^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*$ ]] || {
+            echo "Not an ECR repository name: '$IMAGE'" >&2
+            exit 1
+          }
           [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Not a pull request number: '$PR_NUMBER'" >&2; exit 1; }
           [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Not a commit SHA: '$HEAD_SHA'" >&2; exit 1; }
           echo "tag=dev-pr$PR_NUMBER-${HEAD_SHA:0:7}" >> "$GITHUB_OUTPUT"
@@ -98,18 +106,25 @@ jobs:
           aws-region: ${{ inputs.aws-region }}
       - uses: aws-actions/amazon-ecr-login@d539f0932e70871a027e9d5a9d8fc38589180a64
         id: registry
-      # The tag is added only after the image is attested, so an existing tag
-      # is a finished build of the same commit: a rerun reuses it.
-      - name: Reuse an existing image
+      # A rerun of the same commit reuses its image, once the image is shown to
+      # be this workflow's build for this repository and PR. Provenance from a
+      # pull_request run names GitHub's merge commit, which moves with the base
+      # branch, so the source digest is not checked.
+      - name: Reuse an existing image with its attestation
         id: reuse
         env:
           IMAGE_TAG: ${{ steps.identity.outputs.tag }}
+          REGISTRY: ${{ steps.registry.outputs.registry }}
         shell: bash
         run: |
           set -euo pipefail
           if aws ecr describe-images --repository-name "$IMAGE" --image-ids "imageTag=$IMAGE_TAG" > "$RUNNER_TEMP/image.json" 2> "$RUNNER_TEMP/ecr-error"; then
-            echo "digest=$(jq -er '.imageDetails[0].imageDigest' "$RUNNER_TEMP/image.json")" >> "$GITHUB_OUTPUT"
-          elif ! grep -q ImageNotFoundException "$RUNNER_TEMP/ecr-error"; then
+            digest=$(jq -er '.imageDetails[0].imageDigest' "$RUNNER_TEMP/image.json")
+            gh attestation verify "oci://$REGISTRY/$IMAGE@$digest" --repo "$GITHUB_REPOSITORY" \
+              --source-ref "refs/pull/$PR_NUMBER/merge" \
+              --signer-workflow photon-hq/buildspace/.github/workflows/publish-pr-image.yml
+            printf 'tag=%s\ndigest=%s\n' "$IMAGE_TAG" "$digest" >> "$GITHUB_OUTPUT"
+          elif ! grep -qF 'An error occurred (ImageNotFoundException)' "$RUNNER_TEMP/ecr-error"; then
             cat "$RUNNER_TEMP/ecr-error" >&2
             exit 1
           fi
@@ -135,20 +150,22 @@ jobs:
             org.opencontainers.image.created=${{ steps.source.outputs.created }}
           secrets: |
             ${{ secrets.build-secrets }}
-          # Reads main's cache from publish-image; writes stay with the PR.
+          # Reads main's cache from publish-image and writes none, so PR pushes
+          # never evict it.
           cache-from: type=gha,scope=${{ inputs.image }}
-          cache-to: type=gha,mode=max,scope=${{ inputs.image }}
       - name: Attest the new image
         id: attest
         if: steps.reuse.outputs.digest == ''
         continue-on-error: true
+        # A hung attempt ends here, leaving time for the retry.
+        timeout-minutes: 10
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-name: ${{ steps.registry.outputs.registry }}/${{ inputs.image }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
       - name: Retry attestation once for this newly built image
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.attest.outcome == 'failure' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (steps.attest.outcome == 'failure' || steps.attest.outcome == 'cancelled') }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-name: ${{ steps.registry.outputs.registry }}/${{ inputs.image }}
@@ -157,6 +174,7 @@ jobs:
       # Re-putting the same manifest bytes adds the tag without changing the
       # digest, and --image-digest makes the registry refuse anything else.
       - name: Tag the attested image
+        id: tag
         if: steps.reuse.outputs.digest == ''
         env:
           IMAGE_TAG: ${{ steps.identity.outputs.tag }}
@@ -174,5 +192,14 @@ jobs:
             echo "The manifest read back does not hash to the attested $DIGEST" >&2
             exit 1
           }
-          aws ecr put-image --repository-name "$IMAGE" --image-tag "$IMAGE_TAG" --image-digest "$DIGEST" \
-            --image-manifest "file://$RUNNER_TEMP/built-manifest.json" --image-manifest-media-type "$media_type" > /dev/null
+          # A cancelled run of the same commit may have tagged this digest
+          # already; the registry then answers ImageAlreadyExistsException.
+          if ! aws ecr put-image --repository-name "$IMAGE" --image-tag "$IMAGE_TAG" --image-digest "$DIGEST" \
+            --image-manifest "file://$RUNNER_TEMP/built-manifest.json" --image-manifest-media-type "$media_type" \
+            > /dev/null 2> "$RUNNER_TEMP/put-error"; then
+            grep -qF 'An error occurred (ImageAlreadyExistsException)' "$RUNNER_TEMP/put-error" || {
+              cat "$RUNNER_TEMP/put-error" >&2
+              exit 1
+            }
+          fi
+          printf 'tag=%s\ndigest=%s\n' "$IMAGE_TAG" "$DIGEST" >> "$GITHUB_OUTPUT"
