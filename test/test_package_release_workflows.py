@@ -14,6 +14,7 @@ import yaml
 
 STAGE = yaml.load(Path('.github/workflows/package-stage.yml').read_text(), Loader=yaml.BaseLoader)
 PROMOTE = yaml.load(Path('.github/workflows/package-promote.yml').read_text(), Loader=yaml.BaseLoader)
+STAGING_DIRECTORY = "${{ inputs.staging-package && format('{0}/pack/staging', runner.temp) || '' }}"
 CALLER_SCRIPTS = re.compile(r'inputs\.(pack|verify|install|level-check)\b|cargo ')
 # Later jobs only ask whether the caller set a level check, and never run it:
 # a caller without one gets no level from the build, whatever the build says.
@@ -235,9 +236,30 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(names.index('Pack the staging build and its production candidate'), names.index(stamp['name']))
         self.assertLess(names.index(stamp['name']), names.index('Collect'))
         self.assertEqual(stamp['if'], "inputs.registry != 'https://registry.npmjs.org'")
-        self.assertEqual(stamp['env'], {'SOURCE_COMMIT': '${{ needs.version.outputs.source-commit }}', 'BUMP': '${{ steps.level.outputs.bump }}'})
+        self.assertEqual(stamp['env'], {
+            'SOURCE_COMMIT': '${{ needs.version.outputs.source-commit }}',
+            'BUMP': '${{ steps.level.outputs.bump }}',
+            'STAGING_DIRECTORY': STAGING_DIRECTORY,
+        })
         self.assertIn('--git-head "$SOURCE_COMMIT" --bump "$BUMP"', stamp['run'])
-        self.assertIn('--staging "$RUNNER_TEMP/pack/staging" --production "$RUNNER_TEMP/pack/production"', stamp['run'])
+        self.assertIn('--staging="$STAGING_DIRECTORY" --production "$RUNNER_TEMP/pack/production"', stamp['run'])
+
+    def test_a_call_without_staging_packages_packs_publishes_and_announces_none(self):
+        self.assertEqual(STAGE['on']['workflow_call']['inputs']['staging-package'], {
+            'description': STAGE['on']['workflow_call']['inputs']['staging-package']['description'],
+            'default': 'true',
+            'type': 'boolean',
+        })
+        build = STAGE['jobs']['build']
+        self.assertEqual(step(build, 'Pack the staging build and its production candidate')['env']['STAGING_PACKAGE'], '${{ inputs.staging-package }}')
+        collect = step(build, 'Collect')
+        self.assertEqual(collect['env']['STAGING_DIRECTORY'], STAGING_DIRECTORY)
+        self.assertIn('--staging="$STAGING_DIRECTORY" --production "$RUNNER_TEMP/pack/production"', collect['run'])
+        publish = step(STAGE['jobs']['publish'], 'Publish the staging build and attach its candidates')
+        self.assertEqual(publish['env']['STAGING_PACKAGE'], '${{ inputs.staging-package }}')
+        self.assertIn('--staging-package="$STAGING_PACKAGE"', publish['run'])
+        # Promote notifies downstream once the release it can update to exists.
+        self.assertEqual(STAGE['jobs']['notify-downstream']['if'], "inputs.downstream != '' && inputs.staging-package")
 
     def test_a_pull_request_is_told_its_version_by_a_job_that_runs_no_caller_code(self):
         self.assertNotIn('permissions', STAGE)
@@ -435,14 +457,23 @@ class PackStepTests(unittest.TestCase):
         subprocess.run([*git, 'commit', '-qm', 'source'], check=True)
         self.script = step(STAGE['jobs']['build'], 'Pack the staging build and its production candidate')['run']
 
-    def pack(self, command):
-        env = dict(os.environ, RUNNER_TEMP=str(self.root / 'temp'), PACK=command, STAGING_SUFFIX='-staging.9.1')
+    def pack(self, command, staging_package='true'):
+        env = dict(
+            os.environ, RUNNER_TEMP=str(self.root / 'temp'), PACK=command, STAGING_SUFFIX='-staging.9.1',
+            STAGING_PACKAGE=staging_package,
+        )
         return subprocess.run(['bash', '-c', self.script], cwd=self.root, env=env, capture_output=True, text=True)
 
     def test_each_channel_gets_its_destination_and_suffix(self):
         result = self.pack('echo "$RELEASE_CHANNEL[$RELEASE_SUFFIX]" > "$PACK_DESTINATION/seen"')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.root / 'temp/pack/staging/seen').read_text(), 'staging[-staging.9.1]\n')
+        self.assertEqual((self.root / 'temp/pack/production/seen').read_text(), 'production[]\n')
+
+    def test_a_call_without_staging_packages_packs_only_the_candidate(self):
+        result = self.pack('echo "$RELEASE_CHANNEL[$RELEASE_SUFFIX]" > "$PACK_DESTINATION/seen"', 'false')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / 'temp/pack/staging').exists())
         self.assertEqual((self.root / 'temp/pack/production/seen').read_text(), 'production[]\n')
 
     def test_a_pack_that_leaves_tracked_changes_fails(self):

@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import semver from "semver";
 import {
   exec, logLayers, MANIFEST, notFound, NPMJS, readManifest, registryMetadata, releaseNames,
-  SHA, verifyManifest,
+  SHA, stagedChannels, stagingVersion, verifyManifest,
 } from "./package-artifacts.mjs";
 import { bumpNotes } from "./release-version.mjs";
 
@@ -138,9 +138,9 @@ export function releaseNotes(manifest, channel, changes) {
   const lines =
     channel === "staging"
       ? [
-          `Staging build of ${source} ([run](${manifest.runUrl})). The production candidates are attached; promote this build with \`staging-version: ${manifest.packages.find(({ name }) => name === manifest.package).staging.version}\`.`,
+          `Staging build of ${source} ([run](${manifest.runUrl})). The production candidates are attached; promote this build with \`staging-version: ${stagingVersion(manifest)}\`.`,
           "",
-          ...packageTable(manifest, ["staging", "production"]),
+          ...packageTable(manifest, stagedChannels(manifest)),
           ...crateTable(manifest, manifest.stagingTag),
         ]
       : [
@@ -243,6 +243,7 @@ export async function publishedIntegrity({ registry, name, version, timeoutMs, n
 export async function publish({
   directory,
   channel,
+  stagingPackage = true,
   repository,
   sourceSha,
   packageInput,
@@ -267,7 +268,11 @@ export async function publish({
   const names = releaseNames({ repository, packageInput, packageSelection, tagPrefix, productionTagPrefix, registryUrl });
   if (!Object.hasOwn(CHANNEL_TAG, channel)) throw new Error(`Invalid release channel: ${channel}`);
   const target = `--registry=${names.registryUrl}`;
-  const uploaded = channel === "staging" ? ["staging", "production"] : ["production"];
+  // The caller decides whether a staging build publishes staging packages; the
+  // manifest, written where repository code ran, must agree.
+  const uploaded = channel === "staging" && stagingPackage ? ["staging", "production"] : ["production"];
+  if (channel === "staging" && !stagingPackage && manifest.packages.some((pkg) => pkg.staging))
+    throw new Error("The release manifest does not describe this build: staging packages, which this build does not publish");
   const plans = await verifyManifest(directory, manifest, {
     repository,
     sourceSha,
@@ -283,7 +288,7 @@ export async function publish({
   });
   const parking = `candidate-${runId}-${runAttempt}`;
   if (!/^candidate-\d+-\d+$/.test(parking)) throw new Error("Invalid run coordinates");
-  const layers = plans[channel];
+  const layers = plans[channel] ?? [];
   const tag = channel === "staging" ? manifest.stagingTag : manifest.productionTag;
   logLayers(channel, layers, log);
   if (dryRun) return { manifest, tag };
@@ -323,7 +328,8 @@ export async function publish({
       if (errors.length) throw new Error(`Package publication failed:\n${errors.join("\n")}`);
     }
   }
-  const released = manifest.packages.find(({ name }) => name === manifest.package)[channel].version;
+  const released =
+    channel === "staging" ? stagingVersion(manifest) : manifest.packages.find(({ name }) => name === manifest.package).production.version;
   let changes;
   if (channel === "production" && !manifest.bump) {
     const latest = (await registry(manifest.package))["dist-tags"].latest;

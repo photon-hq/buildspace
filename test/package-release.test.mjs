@@ -320,6 +320,38 @@ test("promotion resolves the current staging build and verifies each candidate's
   ]);
 });
 
+test("a build without staging packages publishes only its prerelease, and promote finds it by its staging version", async () => {
+  packBoth();
+  const manifest = await collectBoth({ stagingDirectory: undefined });
+  assert.equal(manifest.packages.some((pkg) => pkg.staging), false);
+  assert.equal(manifest.stagingTag, `adapter-staging-1.2.0${SUFFIX}`);
+  const fake = world();
+  await publishWith(fake, { stagingPackage: false });
+  assert.deepEqual(commands(fake.calls, "npm", "publish"), []);
+  assert.deepEqual(commands(fake.calls, "npm", "dist-tag"), []);
+  const staged = fake.state.releases[manifest.stagingTag];
+  assert.equal(staged.prerelease, true);
+  assert.equal(staged.title, `@photon-hq/adapter 1.2.0${SUFFIX}`);
+  assert.deepEqual(staged.assets.sort(), ["photon-hq-adapter-1.2.0.tgz", "photon-hq-adapter-core-1.2.0.tgz", "release-manifest.json"]);
+  assert.ok(staged.notes.includes(`promote this build with \`staging-version: 1.2.0${SUFFIX}\``));
+  assert.ok(staged.notes.includes("| Package | production |"));
+
+  fake.calls.length = 0;
+  const { manifest: resolved } = await resolveWith(fake, { version: `1.2.0${SUFFIX}` });
+  assert.deepEqual(resolved, manifest);
+  await publishWith(fake, { directory: join(root, "candidate"), channel: "production", sourceSha: undefined, runId: "901" });
+  assert.equal(fake.state.published["@photon-hq/adapter@1.2.0"], manifest.packages[1].production.integrity);
+  assert.equal(fake.state.releases["v1.2.0"].prerelease, false);
+});
+
+test("a staging publish refuses a manifest whose staging packages disagree with the call", async () => {
+  packBoth();
+  await collectBoth();
+  await assert.rejects(publishWith(world(), { stagingPackage: false }), /staging packages, which this build does not publish/);
+  await collectBoth({ stagingDirectory: undefined });
+  await assert.rejects(publishWith(world()), /does not describe this build: @photon-hq\/adapter-core versions/);
+});
+
 /** Rewrites the staged manifest as the stage workflow wrote it before it computed versions. */
 test("promotion shows the version a build's changes computed", async () => {
   const { fake } = await stagedWorld({ world: { tags: { "v1.1.0": "c".repeat(40) } } });

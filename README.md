@@ -371,7 +371,9 @@ Each main push computes the build's version `X.Y.Z` from the pull requests merge
 since the latest production release (see **Versions** below), then packs the
 caller's packages twice from the same checkout: a staging build
 `X.Y.Z-staging.<run id>.<attempt>`, published under the `staging` dist-tag, and
-the production candidate `X.Y.Z`. Both are attested and attached to
+the production candidate `X.Y.Z`. With `staging-package: false` it packs and
+publishes only the candidate (see [publishing on merge](#publishing-on-merge)).
+The packs are attested and attached to
 a GitHub prerelease, `<repository>-staging-<staging version>`, with a
 `release-manifest.json` holding their checksums and source commit. Promotion
 publishes a build's stored candidates under `latest` after an environment
@@ -499,7 +501,7 @@ source commit, and moves `latest`.
 - **Trust boundaries.** Only the build job runs caller code, and it can read but
   not write. A separate job attests the files and publishes them, after
   rebuilding every manifest claim (source commit, run, scope, versions, tags,
-  order) from the files themselves and its own run. The staging
+  order, staging packages) from the files themselves and its own run. The staging
   job uses the `environment` input (default `staging`); restrict that
   environment to `main`. Promotion requires `main`, verifies each candidate's
   checksum and its attestation (signer `photon-hq/buildspace/.github/workflows/package-stage.yml`,
@@ -741,6 +743,7 @@ jobs:
       pack: pnpm release:pack
       dry-run: ${{ github.event_name == 'pull_request' }}
       announce-version: true
+      staging-package: false
   promote:
     needs: stage
     if: github.event_name == 'push'
@@ -786,9 +789,15 @@ jobs:
   which the stage call always needs, the run passes and warns. Add `edited` to
   the trigger so a title change updates it. Leave `announce-version` off where
   merging only stages a candidate.
-- **Staging builds are still published.** Each `main` run publishes the staging
-  build before its candidate, so pins on a staging version keep resolving. A
-  pull request's dry run publishes nothing.
+- **Only the stable version is published.** With `staging-package: false`, a
+  `main` run publishes no `X.Y.Z-staging.*` package and leaves the `staging`
+  dist-tag where it was. The stage call still creates the build's prerelease,
+  which holds the candidates and names the build, and outputs its
+  `staging-version`; pass it to promote as above, because promote's blank
+  default reads the `staging` dist-tag. Downstream repositories are notified
+  when promote publishes the release. Leave `staging-package` on while anything
+  installs this package's staging versions. A pull request's dry run publishes
+  nothing.
 
 ---
 

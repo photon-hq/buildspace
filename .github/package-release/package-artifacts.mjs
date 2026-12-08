@@ -408,9 +408,10 @@ async function readCrates(directory, expected, sourceSha) {
 }
 
 /**
- * Validate the two packs of one source commit, and the crates packaged from it,
- * and lay them out with a manifest that promotion can verify: the staging build
- * and its stable candidates, every package at the version `bump` computed.
+ * Validate the packs of one source commit, and the crates packaged from it,
+ * and lay them out with a manifest that promotion can verify: the stable
+ * candidates, and the staging build unless the caller publishes none, every
+ * package at the version `bump` computed.
  */
 export async function collect({
   stagingDirectory,
@@ -438,11 +439,11 @@ export async function collect({
   // Cargo pins an internal crate by the vX.Y.Z tag of its release.
   if (crates.length && names.productionTagPrefix !== "v")
     throw new Error("Crates are released under vX.Y.Z tags; a build with crates cannot use another production tag prefix");
-  const staging = await readPacked(stagingDirectory, names.selection);
+  const staging = stagingDirectory ? await readPacked(stagingDirectory, names.selection) : undefined;
   const production = await readPacked(productionDirectory, names.selection);
   const packaged = await readCrates(crateDirectory, crates, sourceSha);
   const packed = [...production.keys()].sort();
-  if (JSON.stringify(packed) !== JSON.stringify([...staging.keys()].sort()))
+  if (staging && JSON.stringify(packed) !== JSON.stringify([...staging.keys()].sort()))
     throw new Error("The staging and production packs contain different packages");
   if (!production.has(names.primary))
     throw new Error(
@@ -453,12 +454,12 @@ export async function collect({
   const filenames = new Set();
   for (const name of packed) {
     const candidate = production.get(name).manifest.version;
-    const build = staging.get(name).manifest.version;
+    const build = staging?.get(name).manifest.version;
     if (!STABLE.test(candidate))
       throw new Error(`${name}@${candidate}: a production candidate must be X.Y.Z`);
     if (candidate !== bump.version)
       throw new Error(`${name}@${candidate}: every package of the build is packed at its release version ${bump.version}, RELEASE_VERSION`);
-    if (build !== `${candidate}${suffix}`)
+    if (staging && build !== `${candidate}${suffix}`)
       throw new Error(`${name}: staging packed ${build}, expected ${candidate}${suffix}`);
     const file = fileName(name, candidate);
     if (filenames.has(file))
@@ -467,7 +468,7 @@ export async function collect({
   }
   const manifests = (pack) => new Map(packed.map((name) => [name, pack.get(name).manifest]));
   const productionManifests = manifests(production);
-  logLayers("staging", publishLayers(manifests(staging)), log);
+  if (staging) logLayers("staging", publishLayers(manifests(staging)), log);
   logLayers("production", publishLayers(productionManifests), log);
   await mkdir(output, { recursive: true });
   const entry = async ({ path, manifest }) => {
@@ -485,7 +486,7 @@ export async function collect({
   for (const name of publishOrder(productionManifests))
     packages.push({
       name,
-      staging: await entry(staging.get(name)),
+      ...(staging && { staging: await entry(staging.get(name)) }),
       production: await entry(production.get(name)),
     });
   const crateEntries = [];
@@ -504,7 +505,7 @@ export async function collect({
     package: names.primary,
     registry: names.registryUrl,
     selection: names.selection,
-    stagingTag: `${names.tagPrefix}${primary.staging.version}`,
+    stagingTag: `${names.tagPrefix}${primary.production.version}${suffix}`,
     productionTag: `${names.productionTagPrefix}${primary.production.version}`,
     packages,
     crates: crateEntries,
@@ -512,6 +513,21 @@ export async function collect({
   };
   await writeFile(join(output, MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`);
   return manifest;
+}
+
+/**
+ * The build's staging version, `X.Y.Z-staging.<run>.<attempt>`: it names the
+ * build's prerelease, and promote finds the build by it, whether or not a
+ * staging package was published.
+ */
+export function stagingVersion(manifest) {
+  const primary = manifest.packages.find(({ name }) => name === manifest.package);
+  return `${primary.production.version}${manifest.suffix}`;
+}
+
+/** The packs a build holds: its staging packages, unless it published none, and its candidates. */
+export function stagedChannels(manifest) {
+  return manifest.packages.some((pkg) => pkg.staging) ? ["staging", "production"] : ["production"];
 }
 
 /**
@@ -565,6 +581,7 @@ export async function verifyManifest(
     fail("package selection differs from the staged policy");
   if (manifest.formatVersion === 3 && bumpProblem(manifest.bump)) fail(`bump ${bumpProblem(manifest.bump)}`);
   if (bump && JSON.stringify(manifest.bump) !== JSON.stringify(bump)) fail("bump, which is not the version this run computed");
+  const staged = channels.includes("staging");
   const seen = new Set();
   for (const pkg of manifest.packages) {
     if (!matchesPackage(pkg.name, names.selection) || seen.has(pkg.name))
@@ -572,12 +589,12 @@ export async function verifyManifest(
     seen.add(pkg.name);
     if (
       !STABLE.test(pkg.production.version) ||
-      pkg.staging.version !== `${pkg.production.version}${manifest.suffix}` ||
+      (staged && pkg.staging?.version !== `${pkg.production.version}${manifest.suffix}`) ||
       (manifest.bump && pkg.production.version !== manifest.bump.version)
     )
       fail(`${pkg.name} versions`);
     for (const channel of channels)
-      if (pkg[channel].file !== fileName(pkg.name, pkg[channel].version)) fail(`file ${pkg[channel].file}`);
+      if (!pkg[channel] || pkg[channel].file !== fileName(pkg.name, pkg[channel].version)) fail(`${pkg.name} ${channel} file ${pkg[channel]?.file ?? "(none)"}`);
   }
   const missing = missingSelectedPackage(names.selection, seen);
   if (missing) fail(`selected package ${missing} is missing`);
@@ -614,7 +631,7 @@ export async function verifyManifest(
   const primary = manifest.packages.find(({ name }) => name === names.primary);
   if (!primary) fail(`${names.primary} is missing`);
   if (
-    manifest.stagingTag !== `${names.tagPrefix}${primary.staging.version}` ||
+    manifest.stagingTag !== `${names.tagPrefix}${stagingVersion(manifest)}` ||
     manifest.productionTag !== `${names.productionTagPrefix}${primary.production.version}`
   )
     fail("release tags");

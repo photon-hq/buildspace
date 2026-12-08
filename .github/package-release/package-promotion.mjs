@@ -298,7 +298,7 @@ export async function resolveCandidate({
   }
   const manifest = await readManifest(output);
   const primary = manifest.packages.find(({ name }) => name === names.primary);
-  if (manifest.stagingTag !== tag || primary?.staging.version !== version)
+  if (manifest.stagingTag !== tag || !primary || `${primary.production.version}${manifest.suffix}` !== version)
     throw new Error(`The manifest attached to ${tag} does not describe ${names.primary}@${version}`);
   if (tagCommit(run, repository, tag) !== manifest.sourceSha)
     throw new Error(`${tag} no longer names the commit it was built from`);
