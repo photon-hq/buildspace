@@ -238,8 +238,9 @@ jobs:
             export RELEASE_FROM RELEASE_LEVEL_FILE
             : > "$RELEASE_LEVEL_FILE"
             bash -euo pipefail -c "$LEVEL_CHECK"
-            required="$(<"$RELEASE_LEVEL_FILE")"
-            if [[ -z "${required//[[:space:]]/}" ]]; then
+            # Trimmed as the release tool trims it, so a file of only blanks is empty here too.
+            required="$(node -p 'require("node:fs").readFileSync(process.env.RELEASE_LEVEL_FILE, "utf8").trim()')"
+            if [[ -z "$required" ]]; then
               echo "::error::The level-check script wrote no level to \$RELEASE_LEVEL_FILE; write none, patch, minor or major" >&2
               exit 1
             fi

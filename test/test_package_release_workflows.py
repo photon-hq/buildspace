@@ -166,15 +166,18 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual([requested(arguments) for arguments in invoked], [''])
             result, invoked = run('test "$RELEASE_FROM" = v1.4.2; printf " major\\n" > "$RELEASE_LEVEL_FILE"')
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual([requested(arguments) for arguments in invoked], [' major'])
-            # The script's words reach the level's validation as written.
+            self.assertEqual([requested(arguments) for arguments in invoked], ['major'])
+            # The script's words reach the level's validation as written, only trimmed.
             for written in ('ma jor', '--major', 'minor\npatch'):
                 result, invoked = run('printf %%s "%s" > "$RELEASE_LEVEL_FILE"' % written)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual([requested(arguments) for arguments in invoked], [written])
-            result, invoked = run('printf " \n" > "$RELEASE_LEVEL_FILE"')
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('wrote no level', result.stderr)
+            # Blanks, a byte order mark included, are no level.
+            for blank in (r'" \n"', r"'\357\273\277'", r"'\357\273\277 \n'"):
+                result, invoked = run('printf %s > "$RELEASE_LEVEL_FILE"' % blank)
+                self.assertNotEqual(result.returncode, 0, blank)
+                self.assertIn('wrote no level', result.stderr, blank)
+                self.assertEqual(invoked, [], blank)
             result, invoked = run('test -z "$RELEASE_FROM"; echo none > "$RELEASE_LEVEL_FILE"', start='{"from":null}')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual([requested(arguments) for arguments in invoked], ['none'])
