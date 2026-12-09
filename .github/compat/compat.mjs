@@ -1,0 +1,353 @@
+// The compat framework (ENG-5019): plan which checks apply to a repository, run
+// one check, and report every check's result in one pull request comment.
+// .github/workflows/compat.yml runs `plan`, then `check <id>` once per
+// applicable check in parallel jobs, then `report`.
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { appendFile, readdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { github, readDeployments } from "../package-consumers/consumers.mjs";
+import { CHECKS } from "./checks/index.mjs";
+import { CONFIG_PATH, expired, exempts, parseConfig } from "./config.mjs";
+import { runningCommits } from "./running.mjs";
+
+const exec = promisify(execFile);
+export const MARKER = "<!-- compat -->";
+const LIMIT = 60_000;
+const short = (sha) => (sha ?? "").slice(0, 7);
+const raw = "application/vnd.github.raw+json";
+
+/** What to do about what the framework itself, rather than a check, could not decide. */
+export const FRAMEWORK_GUIDANCE = {
+  "error": (finding) => ({
+    problem: `The check failed: ${finding.message}`,
+    action: "Re-run the job; if it fails again, the check needs a fix in photon-hq/buildspace",
+  }),
+  "no-guidance": (finding) => ({
+    problem: `The check reported \`${finding.kind}\` without saying what it means`,
+    action: "Add guidance for it to the check in photon-hq/buildspace (.github/compat/checks)",
+  }),
+  "no-result": () => ({
+    problem: "The check's job ended without a result",
+    action: "Open the job's log; re-run it if it was cancelled or timed out",
+  }),
+  "config-invalid": (finding) => ({ problem: finding.message, action: `Fix ${CONFIG_PATH}; no check runs until it is valid` }),
+  "manifest-unreadable": (finding) => ({
+    problem: `Cannot read application-manifest: ${finding.message}`,
+    action: "Re-run; if it fails again, check that the COMPAT_APP_CLIENT_ID variable and COMPAT_APP_PRIVATE_KEY secret are visible to this repository",
+  }),
+  "plan-failed": () => ({
+    problem: "The plan job left no result, so no check ran",
+    action: "Open the Plan job's log; check that the COMPAT_APP_CLIENT_ID variable and COMPAT_APP_PRIVATE_KEY secret are visible to this repository",
+  }),
+};
+
+export function git(cwd = process.cwd()) {
+  return async (...args) => (await exec("git", args, { cwd, maxBuffer: 64 * 1024 * 1024 })).stdout;
+}
+
+const exemptionId = ({ check, key, location, app, reason, expires }) => JSON.stringify([check, key, location, app, reason, expires]);
+
+/**
+ * Decide which checks apply. Never throws for what the repository or
+ * application-manifest holds: those become `problems`, and no check runs.
+ */
+export async function plan({ api, git, repository, target, commit, head = commit, base, branch, pr, app, checks = CHECKS }) {
+  const context = {
+    version: 1, repository, target, commit, head, base: base || undefined, branch, pr: pr || undefined,
+    apps: [], deployments: {}, config: parseConfig("", { apps: [], checks: [] }), problems: [], checks: [], skipped: [],
+  };
+  try {
+    context.deployments = await readDeployments(api);
+  } catch (error) {
+    context.problems.push({ kind: "manifest-unreadable", message: error.message.split("\n")[0] });
+    return context;
+  }
+  const own = new Set();
+  for (const services of Object.values(context.deployments))
+    for (const [name, deployment] of Object.entries(services)) if (deployment.repository === repository) own.add(name);
+  const ids = checks.map((check) => check.id);
+  const configAt = async (sha) => sha ? git("show", `${sha}:${CONFIG_PATH}`).catch(() => "") : "";
+  try {
+    context.config = parseConfig(await configAt(commit), { apps: [...own], checks: ids });
+  } catch (error) {
+    context.problems.push({ kind: "config-invalid", message: error.message });
+    return context;
+  }
+  // An exemption the base did not have is new in this change, and the comment says so.
+  let before = new Set();
+  try {
+    before = new Set(parseConfig(await configAt(base), { apps: [...own], checks: ids }).exemptions.map(exemptionId));
+  } catch {
+    // The base's config was invalid: every exemption is new.
+  }
+  for (const exemption of context.config.exemptions) if (base && !before.has(exemptionId(exemption))) exemption.added = true;
+  context.apps = [...own].filter((name) => !app || name === app).sort();
+  const paths = (await git("ls-tree", "-r", "--name-only", "-z", commit)).split("\0").filter(Boolean);
+  for (const check of checks) {
+    const entry = { id: check.id, title: check.title, required: check.mode === "required" };
+    (check.applies({ apps: context.apps, config: context.config, paths }) ? context.checks : context.skipped).push(entry);
+  }
+  return context;
+}
+
+/** What a check sees: the plan, the running commits, and readers for other repositories and the local clone. */
+export function checkContext(context, check, { api, git }) {
+  const running = new Map();
+  const cache = new Map();
+  const looked = [];
+  return {
+    repository: context.repository, target: context.target, commit: context.commit, head: context.head,
+    base: context.base, branch: context.branch, pr: context.pr, apps: context.apps,
+    deployments: context.deployments, config: context.config,
+    environments: check.environments?.[context.target] ?? [context.target],
+    looked,
+    /** { commits, confirmation } for a service, read once per job. */
+    runningCommits(environment, service) {
+      const key = `${environment}/${service}`;
+      if (!running.has(key)) {
+        const deployment = context.deployments[environment]?.[service];
+        if (!deployment) throw new Error(`${service} is not deployed in ${environment}`);
+        running.set(key, runningCommits(api, environment, service, deployment).then((result) => {
+          looked.push({ environment, service, ...result });
+          return result;
+        }));
+      }
+      return running.get(key);
+    },
+    // ponytail: kept for this job only; the S3 backend (decided 2026-12-09) shares it across jobs and repositories.
+    /** Compute once per repository commit; `kind` names the tool and its version. */
+    cached(kind, { repository, sha }, compute) {
+      const key = `${kind}/${repository}/${sha}`;
+      if (!cache.has(key)) cache.set(key, Promise.resolve().then(compute));
+      return cache.get(key);
+    },
+    readFile: (repository, sha, path) =>
+      api(`repos/${repository}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${sha}`, raw),
+    async listFiles(repository, sha) {
+      const tree = await api(`repos/${repository}/git/trees/${sha}?recursive=1`);
+      if (!tree) throw new Error(`cannot read ${repository}@${short(sha)}`);
+      if (tree.truncated) throw new Error(`${repository}@${short(sha)} has too many files to list`);
+      return tree.tree.filter((entry) => entry.type === "blob").map((entry) => entry.path);
+    },
+    git,
+    hasCommit: (sha) => git("cat-file", "-e", `${sha}^{commit}`).then(() => true, () => false),
+    isAncestor: (ancestor, descendant) => git("merge-base", "--is-ancestor", ancestor, descendant)
+      .then(() => true, (error) => error.code === 1 ? false : Promise.reject(error)),
+  };
+}
+
+/** Run one check and decide what its result means for the target. */
+export async function runCheck(check, context, { api, git, today = new Date().toISOString().slice(0, 10) }) {
+  const ctx = checkContext(context, check, { api, git });
+  let outcome;
+  try {
+    outcome = await check.evaluate(ctx);
+  } catch (error) {
+    outcome = { inconclusive: [{ kind: "error", message: error.message.split("\n")[0] }] };
+  }
+  const describe = (finding) => {
+    const guide = check.guidance?.[finding.kind] ?? FRAMEWORK_GUIDANCE[finding.kind];
+    return { ...finding, ...(guide ? guide(finding, ctx) : FRAMEWORK_GUIDANCE["no-guidance"](finding)) };
+  };
+  const active = context.config.exemptions.filter((exemption) => !expired(exemption, today));
+  const exempted = [];
+  const keep = (list) => list.map(describe).filter((finding) => {
+    const exemption = active.find((entry) => exempts(entry, check.id, finding));
+    if (exemption) exempted.push({ ...finding, reason: exemption.reason, added: Boolean(exemption.added) });
+    return !exemption;
+  });
+  const findings = keep(outcome.findings ?? []);
+  const inconclusive = keep(outcome.inconclusive ?? []);
+  const status = findings.length ? "fail" : inconclusive.length ? "inconclusive" : "pass";
+  return {
+    id: check.id, title: check.title, mode: check.mode, status,
+    blocking: isBlocking(check.mode, status, context.target),
+    findings, inconclusive, exempted, unmet: outcome.unmet ?? [], running: ctx.looked,
+  };
+}
+
+/** A check blocks only once it is required; an undecided result blocks only a promotion. */
+export const isBlocking = (mode, status, target) =>
+  mode === "required" && (status === "fail" || (status === "inconclusive" && target === "production"));
+
+/**
+ * Put the plan and every check's result together. `context` is undefined when
+ * the plan job left none. Returns the record M4 reads (compat-result.json).
+ */
+export function collect(context, results, { target, checks = CHECKS }) {
+  const anyRequired = checks.some((check) => check.mode === "required");
+  if (!context) {
+    return { version: 1, target, blocking: target === "production" && anyRequired, problems: [{ kind: "plan-failed" }], checks: [] };
+  }
+  const byId = new Map(results.map((result) => [result.id, result]));
+  const list = context.checks.map(({ id, title, required }) => byId.get(id) ?? {
+    id, title, mode: required ? "required" : "hint", status: "inconclusive",
+    blocking: isBlocking(required ? "required" : "hint", "inconclusive", context.target),
+    findings: [], inconclusive: [{ kind: "no-result" }], exempted: [], unmet: [], running: [],
+  });
+  for (const result of list)
+    result.inconclusive = result.inconclusive.map((finding) => finding.problem ? finding : { ...finding, ...FRAMEWORK_GUIDANCE[finding.kind](finding) });
+  const problems = context.problems.map((problem) => ({ ...problem, ...FRAMEWORK_GUIDANCE[problem.kind](problem) }));
+  return {
+    version: 1, repository: context.repository, target: context.target, commit: context.commit, head: context.head,
+    branch: context.branch, pr: context.pr,
+    blocking: list.some((result) => result.blocking) || (problems.length > 0 && context.target === "production" && anyRequired),
+    problems,
+    checks: [...list, ...context.skipped.map(({ id, title, required }) => ({ id, title, mode: required ? "required" : "hint", status: "skipped" }))],
+  };
+}
+
+const cell = (value) => String(value ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+const code = (value) => value ? `\`${String(value).replace(/`/g, "'")}\`` : "—";
+
+/** The pull request comment and job summary. Empty when there is nothing to say. */
+export function renderComment(record) {
+  const blocking = [];
+  const notes = [];
+  for (const problem of record.problems) (record.blocking ? blocking : notes).push(["Compat", undefined, problem]);
+  const checks = record.checks.filter((check) => check.status !== "skipped");
+  for (const check of checks) {
+    for (const finding of check.findings ?? []) (check.blocking ? blocking : notes).push([check.title, finding.location, finding]);
+    for (const finding of check.inconclusive ?? [])
+      (check.blocking ? blocking : notes).push([check.title, finding.location, { ...finding, problem: `Undecided: ${finding.problem}` }]);
+  }
+  const exempted = checks.flatMap((check) => (check.exempted ?? []).map((finding) => ({ ...finding, title: check.title })));
+  if (!blocking.length && !notes.length && !exempted.length && !checks.length) return "";
+  const table = (rows) => ["| Check | Location | Problem | What to do |", "| --- | --- | --- | --- |",
+    ...rows.map(([title, location, { problem, action }]) => `| ${cell(title)} | ${cell(code(location))} | ${cell(problem)} | ${cell(action)} |`)];
+  const before = record.target === "production" ? "promoting" : "merging";
+  const headline = blocking.length ? `${blocking.length} to fix before ${before}`
+    : notes.length ? `passed, ${notes.length} not blocking yet` : "passed";
+  const lines = [MARKER, `### Compatibility checks: ${headline}`, ""];
+  if (blocking.length) lines.push(...table(blocking), "");
+  if (notes.length) lines.push(blocking.length ? "**Not blocking yet**" : "Not blocking yet: these checks only report while they are new, and an undecided result blocks only a promotion.", "", ...table(notes), "");
+  const added = exempted.filter((finding) => finding.added);
+  if (added.length) lines.push("**Exemptions added in this change** — review the reasons:", "",
+    ...added.map((finding) => `- ${finding.title} ${code(finding.key ?? finding.location)}: ${cell(finding.reason)}`), "");
+  const kept = exempted.length - added.length;
+  if (kept) lines.push(`Exempted by ${CONFIG_PATH}: ${kept} finding${kept === 1 ? "" : "s"}.`, "");
+  const passed = checks.filter((check) => check.status === "pass").map((check) => check.title);
+  const skipped = record.checks.filter((check) => check.status === "skipped").map((check) => check.title);
+  const summary = [passed.length && `Passed: ${passed.join(", ")}.`, skipped.length && `Skipped (nothing to check here): ${skipped.join(", ")}.`].filter(Boolean);
+  if (summary.length) lines.push(summary.join(" "), "");
+  const running = new Map();
+  for (const check of checks)
+    for (const entry of check.running ?? []) running.set(`${entry.service} ${entry.environment}`, entry);
+  if (running.size) {
+    const versions = [...running.values()].map(({ service, environment, commits, confirmation }) =>
+      `${service} ${environment} ${code(short(commits[0]))}${confirmation === "confirmed" ? ""
+        : ` (deployment ${confirmation === "unknown" ? "unreadable" : "not confirmed"}${commits[1] ? `, also ${code(short(commits[1]))}` : ""})`}`);
+    lines.push(`Running: ${versions.join("; ")}.`, "");
+  }
+  let body = lines.join("\n").trimEnd();
+  if (body.length > LIMIT) body = `${body.slice(0, body.lastIndexOf("\n", LIMIT))}\n\nCut off at GitHub's comment size limit; the job summary has the rest.`;
+  return `${body}\n\nChecked ${code(short(record.head))} against ${record.target}.`;
+}
+
+/** A GitHub API writer: write(method, path, body). */
+export function githubWriter(token, fetchImpl = fetch) {
+  return async (method, path, body) => {
+    const response = await fetchImpl(`https://api.github.com/${path}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!response.ok) throw new Error(`${method} ${path}: HTTP ${response.status}`);
+    return response.json();
+  };
+}
+
+/**
+ * Keep one comment on the pull request: update ours in place, create it only
+ * when there is something to report, and never touch another author's.
+ */
+export async function publishComment({ api, write, repository, pr, body, create }) {
+  let ours;
+  for (let page = 1; !ours; page++) {
+    const comments = (await api(`repos/${repository}/issues/${pr}/comments?per_page=100&page=${page}`)) ?? [];
+    ours = comments.find((comment) => comment.user?.login === "github-actions[bot]" && comment.body?.startsWith(MARKER));
+    if (comments.length < 100) break;
+  }
+  if (ours) {
+    if (ours.body !== body) await write("PATCH", `repos/${repository}/issues/comments/${ours.id}`, { body });
+    return "updated";
+  }
+  if (!create || !body) return "none";
+  await write("POST", `repos/${repository}/issues/${pr}/comments`, { body });
+  return "created";
+}
+
+// Workflow commands: https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands
+const escapeData = (value) => String(value).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+const escapeProperty = (value) => escapeData(value).replace(/:/g, "%3A").replace(/,/g, "%2C");
+
+/** Annotations for findings in this repository's files, shown on the pull request's diff. */
+export function annotations(result, exists = existsSync) {
+  const lines = [];
+  for (const finding of [...result.findings, ...result.inconclusive]) {
+    const [, path, line] = /^(.+?)(?::(\d+))?(?::\d+)?$/.exec(finding.location ?? "") ?? [];
+    if (!path || !exists(path)) continue;
+    const level = result.blocking ? "error" : "warning";
+    lines.push(`::${level} file=${escapeProperty(path)}${line ? `,line=${line}` : ""},title=${escapeProperty(`Compat: ${result.title}`)}::${escapeData(`${finding.problem}. ${finding.action}.`)}`);
+  }
+  return lines;
+}
+
+async function output(name, value) {
+  if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `${name}=${value}\n`);
+}
+
+async function summary(text) {
+  if (process.env.GITHUB_STEP_SUMMARY && text) await appendFile(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
+}
+
+async function main([command, id]) {
+  const env = process.env;
+  const dir = env.OUT;
+  const api = github(env.GH_TOKEN);
+  if (command === "plan") {
+    const context = await plan({
+      api, git: git(), repository: env.GITHUB_REPOSITORY, target: env.TARGET, commit: env.COMMIT, head: env.HEAD_SHA || env.COMMIT,
+      base: env.BASE_SHA, branch: env.BRANCH, pr: Number(env.PR_NUMBER) || undefined, app: env.APP,
+    });
+    await writeFile(join(dir, "context.json"), `${JSON.stringify(context, null, 2)}\n`);
+    console.log(`Checks: ${context.checks.map((check) => check.id).join(", ") || "none"}; skipped: ${context.skipped.map((check) => check.id).join(", ") || "none"}`);
+    for (const problem of context.problems) console.log(`::warning::${escapeData(problem.message ?? problem.kind)}`);
+    await output("checks", JSON.stringify(context.checks));
+  } else if (command === "check") {
+    const check = CHECKS.find((entry) => entry.id === id);
+    if (!check) throw new Error(`Unknown check ${id}`);
+    const context = JSON.parse(await readFile(join(dir, "context.json"), "utf8"));
+    const result = await runCheck(check, context, { api, git: git() });
+    await writeFile(join(dir, `result-${id}.json`), `${JSON.stringify(result, null, 2)}\n`);
+    for (const line of annotations(result)) console.log(line);
+    await summary(renderComment(collect({ ...context, problems: [], checks: context.checks.filter((entry) => entry.id === id), skipped: [] }, [result], { target: context.target })));
+    console.log(`${check.title}: ${result.status}${result.blocking ? " (blocking)" : ""}`);
+    if (result.blocking) process.exitCode = 1;
+  } else if (command === "report") {
+    const files = existsSync(dir) ? await readdir(dir) : [];
+    const context = files.includes("context.json") ? JSON.parse(await readFile(join(dir, "context.json"), "utf8")) : undefined;
+    const results = await Promise.all(files.filter((name) => /^result-.+\.json$/.test(name)).map(async (name) => JSON.parse(await readFile(join(dir, name), "utf8"))));
+    const record = collect(context, results, { target: env.TARGET });
+    await writeFile(join(dir, "compat-result.json"), `${JSON.stringify(record, null, 2)}\n`);
+    const body = renderComment(record);
+    await summary(body || "Compatibility checks: nothing to check in this repository.");
+    await output("blocking", String(record.blocking));
+    const pr = context?.pr ?? (Number(env.PR_NUMBER) || undefined);
+    if (pr && env.GH_TOKEN) {
+      // A missing secret or an unreadable manifest only updates a comment already there.
+      const create = record.blocking || record.problems.some((problem) => problem.kind === "config-invalid")
+        || record.checks.some((check) => ["fail", "inconclusive"].includes(check.status) || check.exempted?.length);
+      console.log(`Comment: ${await publishComment({ api, write: githubWriter(env.GH_TOKEN), repository: env.GITHUB_REPOSITORY, pr, body, create })}`);
+    }
+    console.log(body || "Nothing to report");
+  } else {
+    throw new Error("Usage: compat.mjs plan | check <id> | report");
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) await main(process.argv.slice(2));

@@ -1,0 +1,285 @@
+name: Compat
+
+# Compatibility checks against the versions staging and production actually
+# run (M3, ENG-5019). An organization ruleset requires this file on pull
+# requests; a repository's release-preflight.yml calls it with
+# `target: production` before a promotion.
+#
+# - Plan reads application-manifest and the repository's .github/compat.yaml,
+#   and lists the checks that apply.
+# - Each check runs in a job of its own, in parallel, so the pull request
+#   lists them one by one.
+# - Report writes one pull request comment, updated in place, and uploads
+#   compat-result: every check's result and its unmet conditions, for M4.
+#
+# No job runs the pull request's code: they read it with git only. A check is
+# a hint until its `mode` in .github/compat/checks is "required": a hint never
+# fails the workflow, and an undecided result fails only a promotion.
+on:
+  pull_request:
+  merge_group:
+  workflow_call:
+    inputs:
+      target:
+        description: staging (before merging) or production (before promoting)
+        type: string
+        default: staging
+      ref:
+        description: Commit to check; defaults to the pull request's merge commit
+        type: string
+        default: ''
+      app:
+        description: Check this application-manifest app only, as release-preflight does
+        type: string
+        default: ''
+    secrets:
+      COMPAT_APP_PRIVATE_KEY:
+        required: false
+        description: Private key of the read-only Compat GitHub App; its client ID is the COMPAT_APP_CLIENT_ID variable
+    outputs:
+      blocking:
+        description: Whether a required check failed
+        value: ${{ jobs.report.outputs.blocking }}
+
+permissions: {}
+
+env:
+  TARGET: ${{ inputs.target || 'staging' }}
+  # Only a pull request from a branch of this repository, or a promotion,
+  # reads anything. A merge queue was checked on the pull request. Public
+  # repositories never read: their comments and logs would expose internal
+  # services and the versions they run. Dependabot's runs get no secrets.
+  READ: >-
+    ${{ github.event.repository.visibility != 'public' && (inputs.target == 'production' ||
+    (github.event_name == 'pull_request' &&
+    github.event.pull_request.head.repo.full_name == github.repository &&
+    github.actor != 'dependabot[bot]')) }}
+  COMMIT: ${{ inputs.ref || github.sha }}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    # The step timeouts add up to less, so a hung step fails alone.
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      checks: ${{ steps.plan.outputs.checks || '[]' }}
+    steps:
+      # Every step continues on error: Report says what went wrong.
+      - name: Fetch the tools of this workflow's commit
+        if: env.READ == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git init -q "$RUNNER_TEMP/buildspace"
+          git -C "$RUNNER_TEMP/buildspace" fetch -q --depth 1 "https://github.com/$WORKFLOW_REPOSITORY" "$WORKFLOW_SHA"
+          git -C "$RUNNER_TEMP/buildspace" checkout -q FETCH_HEAD
+          npm ci --prefix "$RUNNER_TEMP/buildspace/.github/blocks/check-production-dependencies" --ignore-scripts --no-audit --no-fund
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: env.READ == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          node-version: 24
+      # Only read with git: the caller's code never runs here.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.READ == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          ref: ${{ env.COMMIT }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Create a read-only token for application-manifest and the service repositories
+        id: token
+        if: env.READ == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ vars.COMPAT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.COMPAT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+          permission-deployments: read
+      - name: Plan the checks
+        id: plan
+        if: env.READ == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || env.COMMIT }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BRANCH: ${{ github.base_ref || github.event.repository.default_branch }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          APP: ${{ inputs.app }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET" == staging || "$TARGET" == production ]] || { echo "::error::target must be staging or production" >&2; exit 1; }
+          [[ "$COMMIT" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::ref must be a full commit SHA" >&2; exit 1; }
+          export OUT="$RUNNER_TEMP/compat"
+          mkdir -p "$OUT"
+          node "$RUNNER_TEMP/buildspace/.github/compat/compat.mjs" plan
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.plan.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: compat-context
+          path: ${{ runner.temp }}/compat/context.json
+          retention-days: 7
+          overwrite: true
+
+  check:
+    name: ${{ matrix.check.title }}
+    needs: plan
+    if: needs.plan.outputs.checks != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    # A hint never fails the workflow; a required check fails closed, also
+    # when its job breaks before deciding.
+    continue-on-error: ${{ !matrix.check.required }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON(needs.plan.outputs.checks) }}
+    steps:
+      - name: Fetch the tools of this workflow's commit
+        timeout-minutes: 2
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git init -q "$RUNNER_TEMP/buildspace"
+          git -C "$RUNNER_TEMP/buildspace" fetch -q --depth 1 "https://github.com/$WORKFLOW_REPOSITORY" "$WORKFLOW_SHA"
+          git -C "$RUNNER_TEMP/buildspace" checkout -q FETCH_HEAD
+          npm ci --prefix "$RUNNER_TEMP/buildspace/.github/blocks/check-production-dependencies" --ignore-scripts --no-audit --no-fund
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        timeout-minutes: 2
+        with:
+          node-version: 24
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 3
+        with:
+          ref: ${{ env.COMMIT }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        timeout-minutes: 2
+        with:
+          name: compat-context
+          path: ${{ runner.temp }}/compat
+      # Without a token the check still runs, and what it cannot read is undecided.
+      - name: Create a read-only token for application-manifest and the service repositories
+        id: token
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ vars.COMPAT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.COMPAT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+          permission-deployments: read
+      - name: Run the check
+        timeout-minutes: 12
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          CHECK: ${{ matrix.check.id }}
+        run: OUT="$RUNNER_TEMP/compat" node "$RUNNER_TEMP/buildspace/.github/compat/compat.mjs" check "$CHECK"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: compat-result-${{ matrix.check.id }}
+          path: ${{ runner.temp }}/compat/result-${{ matrix.check.id }}.json
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: ignore
+
+  report:
+    name: Report
+    needs: [plan, check]
+    # Runs whatever happened before, so a broken plan or check is reported.
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    # One writer of the comment at a time. A cancelled run of a required
+    # workflow fails it, so runs queue instead of cancelling.
+    concurrency:
+      group: compat-report-${{ github.repository }}-${{ github.event.pull_request.number || github.run_id }}
+      queue: max
+    outputs:
+      blocking: ${{ steps.report.outputs.blocking || 'false' }}
+    steps:
+      - name: Say why nothing was checked
+        if: env.READ != 'true'
+        run: |
+          echo "::notice::Compatibility checks: not checked (a merge queue, a public repository, a fork's pull request or a Dependabot run)."
+          echo "Compatibility checks: not checked (a merge queue, a public repository, a fork's pull request or a Dependabot run)." >> "$GITHUB_STEP_SUMMARY"
+      - name: Fetch the tools of this workflow's commit
+        if: env.READ == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git init -q "$RUNNER_TEMP/buildspace"
+          git -C "$RUNNER_TEMP/buildspace" fetch -q --depth 1 "https://github.com/$WORKFLOW_REPOSITORY" "$WORKFLOW_SHA"
+          git -C "$RUNNER_TEMP/buildspace" checkout -q FETCH_HEAD
+          npm ci --prefix "$RUNNER_TEMP/buildspace/.github/blocks/check-production-dependencies" --ignore-scripts --no-audit --no-fund
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: env.READ == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: env.READ == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          pattern: compat-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/compat
+      - name: Report
+        id: report
+        if: env.READ == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: OUT="$RUNNER_TEMP/compat" node "$RUNNER_TEMP/buildspace/.github/compat/compat.mjs" report
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.report.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: compat-result
+          path: ${{ runner.temp }}/compat/compat-result.json
+          overwrite: true
+      - name: Fail when a required check blocks
+        if: steps.report.outputs.blocking == 'true'
+        run: |
+          echo "::error::A required compatibility check failed; the pull request comment or the job summary says what to do."
+          exit 1

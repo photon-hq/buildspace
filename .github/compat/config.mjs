@@ -1,0 +1,75 @@
+// A repository's check configuration, .github/compat.yaml (ENG-5019). The file
+// is optional; the framework checks its shape, and each check reads the parts
+// it uses. Its JSON Schema is compat.schema.json.
+import { matchesGlob } from "node:path";
+import { parseYaml } from "../blocks/check-production-dependencies/lockfiles.mjs";
+
+export const CONFIG_PATH = ".github/compat.yaml";
+const EMPTY = { version: 1, apps: {}, wrappers: [], exemptions: [] };
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const strings = (value) => Array.isArray(value) && value.every((entry) => typeof entry === "string" && entry);
+
+/**
+ * Parse and check the config. `apps` are the repository's own apps (the
+ * application-manifest services it deploys) and `checks` the known check ids.
+ * Returns the config, or throws an Error naming the first field that is wrong.
+ */
+export function parseConfig(text, { apps, checks }) {
+  if (!text) return structuredClone(EMPTY);
+  let config;
+  try {
+    config = parseYaml(text);
+  } catch (error) {
+    throw new Error(`${CONFIG_PATH} is not valid YAML: ${error.message.split("\n")[0]}`);
+  }
+  config ??= {};
+  const fail = (field, problem) => { throw new Error(`${CONFIG_PATH}: ${field} ${problem}`); };
+  if (!object(config)) fail("the file", "must be a mapping");
+  for (const key of Object.keys(config))
+    if (!["version", "apps", "wrappers", "exemptions"].includes(key)) fail(key, "is not a known field");
+  if (config.version !== 1) fail("version", "must be 1");
+  const parsed = { version: 1, apps: config.apps ?? {}, wrappers: config.wrappers ?? [], exemptions: config.exemptions ?? [] };
+  if (!object(parsed.apps)) fail("apps", "must be a mapping of app names");
+  for (const [name, app] of Object.entries(parsed.apps)) {
+    if (!apps.includes(name)) fail(`apps.${name}`, `is not an app this repository deploys (${apps.join(", ") || "none"})`);
+    if (app === null) { parsed.apps[name] = {}; continue; }
+    if (!object(app)) fail(`apps.${name}`, "must be a mapping");
+    for (const key of Object.keys(app))
+      if (!["workloads", "roles"].includes(key)) fail(`apps.${name}.${key}`, "is not a known field");
+    for (const [workload, entry] of Object.entries(app.workloads ?? {}))
+      if (!object(entry) || (entry.role !== undefined && typeof entry.role !== "string")) fail(`apps.${name}.workloads.${workload}`, "must be a mapping with an optional role");
+    for (const [role, entry] of Object.entries(app.roles ?? {}))
+      if (!object(entry) || !strings(entry.paths)) fail(`apps.${name}.roles.${role}.paths`, "must be a list of path globs");
+  }
+  if (!strings(parsed.wrappers)) fail("wrappers", "must be a list of package names");
+  if (!Array.isArray(parsed.exemptions)) fail("exemptions", "must be a list");
+  parsed.exemptions.forEach((exemption, index) => {
+    const at = `exemptions[${index}]`;
+    if (!object(exemption)) fail(at, "must be a mapping");
+    for (const key of Object.keys(exemption))
+      if (!["check", "key", "location", "app", "reason", "expires"].includes(key)) fail(`${at}.${key}`, "is not a known field");
+    if (!checks.includes(exemption.check)) fail(`${at}.check`, `must be one of ${checks.join(", ")}`);
+    if (typeof exemption.reason !== "string" || !exemption.reason.trim()) fail(`${at}.reason`, "is required: say why the finding is wrong");
+    for (const key of ["key", "location", "app"])
+      if (exemption[key] !== undefined && typeof exemption[key] !== "string") fail(`${at}.${key}`, "must be a string");
+    // YAML reads an unquoted date as a Date.
+    if (exemption.expires instanceof Date) exemption.expires = exemption.expires.toISOString().slice(0, 10);
+    if (exemption.expires !== undefined && !DATE.test(exemption.expires)) fail(`${at}.expires`, "must be a date, YYYY-MM-DD");
+  });
+  return parsed;
+}
+
+const locationPath = (location = "") => location.replace(/:\d+(?::\d+)?$/, "");
+
+/** Whether an exemption covers a finding of a check. */
+export function exempts(exemption, checkId, finding) {
+  if (exemption.check !== checkId) return false;
+  if (exemption.key !== undefined && exemption.key !== finding.key) return false;
+  if (exemption.app !== undefined && exemption.app !== finding.app) return false;
+  if (exemption.location !== undefined && !matchesGlob(locationPath(finding.location), exemption.location)) return false;
+  return true;
+}
+
+export const expired = (exemption, today) => exemption.expires !== undefined && exemption.expires < today;
