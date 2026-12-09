@@ -6,7 +6,7 @@ import { parse as parseToml } from "smol-toml";
 import {
   cached, DEPENDENCY_FIELDS, dependencyTarget, exec, MANIFEST, matchesPackage, notFound, readCrate,
   readManifest, readTarballManifest, registryMetadata, releaseNames, sha256,
-  STABLE, verifyManifest,
+  STABLE, stagingVersion, verifyManifest,
 } from "./package-artifacts.mjs";
 import { changesSince, tagCommit } from "./package-publish.mjs";
 import { releaseLevel } from "./release-version.mjs";
@@ -235,6 +235,28 @@ export function stagedBuild({ repository, names, sourceSha, run = exec }) {
 }
 
 /**
+ * The newest staging prerelease of this package line, as its staging version:
+ * the highest `(runId, attempt)` across non-draft prereleases whose tag names
+ * a valid `STABLE` + `-staging.<run>.<attempt>` version under `names.tagPrefix`.
+ */
+export function latestStagingBuild({ repository, names, run = exec }) {
+  let newest;
+  for (let page = 1; ; page++) {
+    const releases = JSON.parse(run("gh", ["api", `repos/${repository}/releases?per_page=100&page=${page}`]));
+    for (const release of releases) {
+      if (!release.prerelease || release.draft || !release.tag_name?.startsWith(names.tagPrefix)) continue;
+      const version = release.tag_name.slice(names.tagPrefix.length);
+      const match = /^(.*)-staging\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(version);
+      if (!match || !STABLE.test(match[1])) continue;
+      const candidate = { version, runId: Number(match[2]), attempt: Number(match[3]) };
+      if (!newest || candidate.runId > newest.runId || (candidate.runId === newest.runId && candidate.attempt > newest.attempt))
+        newest = candidate;
+    }
+    if (releases.length < 100) return newest?.version;
+  }
+}
+
+/**
  * Promotion waits for people: the environment must exist and require a
  * reviewer, unless a trusted actor's own dispatch, or the reviewed merge to
  * main that started the run, is the approval.
@@ -285,7 +307,7 @@ export async function resolveCandidate({
     requested ||
     (sourceSha
       ? stagedBuild({ repository, names, sourceSha, run })
-      : (await lookup(names.primary))["dist-tags"].staging);
+      : latestStagingBuild({ repository, names, run }));
   if (!version) throw new Error(`${names.primary} has no staging build`);
   const tag = `${names.tagPrefix}${version}`;
   await mkdir(output, { recursive: true });
@@ -298,7 +320,7 @@ export async function resolveCandidate({
   }
   const manifest = await readManifest(output);
   const primary = manifest.packages.find(({ name }) => name === names.primary);
-  if (manifest.stagingTag !== tag || primary?.staging.version !== version)
+  if (manifest.stagingTag !== tag || !primary?.production || stagingVersion(manifest) !== version)
     throw new Error(`The manifest attached to ${tag} does not describe ${names.primary}@${version}`);
   if (tagCommit(run, repository, tag) !== manifest.sourceSha)
     throw new Error(`${tag} no longer names the commit it was built from`);
@@ -308,7 +330,7 @@ export async function resolveCandidate({
   const files = [...manifest.packages.map((pkg) => pkg.production.file), ...manifest.crates.map(({ file }) => file)];
   for (const file of files)
     run("gh", ["release", "download", tag, "--repo", repository, "--pattern", file, "--dir", output, "--clobber"]);
-  await verifyManifest(output, manifest, { repository, packageInput, packageSelection, tagPrefix, productionTagPrefix, registryUrl, channels: ["production"] });
+  await verifyManifest(output, manifest, { repository, packageInput, packageSelection, tagPrefix, productionTagPrefix, registryUrl });
   for (const file of files)
     run("gh", [
       "attestation",

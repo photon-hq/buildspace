@@ -44,21 +44,18 @@ function crate(directory, { name = "adapter", version = "0.4.0", sha = SHA, dirt
   return file;
 }
 
-function packBoth({ adapter = "1.2.0", core = adapter, suffix = SUFFIX, extra = {} } = {}) {
-  for (const [channel, end] of [["staging", suffix], ["production", ""]]) {
-    pack(join(root, channel), {
-      name: "@photon-hq/adapter",
-      version: `${adapter}${end}`,
-      dependencies: { "@photon-hq/adapter-core": `${core}${end}` },
-      ...extra,
-    });
-    pack(join(root, channel), { name: "@photon-hq/adapter-core", version: `${core}${end}` });
-  }
+function packBoth({ adapter = "1.2.0", core = adapter, extra = {} } = {}) {
+  pack(join(root, "production"), {
+    name: "@photon-hq/adapter",
+    version: adapter,
+    dependencies: { "@photon-hq/adapter-core": core },
+    ...extra,
+  });
+  pack(join(root, "production"), { name: "@photon-hq/adapter-core", version: core });
 }
 
 const collectBoth = (overrides = {}) =>
   collect({
-    stagingDirectory: join(root, "staging"),
     productionDirectory: join(root, "production"),
     suffix: SUFFIX,
     sourceSha: SHA,
@@ -112,6 +109,14 @@ function world({ published = {}, tags = {}, releases = {}, latest = {}, staging 
         const ref = args.find((arg) => arg.startsWith("ref=")).slice("ref=refs/tags/".length);
         state.tags[ref] = args.find((arg) => arg.startsWith("sha=")).slice(4);
         return "";
+      }
+      const releasesPage = /\/releases\?per_page=100&page=(\d+)$/.exec(path);
+      if (releasesPage) {
+        const page = Number(releasesPage[1]);
+        const list = [...Object.entries(state.releases)]
+          .reverse()
+          .map(([tag_name, release]) => ({ tag_name, prerelease: Boolean(release.prerelease), draft: Boolean(release.draft) }));
+        return JSON.stringify(list.slice((page - 1) * 100, page * 100));
       }
       const prefix = /\/git\/matching-refs\/tags\/([^?]*)\?/.exec(path)?.[1];
       if (prefix !== undefined)
@@ -202,7 +207,7 @@ async function stagedWorld(options = {}) {
   for (const spec of options.crates ?? []) crate(join(root, "crates"), spec);
   const crates = (options.crates ?? []).map(({ name = "adapter" }) => name);
   const manifest = await collectBoth({ crates, crateDirectory: join(root, "crates"), ...options.names });
-  const fake = world({ ...options.world, staging: { "@photon-hq/adapter": `1.2.0${SUFFIX}` } });
+  const fake = world(options.world);
   await publishWith(fake, { crates, ...options.names });
   fake.calls.length = 0;
   return { manifest, fake };

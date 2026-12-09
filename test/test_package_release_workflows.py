@@ -116,7 +116,7 @@ class WorkflowTests(unittest.TestCase):
         build = STAGE['jobs']['build']
         level = step(build, 'Check the release level')
         self.assertEqual(level['env']['BUMP'], '${{ needs.version.outputs.bump }}')
-        pack = step(build, 'Pack the staging build and its production candidate')
+        pack = step(build, 'Pack the production candidate')
         self.assertEqual(pack['env']['RELEASE_VERSION'], '${{ steps.level.outputs.version }}')
         collect = step(build, 'Collect')
         self.assertEqual(collect['env']['BUMP'], '${{ steps.level.outputs.bump }}')
@@ -192,7 +192,7 @@ class WorkflowTests(unittest.TestCase):
     def test_crates_are_packaged_after_verification_and_before_the_npm_packs(self):
         names = [s.get('name') for s in STAGE['jobs']['build']['steps']]
         self.assertLess(names.index('Verify'), names.index('Package the Rust crates'))
-        self.assertLess(names.index('Package the Rust crates'), names.index('Pack the staging build and its production candidate'))
+        self.assertLess(names.index('Package the Rust crates'), names.index('Pack the production candidate'))
         self.assertIn('--crates="$CRATES"', step(STAGE['jobs']['publish'], 'Publish the staging build and attach its candidates')['run'])
 
     def test_promotion_resolves_read_only_and_publishes_behind_the_environment(self):
@@ -232,12 +232,28 @@ class WorkflowTests(unittest.TestCase):
         build = STAGE['jobs']['build']
         names = [s.get('name') for s in build['steps']]
         stamp = step(build, 'Record the source commit and repository in every package')
-        self.assertLess(names.index('Pack the staging build and its production candidate'), names.index(stamp['name']))
+        self.assertLess(names.index('Pack the production candidate'), names.index(stamp['name']))
         self.assertLess(names.index(stamp['name']), names.index('Collect'))
         self.assertEqual(stamp['if'], "inputs.registry != 'https://registry.npmjs.org'")
-        self.assertEqual(stamp['env'], {'SOURCE_COMMIT': '${{ needs.version.outputs.source-commit }}', 'BUMP': '${{ steps.level.outputs.bump }}'})
+        self.assertEqual(stamp['env'], {
+            'SOURCE_COMMIT': '${{ needs.version.outputs.source-commit }}',
+            'BUMP': '${{ steps.level.outputs.bump }}',
+        })
         self.assertIn('--git-head "$SOURCE_COMMIT" --bump "$BUMP"', stamp['run'])
-        self.assertIn('--staging "$RUNNER_TEMP/pack/staging" --production "$RUNNER_TEMP/pack/production"', stamp['run'])
+        self.assertIn('--production "$RUNNER_TEMP/pack/production"', stamp['run'])
+        self.assertNotIn('--staging', stamp['run'])
+
+    def test_stage_packs_only_the_candidate_and_publishes_no_staging_package(self):
+        inputs = STAGE['on']['workflow_call']['inputs']
+        self.assertNotIn('staging-package', inputs)
+        self.assertNotIn('downstream', inputs)
+        self.assertNotIn('notify-downstream', STAGE['jobs'])
+        collect = step(STAGE['jobs']['build'], 'Collect')
+        self.assertIn('--production "$RUNNER_TEMP/pack/production"', collect['run'])
+        self.assertNotIn('--staging', collect['run'])
+        publish = STAGE['jobs']['publish']
+        self.assertNotIn('packages', publish['permissions'])
+        self.assertNotIn('--staging-package', step(publish, 'Publish the staging build and attach its candidates')['run'])
 
     def test_a_pull_request_is_told_its_version_by_a_job_that_runs_no_caller_code(self):
         self.assertNotIn('permissions', STAGE)
@@ -287,17 +303,16 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn('%s "$%s"' % (flag, env), step(job, name)['run'], name)
 
     def test_npmjs_is_reached_through_trusted_publishing(self):
-        for workflow, publish_step in ((STAGE, 'Publish the staging build and attach its candidates'), (PROMOTE, 'Publish the candidates under latest')):
-            publish = workflow['jobs']['publish']
-            install = step(publish, 'Install the npm that publishes through trusted publishing')
-            self.assertEqual(install['if'], "inputs.registry == 'https://registry.npmjs.org'")
-            version = re.search(r'npm@(\d+)\.(\d+)\.(\d+) ', install['run'])
-            self.assertGreaterEqual(tuple(map(int, version.groups())), (11, 21, 0))
-            names = [s.get('name') for s in publish['steps']]
-            self.assertLess(names.index(install['name']), names.index(publish_step))
-            node = next(s for s in publish['steps'] if s.get('uses', '').startswith('actions/setup-node@'))
-            self.assertEqual(node['with']['registry-url'], "${{ inputs.registry != 'https://registry.npmjs.org' && 'https://npm.pkg.github.com' || '' }}")
-            self.assertEqual(node['with']['scope'], "${{ inputs.registry != 'https://registry.npmjs.org' && format('@{0}', github.repository_owner) || '' }}")
+        publish = PROMOTE['jobs']['publish']
+        install = step(publish, 'Install the npm that publishes through trusted publishing')
+        self.assertEqual(install['if'], "inputs.registry == 'https://registry.npmjs.org'")
+        version = re.search(r'npm@(\d+)\.(\d+)\.(\d+) ', install['run'])
+        self.assertGreaterEqual(tuple(map(int, version.groups())), (11, 21, 0))
+        names = [s.get('name') for s in publish['steps']]
+        self.assertLess(names.index(install['name']), names.index('Publish the candidates under latest'))
+        node = next(s for s in publish['steps'] if s.get('uses', '').startswith('actions/setup-node@'))
+        self.assertEqual(node['with']['registry-url'], "${{ inputs.registry != 'https://registry.npmjs.org' && 'https://npm.pkg.github.com' || '' }}")
+        self.assertEqual(node['with']['scope'], "${{ inputs.registry != 'https://registry.npmjs.org' && format('@{0}', github.repository_owner) || '' }}")
         self.assertEqual(STAGE['jobs']['publish']['permissions']['id-token'], 'write')
         # The caller grants id-token: write to the promotion that needs it.
         self.assertNotIn('permissions', PROMOTE)
@@ -433,23 +448,22 @@ class PackStepTests(unittest.TestCase):
         (self.root / 'package.json').write_text('{"version":"1.2.3"}\n')
         subprocess.run([*git, 'add', '.'], check=True)
         subprocess.run([*git, 'commit', '-qm', 'source'], check=True)
-        self.script = step(STAGE['jobs']['build'], 'Pack the staging build and its production candidate')['run']
+        self.script = step(STAGE['jobs']['build'], 'Pack the production candidate')['run']
 
     def pack(self, command):
-        env = dict(os.environ, RUNNER_TEMP=str(self.root / 'temp'), PACK=command, STAGING_SUFFIX='-staging.9.1')
+        env = dict(os.environ, RUNNER_TEMP=str(self.root / 'temp'), PACK=command)
         return subprocess.run(['bash', '-c', self.script], cwd=self.root, env=env, capture_output=True, text=True)
 
-    def test_each_channel_gets_its_destination_and_suffix(self):
+    def test_pack_runs_for_the_production_candidate_only(self):
         result = self.pack('echo "$RELEASE_CHANNEL[$RELEASE_SUFFIX]" > "$PACK_DESTINATION/seen"')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.root / 'temp/pack/staging/seen').read_text(), 'staging[-staging.9.1]\n')
+        self.assertFalse((self.root / 'temp/pack/staging').exists())
         self.assertEqual((self.root / 'temp/pack/production/seen').read_text(), 'production[]\n')
 
     def test_a_pack_that_leaves_tracked_changes_fails(self):
         result = self.pack('echo changed > package.json')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('changed tracked files', result.stderr)
-        self.assertFalse((self.root / 'temp/pack/production').exists())
 
     def test_packing_requires_a_clean_checkout(self):
         (self.root / 'package.json').write_text('{"version":"9.9.9"}\n')

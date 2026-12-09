@@ -18,7 +18,7 @@ test("collect orders dependencies first and names the build after the repository
   assert.equal(manifest.formatVersion, 3);
   assert.deepEqual(manifest.bump, BUMP);
   const [core] = manifest.packages;
-  assert.equal(core.staging.version, `1.2.0${SUFFIX}`);
+  assert.equal(core.staging, undefined);
   assert.equal(core.production.version, "1.2.0");
   const bytes = readFileSync(join(root, "release", core.production.file));
   assert.equal(core.production.sha256, createHash("sha256").update(bytes).digest("hex"));
@@ -44,28 +44,18 @@ test("collect names the production tag after a prefix where vX.Y.Z is taken", as
 
 test("collect refuses packs that do not describe one build", async (t) => {
   const cases = {
-    "staging version without the run suffix": () => packBoth({ suffix: "-staging.899.1" }),
     "packed at another version than the release version": () => packBoth({ adapter: "1.3.0" }),
     "a package at a version of its own": () => packBoth({ core: "0.3.0" }),
     "prerelease production candidate": () => {
-      pack(join(root, "staging"), { name: "@photon-hq/adapter", version: `1.0.0-rc.1${SUFFIX}` });
       pack(join(root, "production"), { name: "@photon-hq/adapter", version: "1.0.0-rc.1" });
     },
-    "different packages per channel": () => {
-      pack(join(root, "staging"), { name: "@photon-hq/adapter", version: `1.0.0${SUFFIX}` });
-      pack(join(root, "staging"), { name: "@photon-hq/extra", version: `1.0.0${SUFFIX}` });
-      pack(join(root, "production"), { name: "@photon-hq/adapter", version: "1.0.0" });
-    },
     "another scope": () => {
-      pack(join(root, "staging"), { name: "@other/adapter", version: `1.0.0${SUFFIX}` });
       pack(join(root, "production"), { name: "@other/adapter", version: "1.0.0" });
     },
     "no package named after the repository": () => {
-      pack(join(root, "staging"), { name: "@photon-hq/other", version: `1.0.0${SUFFIX}` });
       pack(join(root, "production"), { name: "@photon-hq/other", version: "1.0.0" });
     },
     "empty pack": () => {
-      pack(join(root, "staging"), { name: "@photon-hq/adapter", version: `1.0.0${SUFFIX}` });
       mkdirSync(join(root, "production"));
     },
   };
@@ -147,35 +137,27 @@ test("waiting for CI polls until success and times out otherwise", async () => {
 });
 
 /** A fake GitHub and registry that records every command. */
-test("staging publication parks, verifies, records the release, then moves the channel", async () => {
+test("staging records the prerelease with its verified production candidates and publishes no npm package", async () => {
   packBoth();
   await collectBoth();
   const fake = world();
   const { tag } = await publishWith(fake, { runAttempt: "2" });
   assert.equal(tag, `adapter-staging-1.2.0${SUFFIX}`);
-  assert.deepEqual(commands(fake.calls, "npm", "publish").map((call) => call.at(-3)), ["candidate-900-2", "candidate-900-2"]);
-  assert.match(commands(fake.calls, "npm", "publish")[0][2], /adapter-core-1\.2\.0-staging/);
+  assert.deepEqual(commands(fake.calls, "npm", "publish"), []);
+  assert.deepEqual(commands(fake.calls, "npm", "dist-tag"), []);
   assert.equal(fake.state.tags[tag], SHA);
   const release = fake.state.releases[tag];
   assert.equal(release.prerelease, true);
   assert.equal(release.title, `@photon-hq/adapter 1.2.0${SUFFIX}`);
   assert.deepEqual(release.assets.sort(), [
-    "photon-hq-adapter-1.2.0-staging.900.1.tgz",
     "photon-hq-adapter-1.2.0.tgz",
-    "photon-hq-adapter-core-1.2.0-staging.900.1.tgz",
     "photon-hq-adapter-core-1.2.0.tgz",
     "release-manifest.json",
   ]);
   assert.match(release.notes, /staging-version: 1\.2\.0-staging\.900\.1/);
+  assert.ok(release.notes.includes("| Package | production |"));
   assert.ok(release.notes.includes("### Version `1.2.0`\n\nA minor release after [`v1.1.0`](https://github.com/photon-hq/adapter/releases/tag/v1.1.0)."));
   assert.ok(release.notes.includes("- **minor** feat: one ([#7](https://github.com/photon-hq/adapter/pull/7))"));
-  const distTags = commands(fake.calls, "npm", "dist-tag");
-  assert.deepEqual(distTags.map((call) => call.slice(2, 5)), [
-    ["add", `@photon-hq/adapter-core@1.2.0${SUFFIX}`, "staging"],
-    ["add", `@photon-hq/adapter@1.2.0${SUFFIX}`, "staging"],
-    ["rm", "@photon-hq/adapter-core", "candidate-900-2"],
-    ["rm", "@photon-hq/adapter", "candidate-900-2"],
-  ]);
 });
 
 test("a retried publication accepts its own earlier work and finishes it", async () => {
@@ -183,15 +165,15 @@ test("a retried publication accepts its own earlier work and finishes it", async
   const manifest = await collectBoth();
   const [core] = manifest.packages;
   const fake = world({
-    published: { [`@photon-hq/adapter-core@${core.staging.version}`]: core.staging.integrity },
-    tags: { [manifest.stagingTag]: SHA },
-    releases: { [manifest.stagingTag]: { prerelease: true, assets: [core.staging.file] } },
+    published: { [`@photon-hq/adapter-core@${core.production.version}`]: core.production.integrity },
+    tags: { [manifest.productionTag]: SHA },
+    releases: { [manifest.productionTag]: { prerelease: false, assets: [core.production.file] } },
   });
-  await publishWith(fake, { runAttempt: "3" });
+  await publishWith(fake, { channel: "production", sourceSha: undefined, runId: "901", runAttempt: "3" });
   assert.equal(commands(fake.calls, "npm", "publish").length, 1);
   assert.equal(fake.calls.some((call) => call.includes("--method")), false);
   assert.equal(commands(fake.calls, "gh", "release").filter((call) => call[2] === "upload").length, 1);
-  assert.equal(fake.state.releases[manifest.stagingTag].assets.length, 5);
+  assert.equal(fake.state.releases[manifest.productionTag].assets.length, 3);
 });
 
 test("publication stops before writing when a version, tag or file disagrees", async (t) => {
@@ -202,8 +184,8 @@ test("publication stops before writing when a version, tag or file disagrees", a
   };
   await t.test("version published with other contents", async () => {
     const { core } = await staged();
-    const fake = world({ published: { [`@photon-hq/adapter-core@${core.staging.version}`]: "sha512-other" } });
-    await assert.rejects(publishWith(fake), /different contents/);
+    const fake = world({ published: { [`@photon-hq/adapter-core@${core.production.version}`]: "sha512-other" } });
+    await assert.rejects(publishWith(fake, { channel: "production", sourceSha: undefined, runId: "901" }), /different contents/);
     assert.equal(commands(fake.calls, "npm", "publish").length, 0);
   });
   await t.test("tag on another commit", async () => {
@@ -233,12 +215,13 @@ test("the publishing job trusts no manifest claim the files and run do not suppo
   const cases = {
     "tag on another name": [(m) => { m.stagingTag = "v9.9.9"; }, /release tags/],
     "another source commit": [(m) => { m.sourceSha = "b".repeat(40); }, /source/],
-    "another run's suffix": [(m) => { m.suffix = "-staging.1.1"; for (const pkg of m.packages) pkg.staging.version = `${pkg.production.version}-staging.1.1`; }, /suffix/],
+    "another run's suffix": [(m) => { m.suffix = "-staging.1.1"; }, /suffix/],
+    "staging package attached": [(m) => { m.packages[0].staging = { ...m.packages[0].production }; }, /staging packages, which this build does not publish/],
     "unstable candidate": [(m) => { m.packages[0].production.version = "0.3.0-rc.1"; }, /versions/],
     "another release version": [(m) => { m.bump.version = "1.3.0"; }, /bump, which is not the version this run computed/],
     "bump dropped": [(m) => { delete m.bump; }, /bump version undefined/],
     "unknown required level": [(m) => { m.bump.required = "breaking"; }, /bump required level breaking/],
-    "file outside the release": [(m) => { m.packages[0].staging.file = "../escape.tgz"; }, /file/],
+    "file outside the release": [(m) => { m.packages[0].production.file = "../escape.tgz"; }, /file/],
     "forged npm integrity": [(m) => { m.packages[0].production.integrity = "sha512-forged"; }, /does not match the release manifest/],
     "another package name": [(m) => { m.packages[0].name = "@photon-hq/other"; }, /holds|publish order|file/],
   };
@@ -254,11 +237,11 @@ test("the publishing job trusts no manifest claim the files and run do not suppo
 test("a channel tag never moves to an older version", async () => {
   packBoth();
   await collectBoth();
-  const fake = world({ staging: { "@photon-hq/adapter": "9.0.0-staging.1.1" } });
+  const fake = world({ latest: { "@photon-hq/adapter": "9.0.0" } });
   const logs = [];
-  await publishWith(fake, { log: (line) => logs.push(line) });
-  assert.deepEqual(commands(fake.calls, "npm", "dist-tag").filter((call) => call[2] === "add").map((call) => call[3]), [`@photon-hq/adapter-core@1.2.0${SUFFIX}`]);
-  assert.ok(logs.some((line) => line.includes("Kept @photon-hq/adapter@staging on 9.0.0-staging.1.1")));
+  await publishWith(fake, { channel: "production", sourceSha: undefined, runId: "901", log: (line) => logs.push(line) });
+  assert.deepEqual(commands(fake.calls, "npm", "dist-tag").filter((call) => call[2] === "add").map((call) => call[3]), ["@photon-hq/adapter-core@1.2.0"]);
+  assert.ok(logs.some((line) => line.includes("Kept @photon-hq/adapter@latest on 9.0.0")));
 });
 
 test("dependency findings require released internal dependencies", async () => {
@@ -318,6 +301,43 @@ test("promotion resolves the current staging build and verifies each candidate's
     ["@photon-hq/adapter-core@1.2.0", "latest"],
     ["@photon-hq/adapter@1.2.0", "latest"],
   ]);
+});
+
+test("blank staging-version resolves the highest (runId, attempt) staging prerelease, ignoring drafts, stable releases, other prefixes and invalid versions", async () => {
+  const { manifest, fake } = await stagedWorld({
+    world: {
+      releases: {
+        // Older run with a higher semver (e.g. a breaking change later reverted on main).
+        "adapter-staging-2.0.0-staging.850.1": { prerelease: true, assets: [] },
+      },
+    },
+  });
+  // Later releases in /releases order: an older retried run, non-matching releases, and non-STABLE prefixes.
+  fake.state.releases["adapter-staging-1.1.0-staging.800.2"] = { prerelease: true, assets: [] };
+  fake.state.releases["other-staging-2.0.0-staging.950.1"] = { prerelease: true, assets: [] };
+  fake.state.releases["v1.1.0"] = { prerelease: false, assets: [] };
+  fake.state.releases["adapter-staging-1.3.0-staging.960.1"] = { prerelease: true, draft: true, assets: [] };
+  fake.state.releases["adapter-staging-v1.2.0-staging.970.1"] = { prerelease: true, assets: [] };
+  fake.state.releases["adapter-staging-1.0.0-rc.1-staging.980.1"] = { prerelease: true, assets: [] };
+  fake.state.releases["adapter-staging-1.2.0-staging.0990.1"] = { prerelease: true, assets: [] };
+  fake.state.releases["adapter-staging-not-semver"] = { prerelease: true, assets: [] };
+  const { manifest: resolved } = await resolveWith(fake);
+  assert.deepEqual(resolved, manifest);
+  // A higher attempt of the same run wins over an earlier attempt.
+  fake.state.releases["adapter-staging-1.2.0-staging.900.2"] = { prerelease: true, assets: [], files: [] };
+  await assert.rejects(resolveWith(fake), /adapter-staging-1\.2\.0-staging\.900\.2 has no promotion candidates/);
+  await assert.rejects(resolveWith(world()), /@photon-hq\/adapter has no staging build/);
+});
+
+test("a legacy build whose manifest still lists staging packages still promotes", async () => {
+  const { manifest, fake } = await stagedWorld();
+  const path = join(root, "release/release-manifest.json");
+  const legacy = JSON.parse(readFileSync(path, "utf8"));
+  for (const pkg of legacy.packages)
+    pkg.staging = { version: `${pkg.production.version}${SUFFIX}`, file: `${pkg.name.replace(/^@/, "").replace("/", "-")}-${pkg.production.version}${SUFFIX}.tgz`, sha256: "0", integrity: "sha512-old" };
+  writeFileSync(path, JSON.stringify(legacy));
+  const { manifest: resolved } = await resolveWith(fake);
+  assert.deepEqual(resolved.packages.map((pkg) => pkg.production), manifest.packages.map((pkg) => pkg.production));
 });
 
 /** Rewrites the staged manifest as the stage workflow wrote it before it computed versions. */

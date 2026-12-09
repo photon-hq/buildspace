@@ -6,11 +6,11 @@ import { promisify } from "node:util";
 import semver from "semver";
 import {
   exec, logLayers, MANIFEST, notFound, NPMJS, readManifest, registryMetadata, releaseNames,
-  SHA, verifyManifest,
+  SHA, stagingVersion, verifyManifest,
 } from "./package-artifacts.mjs";
 import { bumpNotes } from "./release-version.mjs";
 
-const CHANNEL_TAG = { staging: "staging", production: "latest" };
+const CHANNELS = ["staging", "production"];
 const execFileAsync = promisify(execFile);
 const MAX_PUBLISHERS = 5;
 
@@ -138,9 +138,9 @@ export function releaseNotes(manifest, channel, changes) {
   const lines =
     channel === "staging"
       ? [
-          `Staging build of ${source} ([run](${manifest.runUrl})). The production candidates are attached; promote this build with \`staging-version: ${manifest.packages.find(({ name }) => name === manifest.package).staging.version}\`.`,
+          `Staging build of ${source} ([run](${manifest.runUrl})). The production candidates are attached; promote this build with \`staging-version: ${stagingVersion(manifest)}\`.`,
           "",
-          ...packageTable(manifest, ["staging", "production"]),
+          ...packageTable(manifest, ["production"]),
           ...crateTable(manifest, manifest.stagingTag),
         ]
       : [
@@ -234,11 +234,14 @@ export async function publishedIntegrity({ registry, name, version, timeoutMs, n
 }
 
 /**
- * Publish one channel of a verified build. Every step can be retried: a version
- * already published with the same contents, an existing tag on the same commit
- * and an existing release are accepted; anything else stops before changing it.
- * Crates have no registry: the release tag is what Cargo resolves them from.
- * npmjs is reached through trusted publishing, with provenance.
+ * Publish one channel of a verified build. A staging run records the build's
+ * prerelease and attaches its verified production candidates without
+ * publishing to npm; a production run publishes those candidates under
+ * `latest` and creates the production release. Every step can be retried: a
+ * version already published with the same contents, an existing tag on the
+ * same commit and an existing release are accepted; anything else stops before
+ * changing it. Crates have no registry: the release tag is what Cargo resolves
+ * them from. npmjs is reached through trusted publishing, with provenance.
  */
 export async function publish({
   directory,
@@ -265,10 +268,10 @@ export async function publish({
 }) {
   const manifest = await readManifest(directory);
   const names = releaseNames({ repository, packageInput, packageSelection, tagPrefix, productionTagPrefix, registryUrl });
-  if (!Object.hasOwn(CHANNEL_TAG, channel)) throw new Error(`Invalid release channel: ${channel}`);
-  const target = `--registry=${names.registryUrl}`;
-  const uploaded = channel === "staging" ? ["staging", "production"] : ["production"];
-  const plans = await verifyManifest(directory, manifest, {
+  if (!CHANNELS.includes(channel)) throw new Error(`Invalid release channel: ${channel}`);
+  if (channel === "staging" && manifest.packages.some((pkg) => pkg.staging))
+    throw new Error("The release manifest does not describe this build: staging packages, which this build does not publish");
+  const layers = await verifyManifest(directory, manifest, {
     repository,
     sourceSha,
     runId: channel === "staging" ? runId : undefined,
@@ -277,18 +280,37 @@ export async function publish({
     tagPrefix,
     productionTagPrefix,
     registryUrl,
-    channels: uploaded,
     crates,
     bump,
   });
+  const tag = channel === "staging" ? manifest.stagingTag : manifest.productionTag;
+  const files = [
+    ...manifest.packages.map((pkg) => pkg.production.file),
+    ...manifest.crates.map(({ file }) => file),
+    MANIFEST,
+  ];
+  if (channel === "staging") {
+    if (dryRun) return { manifest, tag };
+    const released = stagingVersion(manifest);
+    ensureTag(run, manifest, tag);
+    await ensureRelease(run, {
+      directory,
+      manifest,
+      channel,
+      tag,
+      title: `${manifest.package} ${released}`,
+      files,
+      notes: releaseNotes(manifest, channel),
+    });
+    return { manifest, tag };
+  }
+  const target = `--registry=${names.registryUrl}`;
   const parking = `candidate-${runId}-${runAttempt}`;
   if (!/^candidate-\d+-\d+$/.test(parking)) throw new Error("Invalid run coordinates");
-  const layers = plans[channel];
-  const tag = channel === "staging" ? manifest.stagingTag : manifest.productionTag;
   logLayers(channel, layers, log);
   if (dryRun) return { manifest, tag };
   registry ??= registryMetadata(names.registryUrl);
-  const candidates = new Map(manifest.packages.map((pkg) => [pkg.name, pkg[channel]]));
+  const candidates = new Map(manifest.packages.map((pkg) => [pkg.name, pkg.production]));
   const publishOne = async (name) => {
     const { version, file, integrity: expected } = candidates.get(name);
     const existing = (await registry(name)).versions[version];
@@ -323,9 +345,9 @@ export async function publish({
       if (errors.length) throw new Error(`Package publication failed:\n${errors.join("\n")}`);
     }
   }
-  const released = manifest.packages.find(({ name }) => name === manifest.package)[channel].version;
+  const released = manifest.packages.find(({ name }) => name === manifest.package).production.version;
   let changes;
-  if (channel === "production" && !manifest.bump) {
+  if (!manifest.bump) {
     const latest = (await registry(manifest.package))["dist-tags"].latest;
     if (latest && latest !== released)
       changes = changesSince(run, manifest.repository, `${names.productionTagPrefix}${latest}`, manifest.sourceSha);
@@ -337,23 +359,18 @@ export async function publish({
     channel,
     tag,
     title: `${manifest.package} ${released}`,
-    files: [
-      ...manifest.packages.flatMap((pkg) => uploaded.map((name) => pkg[name].file)),
-      ...manifest.crates.map(({ file }) => file),
-      MANIFEST,
-    ],
+    files,
     notes: releaseNotes(manifest, channel, changes),
   });
-  const channelTag = CHANNEL_TAG[channel];
   const parked = [];
   const ownParkingTag = new RegExp(`^candidate-${runId}-(\\d+)$`);
   for (const name of layers.flat()) {
     const { version } = candidates.get(name);
     const tags = (await registry(name))["dist-tags"];
-    const current = tags[channelTag];
+    const current = tags.latest;
     if (!current || semver.gt(version, current))
-      run("npm", ["dist-tag", "add", `${name}@${version}`, channelTag, target]);
-    else log(`Kept ${name}@${channelTag} on ${current}, which is not older than ${version}`);
+      run("npm", ["dist-tag", "add", `${name}@${version}`, "latest", target]);
+    else log(`Kept ${name}@latest on ${current}, which is not older than ${version}`);
     for (const [candidate, parkedVersion] of Object.entries(tags)) {
       const attempt = ownParkingTag.exec(candidate)?.[1];
       if (parkedVersion === version && attempt && Number(attempt) <= Number(runAttempt))

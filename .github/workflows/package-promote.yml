@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       staging-version:
-        description: Staging version of the build to promote; defaults to the package's current staging tag
+        description: Staging version of the build to promote, as the stage call outputs it; blank promotes the latest staging prerelease
         default: ''
         type: string
       image-tag:

@@ -135,25 +135,23 @@ function pack(directory, version) {
 const tarballManifest = (file) => JSON.parse(execFileSync("tar", ["-xOzf", file, "package/package.json"], { encoding: "utf8" }));
 
 function stamp(bump, packages = {}) {
-  const staging = pack(join(root, "staging"), `0.1.0${SUFFIX}`);
   const production = pack(join(root, "production"), "0.1.0");
   const fixture = { packages: typeof packages === "function" ? packages(readFileSync(production)) : packages };
   const result = command([
-    "stamp", "--git-head", SHA, "--bump", JSON.stringify(bump), "--staging", join(root, "staging"), "--production", join(root, "production"),
+    "stamp", "--git-head", SHA, "--bump", JSON.stringify(bump), "--production", join(root, "production"),
   ], fixture, "push", undefined, { NODE_AUTH_TOKEN: "token" });
-  return { ...result, staging, production };
+  return { ...result, production };
 }
 
-test("stamp CLI records the source commit and repository in both packs", () => {
+test("stamp CLI records the source commit and repository in the production pack", () => {
   const result = stamp({ version: "0.1.0", from: null, level: "none", total: 0, changes: [], warnings: [] });
   assert.equal(result.status, 0, result.log);
-  for (const file of [result.staging, result.production])
-    assert.deepEqual(tarballManifest(file), {
-      name: "adapter",
-      version: tarballManifest(file).version,
-      repository: { type: "git", url: "git+https://github.com/photon-hq/adapter.git" },
-      gitHead: SHA,
-    });
+  assert.deepEqual(tarballManifest(result.production), {
+    name: "adapter",
+    version: "0.1.0",
+    repository: { type: "git", url: "git+https://github.com/photon-hq/adapter.git" },
+    gitHead: SHA,
+  });
 });
 
 test("stamp CLI leaves a package released with exactly these files as packed", () => {
@@ -166,7 +164,6 @@ test("stamp CLI leaves a package released with exactly these files as packed", (
   assert.equal(result.status, 0, result.log);
   assert.match(result.log, /::notice::adapter is released with exactly these files; it is left as packed/);
   assert.deepEqual(readFileSync(result.production), packed);
-  assert.equal(tarballManifest(result.staging).gitHead, undefined);
 });
 
 const PULL = { number: 8, title: "feat: add a field", body: null, head: { sha: SHA } };
@@ -283,17 +280,15 @@ const COLLECTED = {
 };
 
 function collect({ crateVersion = "0.1.0", lib = "pub fn changed() {}", warning = false, bump = COLLECTED } = {}) {
-  const staging = join(root, "staging");
   const production = join(root, "production");
   const crates = join(root, "crates");
   const released = join(root, "released");
-  pack(staging, `0.2.0${SUFFIX}`);
   pack(production, "0.2.0");
   crate(crates, crateVersion, SHA, lib);
   const previous = crate(released, "0.1.0", PREVIOUS, "pub fn original() {}");
   writeFileSync(join(released, "release-manifest.json"), JSON.stringify({ formatVersion: 2, packages: [], crates: [previous] }));
   return command([
-    "collect", "--staging", staging, "--production", production, "--crate-directory", crates,
+    "collect", "--production", production, "--crate-directory", crates,
     "--crates", "adapter", `--suffix=${SUFFIX}`, "--package", "adapter", "--package-selection", "", "--registry", "https://registry.npmjs.org",
     "--output", join(root, "release"), "--bump", JSON.stringify(bump),
   ], {
