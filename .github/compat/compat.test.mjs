@@ -113,6 +113,10 @@ test("an unreadable history during a rollout is undecided, and blocks a promotio
   assert.deepEqual([result.status, result.blocking], ["inconclusive", true]);
   assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.environment, finding.sha]), [["history-unavailable", "production", f.B]]);
   assert.match(result.inconclusive[0].problem, /history in application-manifest could not be read/);
+  // An exemption waives a known failure, never data that could not be read.
+  const blanket = { ...context.config, exemptions: [{ check: "running-commit", reason: "Known" }] };
+  const exempted = await runCheck({ ...runningCommit, mode: "required" }, { ...context, config: blanket }, { api: fakeApi(table), git: f.git });
+  assert.deepEqual([exempted.status, exempted.blocking, exempted.exempted], ["inconclusive", true, []]);
 });
 
 test("the config is optional, and a wrong field is named", () => {

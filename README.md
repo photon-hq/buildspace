@@ -924,8 +924,9 @@ exemptions:
     expires: 2027-01-31            # optional
 ```
 
-An exemption is read from the checked commit, so it is reviewed with the pull
-request, and the comment lists the ones the pull request adds.
+An exemption waives a failure, never a result the check could not decide. It is
+read from the checked commit, so it is reviewed with the pull request, and the
+comment lists the ones the pull request adds.
 
 #### Adding a check
 

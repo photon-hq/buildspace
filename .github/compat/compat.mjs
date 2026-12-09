@@ -155,13 +155,13 @@ export async function runCheck(check, context, { api, git, today = new Date().to
   const active = context.config.exemptions.filter((exemption) => !expired(exemption, today));
   const exempted = [];
   const keep = (list) => list.map(describe).filter((finding) => {
-    // Only a finding the check itself describes can be exempted: never a crash or a missing result.
+    // Only a failure the check itself describes can be exempted: never a crash, a missing result or unread data.
     const exemption = check.guidance?.[finding.kind] && active.find((entry) => exempts(entry, check.id, finding));
     if (exemption) exempted.push({ ...finding, reason: exemption.reason, added: Boolean(exemption.added) });
     return !exemption;
   });
   const findings = keep(outcome.findings ?? []);
-  const inconclusive = keep(outcome.inconclusive ?? []);
+  const inconclusive = (outcome.inconclusive ?? []).map(describe);
   const status = findings.length ? "fail" : inconclusive.length ? "inconclusive" : "pass";
   return {
     id: check.id, title: check.title, mode: check.mode, status,
