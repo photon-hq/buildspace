@@ -82,7 +82,21 @@ function headOf(node) {
   for (let at = node.parent; at && !ts.isSourceFile(at); at = at.parent) if (isHead(at)) return at;
   return null;
 }
-export const ownerOf = (node) => { const head = headOf(node); return head ? memberKey(head) : "(module)"; };
+const insideFunction = (node, head) => {
+  for (let at = node.parent; at && at !== head; at = at.parent) if (ts.isFunctionLike(at)) return true;
+  return false;
+};
+/**
+ * The member a node runs as part of. A top-level value's initializer runs
+ * when the module loads, not when the value is used (`const ready =
+ * client.put(...)`): it is the module's, as a top-level statement is.
+ */
+export const ownerOf = (node) => {
+  const head = headOf(node);
+  if (!head) return "(module)";
+  if (ts.isVariableDeclaration(head) && isTopLevel(head) && !isFunctionLike(head.initializer) && !insideFunction(node, head)) return "(module)";
+  return memberKey(head);
+};
 
 /**
  * Close a member graph `{ [key]: { uses: [entry index], refs: [key] } }` from
@@ -90,10 +104,12 @@ export const ownerOf = (node) => { const head = headOf(node); return head ? memb
  * code we cannot see may reach. A key no member matches takes the deepest
  * member that does, deep, so a missed name over-reports rather than drops.
  */
-export function closure(nodes, key, deep) {
+export function closure(graph, key, deep) {
+  // Own keys only: a manifest is data, and a member may be called `toString`.
+  const node = (name) => Object.hasOwn(graph, name) ? graph[name] : undefined;
   const start = [];
-  const under = (prefix) => Object.keys(nodes).filter((name) => name === prefix || name.startsWith(`${prefix}.`));
-  if (nodes[key] && !deep) start.push(key);
+  const under = (prefix) => Object.keys(graph).filter((name) => name === prefix || name.startsWith(`${prefix}.`));
+  if (node(key) && !deep) start.push(key);
   else {
     let prefix = key;
     while (prefix && !under(prefix).length) prefix = prefix.includes(".") ? prefix.slice(0, prefix.lastIndexOf(".")) : "";
@@ -102,26 +118,26 @@ export function closure(nodes, key, deep) {
   // An interface member is the same function as the members implementing it.
   const sameAs = (names) => {
     for (let i = 0; i < names.length; i++)
-      for (const alias of nodes[names[i]]?.aliases ?? [])
-        for (const name of nodes[alias] ? [alias] : deep ? under(alias) : []) if (!names.includes(name)) names.push(name);
+      for (const alias of node(names[i])?.aliases ?? [])
+        for (const name of node(alias) ? [alias] : deep ? under(alias) : []) if (!names.includes(name)) names.push(name);
     return names;
   };
   sameAs(start);
   // The members that are the function a call runs, whose parameters its arguments fill.
-  const called = new Set(sameAs(nodes[key] ? [key] : []));
-  if (nodes["(module)"]) start.push("(module)");
+  const called = new Set(sameAs(node(key) ? [key] : []));
+  if (node("(module)")) start.push("(module)");
   const seen = new Set();
   const queue = [...start];
   while (queue.length) {
     const name = queue.pop();
     if (seen.has(name)) continue;
     seen.add(name);
-    for (const ref of nodes[name]?.refs ?? []) {
+    for (const ref of node(name)?.refs ?? []) {
       if (ref.endsWith(".*")) queue.push(...under(ref.slice(0, -2)));
-      else queue.push(...(nodes[ref] ? [ref] : under(ref)));
+      else queue.push(...(node(ref) ? [ref] : under(ref)));
     }
     // An interface member implemented by an object, not a function (`subscriptions: { create }`), is reached member by member.
-    for (const alias of nodes[name]?.aliases ?? []) if (nodes[alias] || deep) queue.push(...(nodes[alias] ? [alias] : under(alias)));
+    for (const alias of node(name)?.aliases ?? []) if (node(alias) || deep) queue.push(...(node(alias) ? [alias] : under(alias)));
   }
   return { called, members: seen };
 }

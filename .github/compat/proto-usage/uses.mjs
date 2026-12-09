@@ -26,7 +26,11 @@ export function walkUses(ctx, wrappers) {
     for (const { message, sdk } of messagesOfType(checker.getTypeAtLocation(expr)))
       record(ownerOf(expr), { type: "message", message, sdk, whole: true }, site(expr));
   };
-  /** `x[key]` with a key only known at run time: any member of x may be read, any method called. */
+  const enumEntry = (decl, tag) => {
+    const [, value, number] = tag.text.match(/(\w+) = (-?\d+);/) ?? [];
+    return { type: "enum", enum: ancestorTag(decl, "enum"), value, number: Number(number), sdk: sdkOf(decl) };
+  };
+  /** `x[key]` with a key only known at run time: any member of x may be read, any method called, any enum value meant. */
   const dynamicMember = (access) => {
     const type = checker.getTypeAtLocation(access.expression);
     if (isMessageType(type)) return wholeMessage(access.expression);
@@ -34,6 +38,7 @@ export function walkUses(ctx, wrappers) {
       for (const decl of property.declarations ?? []) {
         const tag = tagOf(decl);
         if (tag?.kind === "rpc") record(ownerOf(access), { type: "rpc", rpc: rpcPath(tag), sdk: sdkOf(decl) }, site(access));
+        if (tag?.kind === "enum value") record(ownerOf(access), enumEntry(decl, tag), site(access));
       }
     }
   };
@@ -84,8 +89,7 @@ export function walkUses(ctx, wrappers) {
           access: isWrite(id) ? "write" : "read", sdk, ...(ambiguous && { ambiguous: true }),
         }, site(id));
       } else if (tag.kind === "enum value") {
-        const [, value, number] = tag.text.match(/(\w+) = (-?\d+);/) ?? [];
-        record(owner, { type: "enum", enum: ancestorTag(decl, "enum"), value, number: Number(number), sdk }, site(id));
+        record(owner, enumEntry(decl, tag), site(id));
       } else if (tag.kind === "message") {
         record(owner, { type: "message", message: tag.text, sdk }, site(id));
       }
@@ -146,7 +150,7 @@ export function walkUses(ctx, wrappers) {
       const sf = decl.getSourceFile();
       const lib = program.isSourceFileDefaultLibrary(sf);
       const pkg = lib ? null : packageOf(real(sf.fileName));
-      const opaque = lib ? ["stringify", "structuredClone", "assign"].includes(name) : !manifestFor(pkg ?? { dir: "" }) && !/\/@bufbuild\/protobuf\//.test(posix(sf.fileName)) || ["toJson", "toBinary", "toJsonString", "equals", "clone"].includes(name);
+      const opaque = lib ? ["stringify", "structuredClone", "assign"].includes(name) : !manifestFor(pkg ?? { dir: "" })?.nodes && !/\/@bufbuild\/protobuf\//.test(posix(sf.fileName)) || ["toJson", "toBinary", "toJsonString", "equals", "clone"].includes(name);
       if (opaque) for (const arg of call.arguments) if (isMessageType(checker.getTypeAtLocation(arg))) wholeMessage(arg);
     }
   }
@@ -168,6 +172,8 @@ export function walkUses(ctx, wrappers) {
     }
   }
 
+  /** `"id"` in `{ "id": id }`: a key like `id` in `{ id: id }`. */
+  const isQuotedKey = (n) => (ts.isPropertyAssignment(n.parent) || ts.isMethodDeclaration(n.parent)) && n.parent.name === n && ts.isObjectLiteralExpression(n.parent.parent);
   const isKey = (id) => (ts.isPropertyAssignment(id.parent) || ts.isShorthandPropertyAssignment(id.parent) || ts.isMethodDeclaration(id.parent) ||
     ts.isPropertyDeclaration(id.parent) || ts.isGetAccessor(id.parent) || ts.isSetAccessor(id.parent)) && id.parent.name === id;
   /** A name that means a declaration of this package (an edge of the member graph) or of a package with a manifest. */
@@ -185,7 +191,7 @@ export function walkUses(ctx, wrappers) {
 
   for (const sf of sources) {
     const visit = (n) => {
-      if ((ts.isIdentifier(n) || (ts.isStringLiteralLike(n) && isMemberName(n))) && !inTypePosition(n)) {
+      if ((ts.isIdentifier(n) || (ts.isStringLiteralLike(n) && (isMemberName(n) || isQuotedKey(n)))) && !inTypePosition(n)) {
         const symbol = resolveName(n);
         const generated = (symbol?.declarations ?? []).filter((decl) => tagOf(decl));
         if (generated.length) generatedUse(n, generated);

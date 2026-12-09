@@ -67,7 +67,7 @@ export function createTracer(ctx) {
   function trace(expr, path = [], stop, depth = 0, seen = new Set(), env = new Map()) {
     const unresolved = [{ unresolved: expr ? site(expr) : true }];
     if (!expr || depth > MAX_DEPTH) return unresolved;
-    const visitKey = `${expr.pos}:${expr.end}:${expr.getSourceFile().fileName}:${path.join(".")}:${[...env.values()].map((call) => call.pos).join(",")}`;
+    const visitKey = `${expr.pos}:${expr.end}:${expr.getSourceFile().fileName}:${path.join(".")}:${[...env.values()].map((call) => `${call.getSourceFile().fileName}@${call.pos}`).join(",")}`;
     if (seen.has(visitKey)) return [];
     seen.add(visitKey);
     // `env` binds a function entered from one call to that call: helper(url) traced
@@ -99,13 +99,25 @@ export function createTracer(ctx) {
       return written?.length ? written.flatMap((value) => again(value)) : through;
     }
     if (ts.isObjectLiteralExpression(expr) && path.length) {
+      // The last property of the name wins; a spread after it may override it, and one that must, does.
       const [first, ...rest] = path;
-      const property = expr.properties.find((p) => p.name && nameText(p.name) === first);
-      if (property && ts.isPropertyAssignment(property)) return again(property.initializer, rest);
-      if (property && ts.isShorthandPropertyAssignment(property)) return traceSymbol(property.name, rest, again);
-      if (property) return unresolved;
+      const found = [];
+      for (const p of [...expr.properties].reverse()) {
+        if (ts.isSpreadAssignment(p)) {
+          const type = checker.getTypeAtLocation(p.expression).getNonNullableType();
+          const unknown = !!(type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+          const property = !unknown && checker.getPropertyOfType(type, first);
+          if (!unknown && !property) continue;
+          found.push(...again(p.expression, path));
+          if (property && !(property.flags & ts.SymbolFlags.Optional)) return found;
+        } else if (p.name && nameText(p.name) === first) {
+          if (ts.isPropertyAssignment(p)) return [...found, ...again(p.initializer, rest)];
+          if (ts.isShorthandPropertyAssignment(p)) return [...found, ...traceSymbol(p.name, rest, again)];
+          return [...found, ...unresolved];
+        }
+      }
       // Not there: undefined, unless a spread brings it.
-      return expr.properties.filter(ts.isSpreadAssignment).flatMap((spread) => again(spread.expression, path));
+      return found;
     }
     if (ts.isNewExpression(expr) && ts.isIdentifier(expr.expression) && expr.expression.text === "URL" &&
       (!path.length || ["href", "origin", "toString"].includes(path[0]))) return again(expr.arguments?.[0], []);
@@ -215,15 +227,20 @@ export function createTracer(ctx) {
     const bound = again.env.get(fn);
     const calls = bound ? [bound] : callers.get(fn) ?? [];
     // What a caller passes is that caller's: its member is where the value is chosen.
-    // A missing argument is undefined; one a spread may supply is unknown.
+    // A missing argument is the parameter's default, or undefined; one a spread may supply is unknown.
+    const fallback = () => parameter.initializer ? again(parameter.initializer, path) : [];
     const argument = (call) => call.arguments?.[index] ? again(call.arguments[index], path)
-      : call.arguments?.some(ts.isSpreadElement) ? [{ unresolved: site(call) }] : [];
+      : call.arguments?.some(ts.isSpreadElement) ? [{ unresolved: site(call) }] : fallback();
     const here = calls.flatMap((call) => argument(call)
       .map((origin) => origin.owner ? origin : { ...origin, owner: ownerOf(call) }));
     // A member another package may call: its callers there fill the parameter too. `called` marks
-    // one this code also calls, so no caller elsewhere leaves it unknown.
+    // one this code also calls, so no caller elsewhere leaves it unknown. A caller there that
+    // leaves the argument out gets the default, which only this code can read.
     const head = ts.isConstructorDeclaration(fn) ? fn.parent : isHead(fn) ? fn : isHead(fn.parent) ? fn.parent : null;
-    if (head && !bound) return [...here, { param: { member: memberKey(head), index, path, ...(calls.length && { called: true }) } }];
+    if (head && !bound) {
+      const defaults = fallback().filter((origin) => !origin.param).map(({ owner: _, ...origin }) => origin.unresolved ? { unresolved: true } : origin);
+      return [...here, { param: { member: memberKey(head), index, path, ...(calls.length && { called: true }), ...(defaults.length && { defaults }) } }];
+    }
     // A callback handed to a call, such as items.map((item) => ...): what it receives is the caller's business.
     return calls.length ? here : [{ unresolved: site(parameter) }];
   }

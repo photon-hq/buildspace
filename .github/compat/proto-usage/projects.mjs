@@ -3,21 +3,31 @@ import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import ts from "typescript";
 
-const SKIP_DIRS = new Set(["node_modules", "dist", "build", "coverage"]);
+// Tests and their fixtures are not the code a release runs; a fixture may copy a real package's name.
+const SKIP_DIRS = new Set(["node_modules", "dist", "build", "coverage", "test", "tests", "__tests__", "__mocks__", "fixtures", "__fixtures__"]);
 export const TEST_FILE = /(^|\/)(test|tests|__tests__|__mocks__)\/|\.(test|spec)\.[cm]?tsx?$/;
 
 export const posix = (path) => path.split(sep).join("/");
 
-/** Every directory under `root` with a package.json and a tsconfig, dependencies first. */
+/** The names a package.json depends on, whatever the kind of dependency. */
+export const dependencyNames = (pkg) => Object.keys({ ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies, ...pkg.optionalDependencies });
+
+/**
+ * Every directory under `root` with a package.json and a tsconfig, dependencies
+ * first. One whose package.json cannot be read is still listed, for its
+ * analysis to fail on its own; two packages of one name are an error.
+ */
 export function findProjects(root) {
   const projects = new Map();
   const walk = (dir) => {
     const entries = readdirSync(dir, { withFileTypes: true });
     const has = (name) => entries.some((entry) => entry.isFile() && entry.name === name);
     if (has("package.json") && (has("tsconfig.build.json") || has("tsconfig.json"))) {
-      const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
-      const deps = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies });
-      projects.set(pkg.name ?? dir, { dir, deps });
+      let pkg = {};
+      try { pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")); } catch { /* analyzed, and failed, on its own */ }
+      const name = pkg.name ?? dir;
+      if (projects.has(name)) throw new Error(`${projects.get(name).dir} and ${dir} are both the package ${name}`);
+      projects.set(name, { dir, deps: dependencyNames(pkg) });
     }
     for (const entry of entries)
       if (entry.isDirectory() && !SKIP_DIRS.has(entry.name) && !entry.name.startsWith(".")) walk(join(dir, entry.name));
@@ -40,6 +50,8 @@ export function findProjects(root) {
  * recorded one.
  */
 const packageCache = new Map();
+/** Read package.json files afresh: one analysis of a checkout does not see the last one's. */
+export const forgetPackages = () => packageCache.clear();
 export function packageOf(file) {
   for (let dir = dirname(file); ; dir = dirname(dir)) {
     if (packageCache.has(dir)) return packageCache.get(dir);

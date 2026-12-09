@@ -382,18 +382,163 @@ export const send = async (id) => (await createClient(AcmeService, globalThis.tr
     ...legacy("@acme/relay", `export { send } from "@acme/sender";`),
     // Shares ConnectError with its users, calls nothing.
     ...legacy("@acme/strings", `import { ConnectError } from "@connectrpc/connect"; export const send = async (id) => { if (!id) throw new ConnectError("empty"); return id; };`),
+    ...legacy("@acme/checks", `const { ConnectError } = require("@connectrpc/connect"); exports.send = async (id) => { if (!id) throw new ConnectError("empty"); return id; };`),
     ...service({
       "main.ts": `
 import { send } from "@acme/sender";
 import { send as relay } from "@acme/relay";
 import { send as format } from "@acme/strings";
-export const run = async () => [await send("1"), await relay("2"), await format("3")];
+import { send as check } from "@acme/checks";
+export const run = async () => [await send("1"), await relay("2"), await format("3"), await check("4")];
 `,
     }),
   });
   assert.deepEqual(extractUsage(root).gaps.map(({ gap, package: name, source }) => [gap, name, source?.gitHead]), [
     ["manifest-missing", "@acme/relay@0.3.0", undefined],
     ["manifest-missing", "@acme/sender@0.3.0", "a".repeat(40)],
+  ]);
+});
+
+const link = (root, from, name, to) => {
+  mkdirSync(join(root, from, "node_modules", dirname(name)), { recursive: true });
+  symlinkSync(join(root, to), join(root, from, "node_modules", name));
+};
+const GRPC = `
+import { createClient } from "@connectrpc/connect";
+import { createGrpcTransport } from "@connectrpc/connect-node";
+import { AcmeService, Color } from "@acme/sdk";`;
+
+test("a computed key may mean any enum value, and a quoted key is the same field as a bare one", () => {
+  const usage = extractUsage(checkout(service({
+    "main.ts": `${GRPC}
+const client = createClient(AcmeService, createGrpcTransport({ baseUrl: process.env.ACME_SERVICE_URL! }));
+export const color = (key: keyof typeof Color) => Color[key];
+export const lookup = (id: string) => client.get({ "id": id });
+`,
+  })));
+  assert.deepEqual(usage.uses.enums.map((entry) => entry.value), ["COLOR_RED", "COLOR_UNSPECIFIED"]);
+  assert.deepEqual(usage.uses.fields.map(({ message, field, access }) => `${message}.${field} ${access}`), ["acme.v1.GetRequest.id write"]);
+});
+
+test("where a URL comes from follows JavaScript: the last spread wins, a default fills a left-out argument, each call keeps its own", () => {
+  const usage = extractUsage(checkout(service({
+    "options.ts": `export const options = (url: string) => ({ baseUrl: url });`,
+    // Two calls at the same offset of two files, both reaching one transport.
+    "a.ts": `import { options } from "./options";\nexport const fromA = () => options(process.env.A_URL!);`,
+    "b.ts": `import { options } from "./options";\nexport const fromB = () => options(process.env.B_URL!);`,
+    "main.ts": `${GRPC}
+import { fromA } from "./a";
+import { fromB } from "./b";
+export const either = createClient(AcmeService, createGrpcTransport(process.env.FLAG ? fromA() : fromB()));
+export const spread = createClient(AcmeService, createGrpcTransport({ baseUrl: "https://default.example", ...{ baseUrl: process.env.OVERRIDE_URL! } }));
+const make = (url = "https://fallback.example") => createClient(AcmeService, createGrpcTransport({ baseUrl: url }));
+export const defaulted = make();
+`,
+  })));
+  assert.deepEqual(usage.bindings.map(({ origin }) => origin), [{ env: "A_URL" }, { env: "B_URL" }, { env: "OVERRIDE_URL" }, { literal: "https://fallback.example" }]);
+  assert.deepEqual(usage.gaps, []);
+});
+
+test("work a wrapper does when it loads reaches every consumer, and a gap reaches each member that leads to it", () => {
+  const root = linked(checkout({
+    "node_modules/@acme/sender/package.json": JSON.stringify({ name: "@acme/sender", version: "0.3.0", types: "index.d.ts" }),
+    "node_modules/@acme/sender/index.d.ts": `export declare function send(id: string): Promise<string>;`,
+    "node_modules/@acme/sender/index.js": `import { createClient } from "@connectrpc/connect"; export const send = async (id) => id;`,
+    "packages/wrapper/package.json": pkg("@acme/wrapper", { types: "src/index.ts" }),
+    "packages/wrapper/tsconfig.json": TSCONFIG,
+    "packages/wrapper/src/index.ts": `${GRPC}
+import { send } from "@acme/sender";
+const client = createClient(AcmeService, createGrpcTransport({ baseUrl: process.env.ACME_URL! }));
+export const ready = client.put({ id: "warm-up" });
+export function ping() { return "pong"; }
+export const first = () => send("1");
+export const second = () => send("2");
+`,
+    ...service({ "main.ts": `import { ping, second } from "@acme/wrapper"; export const run = () => [ping(), second()];` }),
+  }));
+  const usage = extractUsage(root);
+  assert.deepEqual(rpcs(usage), ["/acme.v1.AcmeService/Put"]);
+  assert.deepEqual(usage.gaps.map(({ gap, package: name }) => [gap, name]), [["manifest-missing", "@acme/sender@0.3.0"]]);
+});
+
+test("workspace packages count once each, whatever the kind of dependency and in a cycle", () => {
+  const root = checkout({
+    ...WRAPPER,
+    // Sorted before the wrapper, and depending on it only optionally: still analyzed after it.
+    "apps/svc/package.json": pkg("@acme/app", { optionalDependencies: { "@acme/wrapper": "workspace:*" } }),
+    "apps/svc/tsconfig.json": TSCONFIG,
+    "apps/svc/src/main.ts": `import { createAcme } from "@acme/wrapper"; export const run = () => createAcme({ baseUrl: process.env.ACME_URL! }).get("1");`,
+    "packages/a/package.json": pkg("@acme/a", { dependencies: { "@acme/b": "workspace:*" } }),
+    "packages/a/tsconfig.json": TSCONFIG,
+    "packages/a/src/index.ts": `${GRPC}
+import { put } from "@acme/b";
+const client = createClient(AcmeService, createGrpcTransport({ baseUrl: process.env.ACME_URL! }));
+export const run = async () => [await client.addedLater({}), await put()];
+`,
+    "packages/b/package.json": pkg("@acme/b", { types: "src/index.ts", dependencies: { "@acme/a": "workspace:*" } }),
+    "packages/b/tsconfig.json": TSCONFIG,
+    "packages/b/src/index.ts": `${GRPC}
+const client = createClient(AcmeService, createGrpcTransport({ baseUrl: process.env.ACME_URL! }));
+export const put = () => client.put({});
+`,
+  });
+  linked(root);
+  link(root, "packages/a", "@acme/b", "packages/b");
+  const usage = extractUsage(root);
+  assert.deepEqual(rpcs(usage), ["/acme.v1.AcmeService/AddedLater", "/acme.v1.AcmeService/Get", "/acme.v1.AcmeService/Put"]);
+  assert.deepEqual(usage.gaps, []);
+});
+
+test("a factory called with a URL and also handed on keeps the unknown URL of the hand-off", () => {
+  const root = checkout({
+    "packages/factory/package.json": pkg("@acme/factory", { types: "src/index.ts" }),
+    "packages/factory/tsconfig.json": TSCONFIG,
+    "packages/factory/src/index.ts": `${GRPC}
+export function connectAcme(baseUrl: string) { return createClient(AcmeService, createGrpcTransport({ baseUrl })); }
+`,
+    "apps/svc/package.json": pkg("svc", { dependencies: { "@acme/factory": "workspace:*" } }),
+    "apps/svc/tsconfig.json": TSCONFIG,
+    "apps/svc/src/main.ts": `
+import { connectAcme } from "@acme/factory";
+export const run = () => connectAcme(process.env.ACME_URL!).get({});
+export const factories = [connectAcme];
+`,
+  });
+  link(root, "apps/svc", "@acme/factory", "packages/factory");
+  const usage = extractUsage(root);
+  assert.deepEqual(usage.bindings.map(({ origin }) => origin), [{ env: "ACME_URL" }]);
+  assert.deepEqual(usage.gaps.map(({ gap, service, sites }) => [gap, service, sites.map((s) => s.line)]), [["binding-from-caller", "acme.v1.AcmeService", [4]]]);
+});
+
+test("one project that cannot be read costs only its own list, and a bad manifest or a member named toString is no crash", () => {
+  const root = linked(checkout({
+    ...WRAPPER,
+    "packages/broken/package.json": "{",
+    "packages/broken/tsconfig.json": TSCONFIG,
+    // A fixture copying a real package's name is not that package.
+    "packages/wrapper/test/fixture/package.json": pkg("@acme/wrapper"),
+    "packages/wrapper/test/fixture/tsconfig.json": TSCONFIG,
+    "node_modules/@acme/bad/package.json": JSON.stringify({ name: "@acme/bad", version: "0.3.0", types: "index.d.ts" }),
+    "node_modules/@acme/bad/index.d.ts": `export declare function send(id: string): Promise<string>;`,
+    "node_modules/@acme/bad/index.js": `import { createClient } from "@connectrpc/connect"; export const send = async (id) => id;`,
+    "node_modules/@acme/bad/dist/proto-usage.json": JSON.stringify({ format: 1 }),
+    ...service({
+      "main.ts": `
+import { createAcme } from "@acme/wrapper";
+import { send } from "@acme/bad";
+export function toString() { return createAcme({ baseUrl: process.env.ACME_URL! }).get("1"); }
+export const run = () => send("x");
+`,
+    }),
+  }));
+  const warnings = [];
+  assert.deepEqual([...packageManifests(root, { warn: (message) => warnings.push(message) }).keys()].sort(), ["@acme/wrapper", "svc"]);
+  assert.match(warnings.join("\n"), /^packages\/broken could not be analyzed, so it has no usage list: /);
+  const usage = extractUsage(root);
+  assert.deepEqual(rpcs(usage), ["/acme.v1.AcmeService/Get"]);
+  assert.deepEqual(usage.gaps.map(({ gap, project, package: name }) => [gap, project ?? name]), [
+    ["analysis-failed", "packages/broken"],
+    ["manifest-invalid", "@acme/bad@0.3.0"],
   ]);
 });
 

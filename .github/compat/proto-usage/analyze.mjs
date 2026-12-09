@@ -4,7 +4,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { join, relative } from "node:path";
 import ts from "typescript";
 import { isGeneratedFile, memberNameOf } from "./members.mjs";
-import { loadProgram, packageOf, posix, TEST_FILE } from "./projects.mjs";
+import { dependencyNames, loadProgram, packageOf, posix, TEST_FILE } from "./projects.mjs";
 import { keyOf } from "./report.mjs";
 import { createTracer, indexValues } from "./trace.mjs";
 import { walkUses } from "./uses.mjs";
@@ -20,8 +20,7 @@ export function analyzeProject(projectDir, { root = projectDir, manifests = new 
   const dir = realpathSync(projectDir);
   const realRoot = realpathSync(root);
   const project = packageOf(join(dir, "package.json"));
-  const json = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
-  project.deps = Object.keys({ ...json.dependencies, ...json.devDependencies, ...json.peerDependencies, ...json.optionalDependencies });
+  project.deps = dependencyNames(JSON.parse(readFileSync(join(dir, "package.json"), "utf8")));
   const graph = memberGraph();
   const result = () => ({ project, nodes: graph.nodes, entries: graph.entries, satisfied: graph.satisfied });
 
@@ -38,9 +37,22 @@ export function analyzeProject(projectDir, { root = projectDir, manifests = new 
   return result();
 }
 
+/**
+ * A project whose analysis threw: a gap where its use would be, and no
+ * manifest. The other projects of the checkout are analyzed as before.
+ */
+export function failedAnalysis(projectDir, root, error) {
+  const graph = memberGraph();
+  const file = posix(relative(realpathSync(root), realpathSync(projectDir)));
+  const detail = String(error?.message ?? error);
+  graph.record("(module)", { type: "gap", gap: "analysis-failed", project: file, detail }, { file, line: 0 });
+  return { project: { dir: projectDir, name: file, deps: [] }, failed: detail, nodes: graph.nodes, entries: graph.entries, satisfied: graph.satisfied };
+}
+
 /** Members, each with the entries it uses (and where), the members it reaches and the ones it implements. */
 function memberGraph() {
-  const nodes = {};
+  // No inherited keys: a member may be called `toString`.
+  const nodes = Object.create(null);
   const entries = new Map();
   const satisfied = new Set();
   const node = (key) => (nodes[key] ??= { uses: new Map(), refs: new Set(), aliases: new Set() });

@@ -3,7 +3,7 @@
 import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
-import { closure, isGeneratedFile, memberKey, memberNameOf, isMemberName, ownerOf } from "./members.mjs";
+import { closure, isGeneratedFile, isMemberName, memberKey, memberNameOf, nameText, ownerOf } from "./members.mjs";
 import { installed, packageOf, posix } from "./projects.mjs";
 import { FORMAT, keyOf, MANIFEST_PATH } from "./report.mjs";
 import { asBindingOrigin, restateEntry } from "./trace.mjs";
@@ -13,6 +13,30 @@ export const RESTATE = /\/@restatedev\//;
 
 const realCache = new Map();
 export const real = (file) => realCache.get(file) ?? realCache.set(file, realpathSync(file)).get(file);
+
+/**
+ * The names an import takes from its module, or "*" for the module object:
+ * `import { a }`, `export { a } from`, and `const { a } = require(...)` or
+ * `await import(...)` name theirs.
+ */
+function importedNames(n) {
+  const named = (elements) => elements.map((element) => nameText(element.propertyName ?? element.name));
+  if (ts.isImportDeclaration(n)) {
+    const bindings = n.importClause?.namedBindings;
+    return bindings && ts.isNamedImports(bindings) && !n.importClause.name ? named(bindings.elements) : ["*"];
+  }
+  if (ts.isExportDeclaration(n)) return n.exportClause && ts.isNamedExports(n.exportClause) ? named(n.exportClause.elements) : ["*"];
+  const value = ts.isAwaitExpression(n.parent) ? n.parent : n;
+  const pattern = ts.isVariableDeclaration(value.parent) && value.parent.initializer === value && value.parent.name;
+  return pattern && ts.isObjectBindingPattern(pattern) && pattern.elements.every((element) => !element.dotDotDotToken) ? named(pattern.elements) : ["*"];
+}
+
+/** A manifest's graph as consumers read it: entries, and members whose uses index them. */
+const validManifest = (manifest) => Array.isArray(manifest.entries) && manifest.entries.every((entry) => entry && typeof entry.type === "string") &&
+  !!manifest.nodes && typeof manifest.nodes === "object" && !Array.isArray(manifest.nodes) &&
+  Object.values(manifest.nodes).every((node) => node && Array.isArray(node.uses) && Array.isArray(node.refs) &&
+    node.uses.every((index) => Number.isInteger(index) && index >= 0 && index < manifest.entries.length) &&
+    [...node.refs, ...(node.aliases ?? [])].every((key) => typeof key === "string") && (node.aliases === undefined || Array.isArray(node.aliases)));
 
 /**
  * A package whose JavaScript makes a Connect client, uses Restate, or
@@ -27,15 +51,11 @@ function callsServices(pkgDir, cache, path = []) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (entry.isDirectory() && entry.name !== "node_modules") walk(join(dir, entry.name));
       else if (/\.[cm]?js$/.test(entry.name)) {
-        const sf = ts.createSourceFile(entry.name, readFileSync(join(dir, entry.name), "utf8"), ts.ScriptTarget.Latest);
+        const sf = ts.createSourceFile(entry.name, readFileSync(join(dir, entry.name), "utf8"), ts.ScriptTarget.Latest, true);
         const visit = (n) => {
           const specifier = (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) ? n.moduleSpecifier
             : ts.isCallExpression(n) && (n.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(n.expression) && n.expression.text === "require")) ? n.arguments[0] : null;
-          if (specifier && ts.isStringLiteralLike(specifier)) {
-            const named = ts.isImportDeclaration(n) && n.importClause?.namedBindings && ts.isNamedImports(n.importClause.namedBindings)
-              ? n.importClause.namedBindings.elements.map((element) => (element.propertyName ?? element.name).text) : ["*"];
-            imports.set(specifier.text, [...(imports.get(specifier.text) ?? []), ...named]);
-          }
+          if (specifier && ts.isStringLiteralLike(specifier)) imports.set(specifier.text, [...(imports.get(specifier.text) ?? []), ...importedNames(n)]);
           ts.forEachChild(n, visit);
         };
         visit(sf);
@@ -111,15 +131,20 @@ export function createWrappers(ctx) {
     return wraps;
   }
   const manifestCache = new Map();
+  /** A package's manifest; `{ unsupported }` for another format, `{ invalid }` for one that cannot be read; null for none. */
   function manifestFor(pkg) {
     if (manifests.has(pkg.dir)) return manifests.get(pkg.dir);
     if (!manifestCache.has(pkg.dir)) {
       let manifest = null;
-      try {
-        manifest = JSON.parse(readFileSync(join(pkg.dir, MANIFEST_PATH), "utf8"));
-        if (manifest.format !== FORMAT) manifest = { unsupported: manifest.format };
-      } catch {
-        manifest = null;
+      let text;
+      try { text = readFileSync(join(pkg.dir, MANIFEST_PATH), "utf8"); } catch { /* released without one */ }
+      if (text !== undefined) {
+        try {
+          const parsed = JSON.parse(text);
+          manifest = parsed?.format !== FORMAT ? { unsupported: parsed?.format ?? null } : validManifest(parsed) ? parsed : { invalid: true };
+        } catch {
+          manifest = { invalid: true };
+        }
       }
       manifestCache.set(pkg.dir, manifest);
     }
@@ -157,11 +182,13 @@ export function createWrappers(ctx) {
     const owner = ownerOf(id);
     const manifest = manifestFor(pkg);
     const name = `${pkg.name}@${pkg.version}`;
-    if (!manifest || manifest.unsupported) {
-      if (isWrapper(pkg.dir) && !reported.has(name)) {
-        reported.add(name);
+    if (!manifest?.nodes) {
+      // On every member that reaches it, so a consumer of any one of them inherits the gap.
+      if (isWrapper(pkg.dir) && !reported.has(`${name} ${owner}`)) {
+        reported.add(`${name} ${owner}`);
+        const gap = !manifest ? "manifest-missing" : manifest.invalid ? "manifest-invalid" : "manifest-unsupported";
         // The installed version and, when its release recorded it, the commit to analyze in its place.
-        record(owner, { type: "gap", gap: manifest ? "manifest-unsupported" : "manifest-missing", package: name, ...(pkg.source && { source: pkg.source }) }, site(id));
+        record(owner, { type: "gap", gap, package: name, ...(pkg.source && { source: pkg.source }) }, site(id));
       }
       return;
     }
@@ -174,10 +201,11 @@ export function createWrappers(ctx) {
         const entry = manifest.entries[index];
         const param = deferredParam(entry);
         if (!param) { record(owner, entry, site(id, via)); continue; }
-        if (!call || !called.has(param.member)) { record(owner, entry, site(id, via)); continue; }
-        // The member is called right here: its arguments say what it binds to.
+        // Not called here: this use leaves it for others to fill, whatever a call elsewhere passes.
+        if (!call || !called.has(param.member)) { record(owner, { ...entry, unfilled: true }, site(id, via)); continue; }
+        // The member is called right here: its arguments say what it binds to, or its default when left out.
         satisfied.add(keyOf(entry));
-        resolveDeferred(owner, entry, call.arguments?.[param.index], param.path, site(id, via));
+        resolveDeferred(owner, entry, call.arguments?.[param.index], param, site(id, via));
       }
     }
   }
@@ -185,12 +213,13 @@ export function createWrappers(ctx) {
   // ---- entries whose value a caller supplies ----
 
   const deferredParam = (entry) => entry.origin?.param ?? entry.serviceFrom?.param ?? null;
-  function resolveDeferred(owner, entry, arg, path, at) {
+  function resolveDeferred(owner, entry, arg, { path, defaults }, at) {
+    const omitted = !arg && defaults;
     if (entry.type === "binding") {
-      const origins = entry.origin.expect === "transport" ? transportOrigins(arg, path) : trace(arg, path);
+      const origins = omitted ? defaults : entry.origin.expect === "transport" ? transportOrigins(arg, path) : trace(arg, path);
       for (const origin of origins) record(origin.owner ?? owner, { ...entry, origin: asBindingOrigin(origin) }, at);
     } else if (entry.type === "restate") {
-      for (const origin of trace(arg, path)) record(origin.owner ?? owner, restateEntry(entry, origin), at);
+      for (const origin of omitted ? defaults : trace(arg, path)) record(origin.owner ?? owner, restateEntry(entry, origin), at);
     }
   }
 

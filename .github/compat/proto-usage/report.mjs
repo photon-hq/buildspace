@@ -6,8 +6,11 @@ export const TOOL_VERSION = `proto-usage/1 typescript@${ts.version}`;
 export const MANIFEST_PATH = "dist/proto-usage.json";
 export const FORMAT = 1;
 
+/** Code-unit order, the same under every locale. */
+const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+
 /** JSON with keys sorted at every level, so equal entries have equal keys. */
-export const keyOf = (value) => JSON.stringify(value, (_, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v);
+export const keyOf = (value) => JSON.stringify(value, (_, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => compare(a, b))) : v);
 
 /** The member graph a package ships as dist/proto-usage.json. */
 export function manifestOf(analysis) {
@@ -31,32 +34,42 @@ export function manifestOf(analysis) {
   };
 }
 
-const bySite = (a, b) => a.file.localeCompare(b.file) || a.line - b.line || (a.via ?? "").localeCompare(b.via ?? "");
+const bySite = (a, b) => compare(a.file, b.file) || a.line - b.line || compare(a.via ?? "", b.via ?? "");
 const sameSite = (a, b) => a.file === b.file && a.line === b.line && a.via === b.via;
 
 const ORDER = ["gap", "rpc", "service", "serviceEnv", "namespaced", "handler", "message", "field", "enum", "value", "package", "module", "sdk"];
 const byEntry = (a, b) => {
   for (const name of ORDER) {
-    const order = String(a[name] ?? "").localeCompare(String(b[name] ?? ""));
+    const order = compare(String(a[name] ?? ""), String(b[name] ?? ""));
     if (order) return order;
   }
-  return keyOf({ ...a, sites: 0 }).localeCompare(keyOf({ ...b, sites: 0 }));
+  return compare(keyOf({ ...a, sites: 0 }), keyOf({ ...b, sites: 0 }));
 };
 const uniqueSites = (sites) => sites.sort(bySite).filter((s, i, list) => i === 0 || !sameSite(s, list[i - 1]));
 
 /**
- * One repository's usage list, from the analyses of its projects. A package
- * another project here depends on counts through that project's use of it,
- * as a published one would: what it holds that nothing uses is left out.
+ * One repository's usage list, from the analyses of its projects, in the
+ * order they were analyzed. A package a later project here depends on counts
+ * through that project's use of it, as a published one would: what it holds
+ * that nothing uses is left out. One no later project depends on, such as
+ * the last of a cycle, counts as it is.
  */
 export function report(analyses) {
-  const used = new Set(analyses.flatMap((analysis) => analysis.project.deps));
+  const used = new Set();
+  const before = new Set();
+  for (const analysis of analyses) {
+    for (const dep of analysis.project.deps) if (before.has(dep)) used.add(dep);
+    before.add(analysis.project.name);
+  }
   const all = new Map();
   const satisfied = new Set(analyses.flatMap((analysis) => [...analysis.satisfied]));
   for (const analysis of analyses) {
     if (used.has(analysis.project.name)) continue;
-    for (const { uses } of Object.values(analysis.nodes))
-      for (const [key, sites] of uses) all.set(key, [...(all.get(key) ?? []), ...sites]);
+    for (const node of Object.values(analysis.nodes))
+      for (const [key, sites] of node.uses) {
+        if (!all.has(key)) all.set(key, []);
+        all.get(key).push(...sites);
+      }
   }
   const out = {
     format: FORMAT, tool: TOOL_VERSION,
@@ -67,7 +80,7 @@ export function report(analyses) {
   };
   const fields = new Map();
   for (const [key, rawSites] of all) {
-    const { type, ...entry } = JSON.parse(key);
+    const { type, unfilled: _, ...entry } = JSON.parse(key);
     const sites = uniqueSites(rawSites);
     const deferred = entry.origin?.param ?? entry.serviceFrom?.param;
     if (deferred) {

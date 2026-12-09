@@ -14,8 +14,8 @@
 // (trace.mjs, uses.mjs, wrappers.mjs over members.mjs), report.mjs writes.
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { analyzeProject } from "./analyze.mjs";
-import { findProjects } from "./projects.mjs";
+import { analyzeProject, failedAnalysis } from "./analyze.mjs";
+import { findProjects, forgetPackages } from "./projects.mjs";
 import { manifestOf, report } from "./report.mjs";
 
 export { analyzeProject } from "./analyze.mjs";
@@ -23,25 +23,42 @@ export { closure } from "./members.mjs";
 export { findProjects } from "./projects.mjs";
 export { MANIFEST_PATH, manifestOf, report, TOOL_VERSION } from "./report.mjs";
 
-/** Analyze every TypeScript project of a checkout, its own packages before the projects that use them. */
+/**
+ * Analyze every TypeScript project of a checkout, its own packages before the
+ * projects that use them. A project whose analysis throws is a gap of its own.
+ */
 export function analyzeCheckout(root) {
+  forgetPackages();
   const manifests = new Map();
   return findProjects(root).map((dir) => {
-    const analysis = analyzeProject(dir, { root, manifests });
+    let analysis;
+    try {
+      analysis = analyzeProject(dir, { root, manifests });
+    } catch (error) {
+      return failedAnalysis(dir, root, error);
+    }
     manifests.set(analysis.project.dir, manifestOf(analysis));
     return analysis;
   });
 }
 
-/** A checkout's usage list: what the compat checks read, cached per commit and TOOL_VERSION. */
+/** A checkout's usage list: what the compat checks read. ENG-5853 caches it by commit and TOOL_VERSION. */
 export const extractUsage = (root) => report(analyzeCheckout(root));
 
 /**
  * The usage list each package of a checkout publishes, by package name. One
  * that uses no other service's API ships an empty list: a consumer can then
- * tell "uses nothing" from a release that predates usage lists.
+ * tell "uses nothing" from a release that predates usage lists. A project that
+ * could not be analyzed has none, and `warn` hears why.
  */
-export const packageManifests = (root) => new Map(analyzeCheckout(root).map((analysis) => [analysis.project.name, manifestOf(analysis)]));
+export function packageManifests(root, { warn = () => {} } = {}) {
+  const lists = new Map();
+  for (const analysis of analyzeCheckout(root)) {
+    if (analysis.failed) warn(`${analysis.project.name} could not be analyzed, so it has no usage list: ${analysis.failed}`);
+    else lists.set(analysis.project.name, manifestOf(analysis));
+  }
+  return lists;
+}
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [command, dir] = process.argv.slice(2);
