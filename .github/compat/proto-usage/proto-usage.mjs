@@ -18,10 +18,8 @@ import { analyzeProject, failedAnalysis } from "./analyze.mjs";
 import { findProjects, forgetPackages } from "./projects.mjs";
 import { manifestOf, report } from "./report.mjs";
 
-export { analyzeProject } from "./analyze.mjs";
 export { closure } from "./members.mjs";
-export { findProjects } from "./projects.mjs";
-export { MANIFEST_PATH, manifestOf, report, TOOL_VERSION } from "./report.mjs";
+export { TOOL_VERSION } from "./report.mjs";
 
 /**
  * Analyze every TypeScript project of a checkout, its own packages before the
