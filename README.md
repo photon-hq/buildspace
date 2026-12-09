@@ -881,9 +881,11 @@ An organization ruleset requires it on pull requests. A repository's
   that `argocd-photon[bot]` marks successful with the declared images. Until that
   confirmation, the previous `ref` may still run, so both count.
 - A check is a hint until its `mode` is `required`. A hint reports and never
-  fails the workflow. A required check fails on a finding. An undecided result
-  (unreadable source, unresolved dependency, a broken job) is a hint before
-  merging and fails a required check before promoting.
+  fails the workflow. A required check fails on a finding, and when its job
+  breaks before deciding. An undecided result (unreadable source, unresolved
+  dependency) is a hint before merging and fails a required check before
+  promoting. Once a check is required, an invalid `.github/compat.yaml` fails
+  too, and so does a promotion whose report did not finish.
 - Each finding gives the location, the problem and what to do. Findings in the
   repository's own files are also annotated on the diff.
 - `compat-result.json` (artifact `compat-result`) holds every check's status,
@@ -908,16 +910,16 @@ schema. The repository's apps are the application-manifest services it deploys.
 ```yaml
 version: 1
 apps:
-  account:                         # directory under clusters/<environment>/
+  example:                         # directory under clusters/<environment>/
     workloads:                     # the app's Deployments and the role each runs
-      account-service-direct: { role: service }
-      account-worker: { role: worker }
+      example-api: { role: service }
+      example-worker: { role: worker }
     roles:                         # the code each role runs
       worker: { paths: ["src/worker/**"] }
-wrappers: ["@photon-hq/account-plugin"]   # packages that call other services
+wrappers: ["@photon-hq/example-plugin"]   # packages that call other services
 exemptions:
   - check: running-commit
-    key: production/account@<sha>  # optional; so are location (a glob) and app
+    key: production/example@<sha>  # optional; so are location (a glob) and app
     reason: Rolled back by hand; the hotfix is being reverted
     expires: 2027-01-31            # optional
 ```

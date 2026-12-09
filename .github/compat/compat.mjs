@@ -113,7 +113,7 @@ export function checkContext(context, check, { api, git }) {
         running.set(key, runningCommits(api, environment, service, deployment).then((result) => {
           looked.push({ environment, service, ...result });
           return result;
-        }));
+        }, (error) => { running.delete(key); throw error; }));
       }
       return running.get(key);
     },
@@ -121,7 +121,7 @@ export function checkContext(context, check, { api, git }) {
     /** Compute once per repository commit; `kind` names the tool and its version. */
     cached(kind, { repository, sha }, compute) {
       const key = `${kind}/${repository}/${sha}`;
-      if (!cache.has(key)) cache.set(key, Promise.resolve().then(compute));
+      if (!cache.has(key)) cache.set(key, Promise.resolve().then(compute).catch((error) => { cache.delete(key); throw error; }));
       return cache.get(key);
     },
     readFile: (repository, sha, path) =>
@@ -155,7 +155,8 @@ export async function runCheck(check, context, { api, git, today = new Date().to
   const active = context.config.exemptions.filter((exemption) => !expired(exemption, today));
   const exempted = [];
   const keep = (list) => list.map(describe).filter((finding) => {
-    const exemption = active.find((entry) => exempts(entry, check.id, finding));
+    // Only a finding the check itself describes can be exempted: never a crash or a missing result.
+    const exemption = check.guidance?.[finding.kind] && active.find((entry) => exempts(entry, check.id, finding));
     if (exemption) exempted.push({ ...finding, reason: exemption.reason, added: Boolean(exemption.added) });
     return !exemption;
   });
@@ -185,7 +186,8 @@ export function collect(context, results, { target, checks = CHECKS }) {
   const byId = new Map(results.map((result) => [result.id, result]));
   const list = context.checks.map(({ id, title, required }) => byId.get(id) ?? {
     id, title, mode: required ? "required" : "hint", status: "inconclusive",
-    blocking: isBlocking(required ? "required" : "hint", "inconclusive", context.target),
+    // Its job failed, which fails the run when the check is required: the record says so too.
+    blocking: required,
     findings: [], inconclusive: [{ kind: "no-result" }], exempted: [], unmet: [], running: [],
   });
   for (const result of list)
@@ -194,7 +196,9 @@ export function collect(context, results, { target, checks = CHECKS }) {
   return {
     version: 1, repository: context.repository, target: context.target, commit: context.commit, head: context.head,
     branch: context.branch, pr: context.pr,
-    blocking: list.some((result) => result.blocking) || (problems.length > 0 && context.target === "production" && anyRequired),
+    // An invalid config skips every check, so it blocks like a required check would.
+    blocking: list.some((result) => result.blocking) || (anyRequired
+      && problems.some((problem) => context.target === "production" || problem.kind === "config-invalid")),
     problems,
     checks: [...list, ...context.skipped.map(({ id, title, required }) => ({ id, title, mode: required ? "required" : "hint", status: "skipped" }))],
   };
@@ -203,7 +207,7 @@ export function collect(context, results, { target, checks = CHECKS }) {
 const cell = (value) => String(value ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
 const code = (value) => value ? `\`${String(value).replace(/`/g, "'")}\`` : "—";
 
-/** The pull request comment and job summary. Empty when there is nothing to say. */
+/** The pull request comment and job summary. */
 export function renderComment(record) {
   const blocking = [];
   const notes = [];
@@ -215,12 +219,11 @@ export function renderComment(record) {
       (check.blocking ? blocking : notes).push([check.title, finding.location, { ...finding, problem: `Undecided: ${finding.problem}` }]);
   }
   const exempted = checks.flatMap((check) => (check.exempted ?? []).map((finding) => ({ ...finding, title: check.title })));
-  if (!blocking.length && !notes.length && !exempted.length && !checks.length) return "";
   const table = (rows) => ["| Check | Location | Problem | What to do |", "| --- | --- | --- | --- |",
     ...rows.map(([title, location, { problem, action }]) => `| ${cell(title)} | ${cell(code(location))} | ${cell(problem)} | ${cell(action)} |`)];
   const before = record.target === "production" ? "promoting" : "merging";
   const headline = blocking.length ? `${blocking.length} to fix before ${before}`
-    : notes.length ? `passed, ${notes.length} not blocking yet` : "passed";
+    : notes.length ? `passed, ${notes.length} not blocking yet` : checks.length ? "passed" : "nothing to check";
   const lines = [MARKER, `### Compatibility checks: ${headline}`, ""];
   if (blocking.length) lines.push(...table(blocking), "");
   if (notes.length) lines.push(blocking.length ? "**Not blocking yet**" : "Not blocking yet: these checks only report while they are new, and an undecided result blocks only a promotion.", "", ...table(notes), "");
@@ -276,7 +279,7 @@ export async function publishComment({ api, write, repository, pr, body, create 
     if (ours.body !== body) await write("PATCH", `repos/${repository}/issues/comments/${ours.id}`, { body });
     return "updated";
   }
-  if (!create || !body) return "none";
+  if (!create) return "none";
   await write("POST", `repos/${repository}/issues/${pr}/comments`, { body });
   return "created";
 }
@@ -335,7 +338,7 @@ async function main([command, id]) {
     const record = collect(context, results, { target: env.TARGET });
     await writeFile(join(dir, "compat-result.json"), `${JSON.stringify(record, null, 2)}\n`);
     const body = renderComment(record);
-    await summary(body || "Compatibility checks: nothing to check in this repository.");
+    await summary(body);
     await output("blocking", String(record.blocking));
     const pr = context?.pr ?? (Number(env.PR_NUMBER) || undefined);
     if (pr && env.GH_TOKEN) {
@@ -344,7 +347,7 @@ async function main([command, id]) {
         || record.checks.some((check) => ["fail", "inconclusive"].includes(check.status) || check.exempted?.length);
       console.log(`Comment: ${await publishComment({ api, write: githubWriter(env.GH_TOKEN), repository: env.GITHUB_REPOSITORY, pr, body, create })}`);
     }
-    console.log(body || "Nothing to report");
+    console.log(body);
   } else {
     throw new Error("Usage: compat.mjs plan | check <id> | report");
   }

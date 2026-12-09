@@ -96,6 +96,10 @@ test("a confirmed deployment runs its commit; until then the previous one counts
     { commits: [f.H], confirmation: "unconfirmed" });
   const unreadable = fakeApi({ ...f.table, [`repos/${REPO}/deployments?sha=${f.H}&environment=production%2Fsvc&per_page=100`]: new Error("HTTP 403") });
   assert.equal((await runningCommits(unreadable, "production", "svc", { repository: REPO, ref: f.H, digests: [digest(1)] })).confirmation, "unknown");
+  // Unreadable history: the declared commit is still checked.
+  const noHistory = fakeApi({ ...f.table, [`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-staging-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=2`]: new Error("HTTP 502") });
+  assert.deepEqual(await runningCommits(noHistory, "staging", "svc", { repository: REPO, ref: f.B, digests: [digest(2)] }),
+    { commits: [f.B], confirmation: "unknown" });
 });
 
 test("the config is optional, and a wrong field is named", () => {
@@ -121,6 +125,9 @@ exemptions:
     ["version: 1\nexemptions: [{ check: running-commit, reason: x, expires: soon }]", /expires must be a date/],
     ["version: 1\napps: { svc: { roles: { worker: { paths: src } } } }", /roles\.worker\.paths must be a list/],
     ["version: 1\nextra: true", /extra is not a known field/],
+    ["version: 1\napps: { svc: { workloads: [] } }", /apps\.svc\.workloads must be a mapping/],
+    ["version: 1\napps: { svc: { workloads: { svc-api: { role: api, port: 1 } } } }", /workloads\.svc-api must be a mapping with an optional role/],
+    ["version: 1\nexemptions: [{ check: running-commit, reason: x, expires: 2027-02-31 }]", /expires must be a date/],
     ["version: 1\n  bad: [", /not valid YAML/],
   ]) assert.throws(() => parseConfig(text, known), message);
 });
@@ -229,6 +236,10 @@ test("a required check that fails blocks; a thrown error is undecided; exemption
   const exemption = { check: "running-commit", key: `production/svc@${f.H}`, reason: "Hotfix is being reverted", added: true };
   const exempted = await runCheck(required, { ...context, config: { ...context.config, exemptions: [exemption] } }, { api: fakeApi(f.table), git: f.git, today: "2026-12-09" });
   assert.deepEqual([exempted.status, exempted.blocking, exempted.exempted[0].reason, exempted.exempted[0].added], ["pass", false, "Hotfix is being reverted", true]);
+  // A blanket exemption never hides a crash.
+  const blanket = { ...context.config, exemptions: [{ check: "running-commit", reason: "Known" }] };
+  const crashed = await runCheck(throwing, { ...context, target: "production", config: blanket }, { api: fakeApi(f.table), git: f.git });
+  assert.deepEqual([crashed.status, crashed.blocking, crashed.exempted], ["inconclusive", true, []]);
   const stale = await runCheck(required, { ...context, config: { ...context.config, exemptions: [{ ...exemption, expires: "2026-12-01" }] } }, { api: fakeApi(f.table), git: f.git, today: "2026-12-09" });
   assert.equal(stale.status, "fail");
 });
@@ -237,6 +248,8 @@ test("ctx.cached computes once per repository commit and kind", async () => {
   const ctx = checkContext({ config: { exemptions: [] }, deployments: {}, target: "staging" }, runningCommit, { api: fakeApi({}), git: async () => "" });
   let runs = 0;
   const compute = async () => ++runs;
+  await assert.rejects(ctx.cached("flaky@1", { repository: "r", sha: "s" }, async () => { throw new Error("502"); }));
+  assert.equal(await ctx.cached("flaky@1", { repository: "r", sha: "s" }, async () => "retried"), "retried");
   assert.deepEqual(await Promise.all([
     ctx.cached("proto-usage@1", { repository: "r", sha: "s" }, compute),
     ctx.cached("proto-usage@1", { repository: "r", sha: "s" }, compute),
@@ -251,6 +264,13 @@ test("the report blocks on a missing plan only when a promotion has required che
   const lost = collect({ repository: REPO, target: "production", head: "a".repeat(40), problems: [], skipped: [], checks: [{ id: "x", title: "X", required: true }] }, [], { target: "production" });
   assert.deepEqual([lost.blocking, lost.checks[0].inconclusive[0].kind], [true, "no-result"]);
   assert.match(renderComment(lost), /1 to fix before promoting[\s\S]*Undecided: The check's job ended without a result/);
+  // A required check's broken job failed the run; the record agrees on a pull request too.
+  assert.equal(collect({ ...lost, target: "staging", problems: [], skipped: [], checks: [{ id: "x", title: "X", required: true }] }, [], { target: "staging" }).blocking, true);
+  // An invalid config skips every check, so it blocks a pull request once a check is required.
+  const invalid = { repository: REPO, target: "staging", head: "a".repeat(40), problems: [{ kind: "config-invalid", message: "bad" }], skipped: [], checks: [] };
+  assert.equal(collect(invalid, [], { target: "staging", checks: [{ mode: "required" }] }).blocking, true);
+  assert.equal(collect(invalid, [], { target: "staging", checks: [{ mode: "hint" }] }).blocking, false);
+  assert.equal(collect({ ...invalid, problems: [{ kind: "manifest-unreadable", message: "x" }] }, [], { target: "staging", checks: [{ mode: "required" }] }).blocking, false);
 });
 
 test("every check is in the schema, and every guidance entry says what to do", () => {
@@ -293,7 +313,12 @@ test("one comment: created when there is something to say, updated in place, nev
   assert.equal(await publish(`${MARKER}\nall passed`, false), "none");
   assert.equal(await publish(`${MARKER}\nfirst`, true), "created");
   assert.equal(await publish(`${MARKER}\nsecond`, false), "updated");
-  assert.deepEqual(store.comments.map((comment) => [comment.id, comment.body]), [[1, `${MARKER}\nquoted`], [100, `${MARKER}\nsecond`]]);
+  // Once nothing applies, the comment says so rather than going stale.
+  const nothing = renderComment({ target: "staging", head: "a".repeat(40), problems: [], checks: [{ id: "x", title: "X", status: "skipped" }] });
+  assert.match(nothing, /^<!-- compat -->\n### Compatibility checks: nothing to check\n\nSkipped \(nothing to check here\): X\./);
+  assert.equal(await publish(nothing, false), "updated");
+  assert.equal(store.comments[1].body, nothing);
+  assert.deepEqual(store.comments.map((comment) => comment.id), [1, 100]);
 });
 
 test("end to end: plan, run the sample check, report, then a push that merges the hotfix updates the same comment", async (t) => {

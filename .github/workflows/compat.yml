@@ -48,9 +48,10 @@ env:
   # Only a pull request from a branch of this repository, or a promotion,
   # reads anything. A merge queue was checked on the pull request. Public
   # repositories never read: their comments and logs would expose internal
-  # services and the versions they run. Dependabot's runs get no secrets.
+  # services and the versions they run. An event without the repository's
+  # visibility reads nothing either. Dependabot's runs get no secrets.
   READ: >-
-    ${{ github.event.repository.visibility != 'public' && (inputs.target == 'production' ||
+    ${{ contains(fromJSON('["private", "internal"]'), github.event.repository.visibility) && (inputs.target == 'production' ||
     (github.event_name == 'pull_request' &&
     github.event.pull_request.head.repo.full_name == github.repository &&
     github.actor != 'dependabot[bot]')) }}
@@ -226,7 +227,7 @@ jobs:
       group: compat-report-${{ github.repository }}-${{ github.event.pull_request.number || github.run_id }}
       queue: max
     outputs:
-      blocking: ${{ steps.report.outputs.blocking || 'false' }}
+      blocking: ${{ steps.verdict.outputs.blocking || 'false' }}
     steps:
       - name: Say why nothing was checked
         if: env.READ != 'true'
@@ -278,8 +279,20 @@ jobs:
           name: compat-result
           path: ${{ runner.temp }}/compat/compat-result.json
           overwrite: true
+      # A promotion that could not be reported on is blocked, not waved through.
       - name: Fail when a required check blocks
-        if: steps.report.outputs.blocking == 'true'
+        id: verdict
+        if: env.READ == 'true'
+        env:
+          BLOCKING: ${{ steps.report.outputs.blocking }}
         run: |
-          echo "::error::A required compatibility check failed; the pull request comment or the job summary says what to do."
+          if [[ "$BLOCKING" == true ]]; then
+            echo "::error::A required compatibility check failed; the pull request comment or the job summary says what to do."
+          elif [[ -z "$BLOCKING" && "$TARGET" == production ]]; then
+            echo "::error::The report did not finish, so this promotion is blocked; open the Report job's log."
+          else
+            echo "blocking=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "blocking=true" >> "$GITHUB_OUTPUT"
           exit 1

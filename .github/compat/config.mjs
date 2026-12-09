@@ -6,8 +6,10 @@ import { parseYaml } from "../blocks/check-production-dependencies/lockfiles.mjs
 
 export const CONFIG_PATH = ".github/compat.yaml";
 const EMPTY = { version: 1, apps: {}, wrappers: [], exemptions: [] };
-const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 
+// A calendar date: 2027-02-31 is not one.
+const date = (value) => DATE.test(value) && new Date(`${value}T00:00:00Z`).getUTCDate() === Number(value.slice(8));
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const strings = (value) => Array.isArray(value) && value.every((entry) => typeof entry === "string" && entry);
 
@@ -38,10 +40,14 @@ export function parseConfig(text, { apps, checks }) {
     if (!object(app)) fail(`apps.${name}`, "must be a mapping");
     for (const key of Object.keys(app))
       if (!["workloads", "roles"].includes(key)) fail(`apps.${name}.${key}`, "is not a known field");
+    for (const key of ["workloads", "roles"])
+      if (app[key] !== undefined && !object(app[key])) fail(`apps.${name}.${key}`, "must be a mapping");
     for (const [workload, entry] of Object.entries(app.workloads ?? {}))
-      if (!object(entry) || (entry.role !== undefined && typeof entry.role !== "string")) fail(`apps.${name}.workloads.${workload}`, "must be a mapping with an optional role");
+      if (!object(entry) || Object.keys(entry).some((key) => key !== "role") || (entry.role !== undefined && typeof entry.role !== "string"))
+        fail(`apps.${name}.workloads.${workload}`, "must be a mapping with an optional role");
     for (const [role, entry] of Object.entries(app.roles ?? {}))
-      if (!object(entry) || !strings(entry.paths)) fail(`apps.${name}.roles.${role}.paths`, "must be a list of path globs");
+      if (!object(entry) || Object.keys(entry).some((key) => key !== "paths") || !strings(entry.paths))
+        fail(`apps.${name}.roles.${role}.paths`, "must be a list of path globs");
   }
   if (!strings(parsed.wrappers)) fail("wrappers", "must be a list of package names");
   if (!Array.isArray(parsed.exemptions)) fail("exemptions", "must be a list");
@@ -56,7 +62,7 @@ export function parseConfig(text, { apps, checks }) {
       if (exemption[key] !== undefined && typeof exemption[key] !== "string") fail(`${at}.${key}`, "must be a string");
     // YAML reads an unquoted date as a Date.
     if (exemption.expires instanceof Date) exemption.expires = exemption.expires.toISOString().slice(0, 10);
-    if (exemption.expires !== undefined && !DATE.test(exemption.expires)) fail(`${at}.expires`, "must be a date, YYYY-MM-DD");
+    if (exemption.expires !== undefined && !date(exemption.expires)) fail(`${at}.expires`, "must be a date, YYYY-MM-DD");
   });
   return parsed;
 }

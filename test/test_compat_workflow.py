@@ -23,7 +23,7 @@ class CompatWorkflowTests(unittest.TestCase):
 
     def test_only_a_same_repository_pull_request_or_a_promotion_reads(self):
         read = WORKFLOW['env']['READ']
-        for condition in ["visibility != 'public'", "inputs.target == 'production'", "github.event_name == 'pull_request'",
+        for condition in ["""contains(fromJSON('["private", "internal"]'), github.event.repository.visibility)""", "inputs.target == 'production'", "github.event_name == 'pull_request'",
                           'head.repo.full_name == github.repository', "github.actor != 'dependabot[bot]'"]:
             self.assertIn(condition, read)
 
@@ -56,8 +56,11 @@ class CompatWorkflowTests(unittest.TestCase):
         self.assertEqual(job['concurrency']['queue'], 'max')
         self.assertNotIn('cancel-in-progress', job['concurrency'])
         steps = job['steps']
-        self.assertEqual(steps[-1]['if'], "steps.report.outputs.blocking == 'true'")
-        self.assertIn('exit 1', steps[-1]['run'])
+        self.assertEqual(steps[-1]['if'], "env.READ == 'true'")
+        self.assertEqual(steps[-1]['env']['BLOCKING'], '${{ steps.report.outputs.blocking }}')
+        # An unfinished report blocks a promotion.
+        self.assertIn('[[ -z "$BLOCKING" && "$TARGET" == production ]]', steps[-1]['run'])
+        self.assertEqual(job['outputs']['blocking'], "${{ steps.verdict.outputs.blocking || 'false' }}")
         for step in steps[1:-1]:
             self.assertEqual(step.get('continue-on-error'), 'true', step.get('name') or step.get('uses'))
 
