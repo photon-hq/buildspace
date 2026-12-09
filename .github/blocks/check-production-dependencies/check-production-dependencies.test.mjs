@@ -9,6 +9,7 @@ import { parse, stringify } from "yaml";
 import {
   auditProductionDependencies,
   checkProductionDependencies,
+  peerLinkToken,
   readProductionInputs,
   renderProductionReport,
 } from "./check-production-dependencies.mjs";
@@ -582,29 +583,90 @@ test("workspace source packages are not registry releases, but their internal de
   await assert.rejects(checkProductionDependencies(inputs, metadata), /2.0.0-staging.1/);
 });
 
-test("a published package's peer resolved to a workspace package is that source package", async () => {
+// A registry package that peers on a workspace package, as pnpm locks it: the
+// peer edge is "link:packages/kit", and the snapshot key names the peer by the
+// encoded path token "packages+kit".
+function linkedPeerFixture({ token = "packages+kit", link = "link:packages/kit" } = {}) {
   const inputs = fixture();
-  const kit = "@photon-hq/kit";
   inputs.workspace.packages.push("packages/*");
   inputs.manifests["packages/kit"] = { name: kit, version: "0.1.2" };
+  inputs.manifests["packages/wrong"] = { name: "@photon-hq/different-package" };
   inputs.lockfile.importers["packages/kit"] = {};
-  // The registry package peers on the kit; pnpm links that peer to the workspace.
-  inputs.lockfile.snapshots[`${name}@1.0.0`].dependencies[kit] = "link:packages/kit";
-  inputs.lockfile.snapshots[`${name}@1.0.0(${kit}@link:packages/kit)`] = {
-    dependencies: { [kit]: "link:packages/kit" },
+  inputs.lockfile.importers["packages/wrong"] = {};
+  inputs.lockfile.snapshots[`${name}@1.0.0`].dependencies[kit] = link;
+  inputs.lockfile.snapshots[`${name}@1.0.0(${kit}@${token})`] = {
+    dependencies: { [indirect]: "1.0.0", [kit]: link },
   };
-  const report = await auditProductionDependencies(inputs, metadata);
+  inputs.manifests["apps/example"].dependencies[name] = "catalog:";
+  inputs.lockfile.importers["apps/example"].dependencies[name].version = `1.0.0(${kit}@${token})`;
+  return inputs;
+}
+const kit = "@photon-hq/kit";
+
+test("peer link tokens match pnpm's encoding of a link path", async () => {
+  for (const [path, token] of [
+    ["packages/b", "packages+b"],
+    ["./packages/b", "packages+b"],
+    ["../packages/b", "packages+b"],
+    [".hidden/pkg", "hidden+pkg"],
+    ["a///b", "a+b"],
+    ["a\\b\\c", "a+b+c"],
+    ["a+b/c", "a+b+c"],
+    ["a:b", "a+b"],
+    ["a/b.", "a+b"],
+    ["a/b/", "a+b"],
+    [".", "+"],
+    ["..", "+"],
+    ["", ""],
+    ["packages/café", "packages+café"],
+  ])
+    assert.equal(peerLinkToken(path), token, path);
+});
+
+test("a published package's peer resolved to a workspace package is that source package", async () => {
+  const report = await auditProductionDependencies(linkedPeerFixture(), metadata);
   assert.deepEqual(report.errors, []);
   assert.ok(!report.packages.some((row) => row.name === kit));
-  // Only a link to the package of that name inside the workspace is local.
-  for (const target of ["link:../outside", "link:packages/missing", "link:packages/wrong"]) {
-    const linked = fixture();
-    linked.workspace.packages.push("packages/*");
-    linked.manifests["packages/kit"] = { name: kit, version: "0.1.2" };
-    linked.manifests["packages/wrong"] = { name: "@photon-hq/different-package" };
-    linked.lockfile.snapshots[`${name}@1.0.0`].dependencies[kit] = target;
-    await assert.rejects(checkProductionDependencies(linked, metadata), /exact stable production version/);
+  assert.ok(report.packages.some((row) => row.name === name && row.production));
+  // The same peer written as a link: value is also the workspace package.
+  const linked = await auditProductionDependencies(linkedPeerFixture({ token: "link:packages/kit" }), metadata);
+  assert.deepEqual(linked.errors, []);
+});
+
+test("a workspace peer's own internal dependencies are still checked", async () => {
+  const inputs = linkedPeerFixture();
+  inputs.manifests["packages/kit"].dependencies = { [indirect]: "2.0.0-staging.1" };
+  inputs.lockfile.importers["packages/kit"] = {
+    dependencies: { [indirect]: { specifier: "2.0.0-staging.1", version: "2.0.0-staging.1" } },
+  };
+  await assert.rejects(checkProductionDependencies(inputs, metadata), /indirect@2.0.0-staging.1/);
+});
+
+test("a peer token is local only when the lockfile links that package to its workspace directory", async () => {
+  for (const [options, pattern] of [
+    // An external prerelease peer is never local, even for a workspace package's name.
+    [{ token: "1.0.0-staging.1", link: "1.0.0-staging.1" }, /kit@1.0.0-staging.1/],
+    // "../packages/kit" encodes to the same token, but its edge leaves the workspace.
+    [{ link: "link:../packages/kit" }, /kit@link:..\/packages\/kit/],
+    [{ token: "outside+kit", link: "link:../outside/kit" }, /kit@outside\+kit/],
+    // A token for a different directory, or one whose link names another package.
+    [{ token: "packages+wrong" }, /kit@packages\+wrong/],
+    [{ token: "packages+wrong", link: "link:packages/wrong" }, /kit@packages\+wrong/],
+    [{ token: "packages+missing", link: "link:packages/missing" }, /kit@packages\+missing/],
+  ]) {
+    await assert.rejects(checkProductionDependencies(linkedPeerFixture(options), metadata), pattern, JSON.stringify(options));
   }
+  // The token of a workspace path alone is not enough without a link edge to it.
+  const unlinked = linkedPeerFixture();
+  unlinked.lockfile.snapshots[`${name}@1.0.0`].dependencies[kit] = "1.0.0";
+  unlinked.lockfile.snapshots[`${name}@1.0.0(${kit}@packages+kit)`].dependencies[kit] = "1.0.0";
+  unlinked.lockfile.packages[`${kit}@1.0.0`] = {};
+  unlinked.lockfile.snapshots[`${kit}@1.0.0`] = {};
+  await assert.rejects(checkProductionDependencies(unlinked, metadata), /kit@packages\+kit: must be pinned/);
+  // Another package's name cannot borrow the kit's token.
+  const borrowed = linkedPeerFixture();
+  borrowed.lockfile.snapshots[`public@1.0.0(${indirect}@packages+kit)`] = {};
+  await assert.rejects(checkProductionDependencies(borrowed, metadata), /indirect@packages\+kit/);
 });
 
 test("workspace links must resolve to the declared package inside the reviewed workspace", async () => {
