@@ -71,6 +71,19 @@ export function registryMetadata(registryUrl = GITHUB_PACKAGES, token = process.
   };
 }
 
+/** A registry's reader of a released tarball, checked against the integrity the registry records for it. */
+export function registryTarball(registryUrl = GITHUB_PACKAGES, token = process.env.NODE_AUTH_TOKEN) {
+  const npmjs = registryUrl === NPMJS;
+  return async ({ tarball, integrity: expected }) => {
+    if (!npmjs && !token) throw new Error("NODE_AUTH_TOKEN is required to read GitHub Packages");
+    const response = await fetch(tarball, { headers: npmjs ? {} : { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60_000) });
+    if (!response.ok) throw new Error(`${tarball}: registry returned HTTP ${response.status}`);
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (integrity(buffer) !== expected) throw new Error(`${tarball} does not match the integrity its registry records`);
+    return buffer;
+  };
+}
+
 export function cached(registry) {
   const entries = new Map();
   return (name) => {
@@ -146,12 +159,14 @@ function* tarEntries(archive) {
 const isRegular = (type) => type === "0" || type === "\0";
 
 /** The regular files of a gzipped tar archive, such as a `.crate`, by path. */
-export function readArchive(path) {
+export const readArchive = (path) => archiveFiles(readFileSync(path), path);
+
+function archiveFiles(gzipped, label) {
   const files = new Map();
-  for (const { name, type, body } of tarEntries(gunzipSync(readFileSync(path)))) {
+  for (const { name, type, body } of tarEntries(gunzipSync(gzipped))) {
     if (type === "5") continue;
-    if (!isRegular(type)) throw new Error(`${path}: ${name} is not a regular file`);
-    if (files.has(name)) throw new Error(`${path} holds ${name} more than once`);
+    if (!isRegular(type)) throw new Error(`${label}: ${name} is not a regular file`);
+    if (files.has(name)) throw new Error(`${label} holds ${name} more than once`);
     files.set(name, body);
   }
   return files;
@@ -234,33 +249,60 @@ export async function releasedAsPacked({ bump, directory, lookup }) {
 }
 
 /**
+ * The usage lists of a build that releases no new version, for each package
+ * whose version is already released: the list it was released with, or null
+ * when it was released without one. Stamped with these, the build still packs
+ * the bytes of its release, whatever the analysis says today.
+ */
+export async function releasedUsage({ bump, directory, lookup, download }) {
+  const lists = new Map();
+  if (!bump.from || bump.level !== "none") return lists;
+  for (const file of (await readdir(directory)).filter((name) => name.endsWith(".tgz")).sort()) {
+    const { name, version } = readTarballManifest(join(directory, file));
+    const released = (await lookup(name)).versions[version];
+    if (!released?.dist?.tarball) continue;
+    const list = archiveFiles(await download(released.dist), released.dist.tarball).get(`package/${USAGE_PATH}`);
+    lists.set(name, list ? JSON.parse(list) : null);
+  }
+  return lists;
+}
+
+const USAGE_PATH = "dist/proto-usage.json";
+
+/**
  * Record in every packed `.tgz` of `directory` the repository it is built from
  * and its source commit, as npm records them: `repository` and `gitHead`. A
  * `directory` the package declares for this repository is kept; a repository
- * that names another source is replaced, with a warning. Packages named in
- * `kept` are left as packed. A package in `usage` (name → usage list) also
- * gets its list of other services' APIs at dist/proto-usage.json, where a
- * consumer's compat check reads it.
+ * that names another source is replaced, with a warning. With `source` false
+ * (packages for npmjs) neither is written. Packages
+ * named in `kept` are left as packed. With `usage` (name → usage list, or null
+ * for none), each package also gets its list of other services' APIs at
+ * dist/proto-usage.json, where a consumer's compat check reads it; a package
+ * the map does not name is published without one, with a warning.
  */
-export async function stampSource({ directory, gitHead, repository, kept = new Set(), usage = new Map(), log = () => {} }) {
-  if (!SHA.test(gitHead)) throw new Error("An exact source commit is required");
+export async function stampSource({ directory, gitHead, repository, kept = new Set(), usage, source = true, log = () => {} }) {
+  if (source && !SHA.test(gitHead)) throw new Error("An exact source commit is required");
   const url = `git+https://github.com/${repository}.git`;
   for (const file of (await readdir(directory)).filter((name) => name.endsWith(".tgz")).sort()) {
     const path = join(directory, file);
     const manifest = readTarballManifest(path);
     if (kept.has(manifest.name)) continue;
-    const declared = typeof manifest.repository === "string" ? { url: manifest.repository } : manifest.repository;
-    const ours = githubRepository(declared?.url) === repository.toLowerCase();
-    if (declared && !ours)
-      log(`::warning::${manifest.name} declares repository ${declared.url ?? JSON.stringify(declared)}, but it is built from ${repository}; ${url} is recorded`);
-    manifest.repository = { type: "git", url, ...(ours && declared.directory && { directory: declared.directory }) };
-    manifest.gitHead = gitHead;
-    const contents = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
-    let packed = replaceInArchive(await readFile(path), "package/package.json", contents);
-    const uses = usage.get(manifest.name);
+    let packed = await readFile(path);
+    if (source) {
+      const declared = typeof manifest.repository === "string" ? { url: manifest.repository } : manifest.repository;
+      const ours = githubRepository(declared?.url) === repository.toLowerCase();
+      if (declared && !ours)
+        log(`::warning::${manifest.name} declares repository ${declared.url ?? JSON.stringify(declared)}, but it is built from ${repository}; ${url} is recorded`);
+      manifest.repository = { type: "git", url, ...(ours && declared.directory && { directory: declared.directory }) };
+      manifest.gitHead = gitHead;
+      packed = replaceInArchive(packed, "package/package.json", Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`));
+    }
+    if (usage && !usage.has(manifest.name))
+      log(`::warning::${manifest.name} is published without its usage list (${USAGE_PATH}): no TypeScript project of the checkout is this package; a consumer's compat check reports it as unknown`);
+    const uses = usage?.get(manifest.name);
     if (uses) {
       const list = Buffer.from(`${JSON.stringify({ ...uses, package: `${manifest.name}@${manifest.version}` })}\n`);
-      packed = writeInArchive(packed, "package/dist/proto-usage.json", list);
+      packed = writeInArchive(packed, `package/${USAGE_PATH}`, list);
     }
     await writeFile(path, packed);
   }

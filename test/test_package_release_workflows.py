@@ -228,19 +228,21 @@ class WorkflowTests(unittest.TestCase):
         # Its declaration and the two expressions above: nothing else decides on it.
         self.assertEqual(yaml.dump(PROMOTE).count('merge-approves'), 3)
 
-    def test_every_package_records_its_source_before_collection(self):
+    def test_every_package_records_its_source_and_usage_before_collection(self):
         build = STAGE['jobs']['build']
         names = [s.get('name') for s in build['steps']]
-        stamp = step(build, 'Record the source commit and repository in every package')
+        stamp = step(build, 'Record the source commit, repository and usage list in every package')
         self.assertLess(names.index('Pack the production candidate'), names.index(stamp['name']))
         self.assertLess(names.index(stamp['name']), names.index('Collect'))
-        self.assertEqual(stamp['if'], "inputs.registry != 'https://registry.npmjs.org'")
+        # npmjs packages get their usage list too; the stamp itself leaves their source to npm.
+        self.assertNotIn('if', stamp)
         self.assertEqual(stamp['env'], {
             'SOURCE_COMMIT': '${{ needs.version.outputs.source-commit }}',
             'BUMP': '${{ steps.level.outputs.bump }}',
+            'REGISTRY': '${{ inputs.registry }}',
         })
-        self.assertIn('--git-head "$SOURCE_COMMIT" --bump "$BUMP"', stamp['run'])
-        self.assertIn('--production "$RUNNER_TEMP/pack/production"', stamp['run'])
+        self.assertIn('--git-head "$SOURCE_COMMIT" --bump "$BUMP" --registry "$REGISTRY"', stamp['run'])
+        self.assertIn('--production "$RUNNER_TEMP/pack/production" --proto-usage "$GITHUB_WORKSPACE"', stamp['run'])
         self.assertNotIn('--staging', stamp['run'])
 
     def test_stage_packs_only_the_candidate_and_publishes_no_staging_package(self):

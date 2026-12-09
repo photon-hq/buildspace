@@ -11,6 +11,7 @@ import {
   readArchive,
   readTarballManifest,
   releasedAsPacked,
+  releasedUsage,
   releaseNames,
   replaceInArchive,
   reportedPackages,
@@ -91,6 +92,44 @@ test("stamping adds the usage list of a package that has one, and tar still read
       assert.equal(execFileSync("tar", ["-xzOf", file, "package/dist/proto-usage.json"], { encoding: "utf8" }), files.get("package/dist/proto-usage.json").toString());
       assert.deepEqual([...readArchive(other).keys()], [...before.keys()]);
     });
+});
+
+test("a package with no usage list is published without one, with a warning, and npmjs packages get only the list", async () => {
+  const list = { format: 1, tool: "proto-usage/1", package: "@photon-hq/adapter@0.0.0", entries: [], nodes: {} };
+  const directory = join(root, "pack");
+  const adapter = pack(directory, { name: "@photon-hq/adapter", version: "1.2.0" });
+  const script = pack(directory, { name: "@photon-hq/script", version: "1.0.0" });
+  const released = pack(directory, { name: "@photon-hq/released", version: "1.0.0" });
+  const logs = [];
+  const usage = new Map([["@photon-hq/adapter", list], ["@photon-hq/released", null]]);
+  await stampSource({ directory, gitHead: HEAD, repository: REPOSITORY, usage, source: false, log: (line) => logs.push(line) });
+  assert.deepEqual(readArchive(adapter).get("package/package.json").toString(), JSON.stringify({ name: "@photon-hq/adapter", version: "1.2.0" }));
+  assert.deepEqual(JSON.parse(readArchive(adapter).get("package/dist/proto-usage.json")), { ...list, package: "@photon-hq/adapter@1.2.0" });
+  assert.equal(readArchive(script).has("package/dist/proto-usage.json"), false);
+  assert.equal(readArchive(released).has("package/dist/proto-usage.json"), false);
+  assert.deepEqual(logs.map((line) => line.split(" ")[0]), ["::warning::@photon-hq/script"]);
+});
+
+test("a build that releases no new version keeps the usage list each package was released with", async () => {
+  const directory = join(root, "pack");
+  const listed = pack(directory, { name: "@photon-hq/listed", version: "1.1.0" }, { extra: { "package/dist/proto-usage.json": `{"format":1,"entries":["old"]}\n` } });
+  pack(directory, { name: "@photon-hq/unlisted", version: "1.1.0" });
+  pack(directory, { name: "@photon-hq/new", version: "2.0.0" });
+  const tarballs = { listed: readFileSync(listed), unlisted: readFileSync(join(directory, "photon-hq-unlisted-1.1.0.tgz")) };
+  const dist = (name) => ({ tarball: `https://registry.test/${name}.tgz`, integrity: integrity(tarballs[name]) });
+  const registry = {
+    "@photon-hq/listed": { versions: { "1.1.0": { dist: dist("listed") } } },
+    "@photon-hq/unlisted": { versions: { "1.1.0": { dist: dist("unlisted") } } },
+    "@photon-hq/new": { versions: {} },
+  };
+  const lookup = async (name) => registry[name];
+  const download = async ({ tarball }) => tarballs[tarball.match(/\/(\w+)\.tgz$/)[1]];
+  const unchanged = { version: "1.1.0", from: "v1.1.0", level: "none", total: 0, changes: [], warnings: [] };
+  assert.deepEqual(Object.fromEntries(await releasedUsage({ bump: unchanged, directory, lookup, download })), {
+    "@photon-hq/listed": { format: 1, entries: ["old"] },
+    "@photon-hq/unlisted": null,
+  });
+  assert.equal((await releasedUsage({ bump: { ...unchanged, level: "patch" }, directory, lookup, download })).size, 0);
 });
 
 test("writing a file the pack already holds replaces it", () => {

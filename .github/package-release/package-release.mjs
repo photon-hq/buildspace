@@ -4,8 +4,8 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import semver from "semver";
 import {
-  cached, collect, GITHUB_PACKAGES, registryMetadata, releasedAsPacked, releaseNames, reportedPackages, stagingVersion,
-  stampSource, writeInArchive,
+  cached, collect, GITHUB_PACKAGES, NPMJS, registryMetadata, registryTarball, releasedAsPacked, releasedUsage, releaseNames, reportedPackages,
+  stagingVersion, stampSource, writeInArchive,
 } from "./package-artifacts.mjs";
 import { crateVersionFindings, releasedCrates, resolveCandidate } from "./package-promotion.mjs";
 import { crateTable, packageTable, publish, pullRequestMoved, releaseNotes, upsertComment, waitForCi } from "./package-publish.mjs";
@@ -22,6 +22,7 @@ export {
   replaceInArchive,
   writeInArchive,
   releasedAsPacked,
+  releasedUsage,
   reportedPackages,
   stampSource,
   readCrate,
@@ -70,13 +71,17 @@ async function outputs(values) {
     );
 }
 
-/** What the checkout's packages use of other services' APIs. Without it a release goes on, its packages listing nothing. */
+/**
+ * What the checkout's packages use of other services' APIs. A project that
+ * cannot be analyzed costs only its own list; if the analysis cannot run at
+ * all, the release goes on and every package is published without one.
+ */
 async function usageLists(checkout) {
   try {
     const { packageManifests } = await import("../compat/proto-usage/proto-usage.mjs");
-    return packageManifests(checkout);
+    return packageManifests(checkout, { warn: (message) => console.log(`::warning::${message}`) });
   } catch (error) {
-    console.log(`::warning::These packages are published without their usage lists (dist/proto-usage.json): ${error.message}`);
+    console.log(`::warning::The usage lists (dist/proto-usage.json) could not be made: ${error.message}`);
     return new Map();
   }
 }
@@ -164,15 +169,22 @@ async function main() {
       return;
     }
     case "stamp": {
-      const kept = await releasedAsPacked({
-        bump: JSON.parse(values.bump),
-        directory: resolve(values.production),
-        lookup: cached(registryMetadata(GITHUB_PACKAGES)),
-      });
+      const bump = JSON.parse(values.bump);
+      const directory = resolve(values.production);
+      const lookup = cached(registryMetadata(values.registry));
+      const kept = await releasedAsPacked({ bump, directory, lookup });
       for (const name of kept)
         console.log(`::notice::${name} is released with exactly these files; it is left as packed so it still matches its release`);
-      const usage = values["proto-usage"] ? await usageLists(resolve(values["proto-usage"])) : new Map();
-      await stampSource({ directory: resolve(values.production), gitHead: values["git-head"], repository, kept, usage, log: console.log });
+      let usage;
+      if (values["proto-usage"]) {
+        usage = await usageLists(resolve(values["proto-usage"]));
+        // A version already released keeps the list it was released with, so the build still matches its release.
+        for (const [name, list] of await releasedUsage({ bump, directory, lookup, download: registryTarball(values.registry) })) {
+          console.log(`::notice::${name} is already released; it keeps the usage list it was released with${list ? "" : " (none)"}`);
+          usage.set(name, list);
+        }
+      }
+      await stampSource({ directory, gitHead: values["git-head"], repository, kept, usage, source: values.registry !== NPMJS, log: console.log });
       return;
     }
     case "comment": {

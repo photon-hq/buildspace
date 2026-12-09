@@ -272,18 +272,20 @@ jobs:
       # npm records both when it publishes a Git checkout; a packed .tgz has
       # neither. The commit is the newest to touch paths, so a build whose
       # paths did not change packs the same bytes as the build released before.
-      # A package whose packed files already are its release, such as one
-      # released before this, is left as packed. Each package also gets
-      # dist/proto-usage.json, the other services' APIs it uses (empty when
-      # none), which a consumer's compat check merges; if the analysis fails
-      # it is left out, with a warning.
-      - name: Record the source commit and repository in every package
-        if: inputs.registry != 'https://registry.npmjs.org'
+      # Packages for npmjs get neither. A package whose packed files already
+      # are its release, such as one released before this, is left as packed.
+      # Each package also gets dist/proto-usage.json, the other services' APIs
+      # it uses (empty when none), which a consumer's compat check merges; a
+      # version already released keeps the list it was released with. A
+      # package with no list (no TypeScript project, or its analysis failed)
+      # is published without one, with a warning.
+      - name: Record the source commit, repository and usage list in every package
         env:
           SOURCE_COMMIT: ${{ needs.version.outputs.source-commit }}
           BUMP: ${{ steps.level.outputs.bump }}
+          REGISTRY: ${{ inputs.registry }}
         run: |
-          node "$RELEASE_TOOLS/package-release.mjs" stamp --git-head "$SOURCE_COMMIT" --bump "$BUMP" \
+          node "$RELEASE_TOOLS/package-release.mjs" stamp --git-head "$SOURCE_COMMIT" --bump "$BUMP" --registry "$REGISTRY" \
             --production "$RUNNER_TEMP/pack/production" --proto-usage "$GITHUB_WORKSPACE"
       - name: Collect
         id: collect
