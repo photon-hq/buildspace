@@ -1,0 +1,94 @@
+import json
+import re
+import unittest
+from pathlib import Path
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = yaml.load((ROOT / '.github/workflows/compat.yml').read_text(), Loader=yaml.BaseLoader)
+PINNED = re.compile(r'^[\w.-]+/[\w./-]+@[0-9a-f]{40}$')
+
+
+class CompatWorkflowTests(unittest.TestCase):
+    def test_a_ruleset_and_release_preflight_can_both_run_it(self):
+        self.assertLessEqual({'pull_request', 'merge_group', 'workflow_call'}, set(WORKFLOW['on']))
+        call = WORKFLOW['on']['workflow_call']
+        self.assertEqual(set(call['inputs']), {'target', 'ref', 'app'})
+        self.assertEqual(call['inputs']['target']['default'], 'staging')
+        self.assertEqual(call['secrets']['COMPAT_APP_PRIVATE_KEY']['required'], 'false')
+        self.assertEqual(call['outputs']['blocking']['value'], '${{ jobs.report.outputs.blocking }}')
+        self.assertEqual(WORKFLOW['permissions'], {})
+
+    def test_only_a_same_repository_pull_request_or_a_promotion_reads(self):
+        read = WORKFLOW['env']['READ']
+        for condition in ["""contains(fromJSON('["private", "internal"]'), github.event.repository.visibility)""", "inputs.target == 'production'", "github.event_name == 'pull_request'",
+                          'head.repo.full_name == github.repository', "github.actor != 'dependabot[bot]'"]:
+            self.assertIn(condition, read)
+
+    def test_plan_never_fails_and_every_step_is_bounded(self):
+        job = WORKFLOW['jobs']['plan']
+        self.assertNotIn('if', job)
+        steps = job['steps']
+        self.assertEqual([step.get('continue-on-error') for step in steps], ['true'] * len(steps))
+        self.assertLess(sum(int(step['timeout-minutes']) for step in steps), int(job['timeout-minutes']))
+        self.assertEqual(job['outputs']['checks'], "${{ steps.plan.outputs.checks || '[]' }}")
+
+    def test_each_check_is_a_job_of_its_own_and_only_a_required_one_can_fail_the_run(self):
+        job = WORKFLOW['jobs']['check']
+        self.assertEqual(job['name'], '${{ matrix.check.title }}')
+        self.assertEqual(job['strategy']['matrix']['check'], '${{ fromJSON(needs.plan.outputs.checks) }}')
+        self.assertEqual(job['strategy']['fail-fast'], 'false')
+        self.assertEqual(job['continue-on-error'], '${{ !matrix.check.required }}')
+        # fromJSON('[]') is no matrix at all.
+        self.assertEqual(job['if'], "needs.plan.outputs.checks != '[]'")
+        self.assertLess(sum(int(step['timeout-minutes']) for step in job['steps']), int(job['timeout-minutes']))
+        run = next(step for step in job['steps'] if step.get('name') == 'Run the check')
+        self.assertIn('check "$CHECK"', run['run'])
+        self.assertNotIn('continue-on-error', run)
+
+    def test_report_always_runs_and_fails_only_on_a_blocking_result(self):
+        job = WORKFLOW['jobs']['report']
+        self.assertEqual(job['needs'], ['plan', 'check'])
+        self.assertEqual(job['if'], 'always()')
+        self.assertEqual(job['permissions'], {'contents': 'read', 'pull-requests': 'write'})
+        self.assertEqual(job['concurrency']['queue'], 'max')
+        self.assertNotIn('cancel-in-progress', job['concurrency'])
+        steps = job['steps']
+        self.assertEqual(steps[-1]['if'], "env.READ == 'true'")
+        self.assertEqual(steps[-1]['env']['BLOCKING'], '${{ steps.report.outputs.blocking }}')
+        # An unfinished report blocks a promotion.
+        self.assertEqual(steps[-1]['env']['CHECK_RESULT'], '${{ needs.check.result }}')
+        self.assertEqual(steps[-1]['env']['REPORT_OUTCOME'], '${{ steps.report.outcome }}')
+        self.assertIn('[[ "$BLOCKING" == true || "$CHECK_RESULT" == failure ]]', steps[-1]['run'])
+        self.assertIn('[[ "$TARGET" == production && ( -z "$BLOCKING" || "$REPORT_OUTCOME" != success ) ]]', steps[-1]['run'])
+        self.assertEqual(job['outputs']['blocking'], "${{ steps.verdict.outputs.blocking || 'false' }}")
+        for step in steps[1:-1]:
+            self.assertEqual(step.get('continue-on-error'), 'true', step.get('name') or step.get('uses'))
+
+    def test_no_job_runs_the_pull_requests_code_or_holds_more_than_it_needs(self):
+        for name, job in WORKFLOW['jobs'].items():
+            self.assertNotIn('write', set(job['permissions'].values()) - ({'write'} if name == 'report' else set()), name)
+            for step in job['steps']:
+                if 'uses' in step:
+                    self.assertRegex(step['uses'], PINNED)
+                if step.get('uses', '').startswith('actions/checkout@'):
+                    self.assertEqual(step['with']['persist-credentials'], 'false')
+                # Tools come from this workflow's own commit, never from the checkout.
+                self.assertNotIn('./', step.get('run', '').replace('"$RUNNER_TEMP/buildspace/', ''))
+                if step.get('uses', '').startswith('actions/create-github-app-token@'):
+                    self.assertEqual({key: value for key, value in step['with'].items() if key.startswith('permission-')},
+                                     {'permission-contents': 'read', 'permission-deployments': 'read'})
+        self.assertNotIn('pull_request_target', WORKFLOW['on'])
+
+    def test_the_schema_lists_the_checks_the_registry_has(self):
+        schema = json.loads((ROOT / '.github/compat/compat.schema.json').read_text())
+        index = (ROOT / '.github/compat/checks/index.mjs').read_text()
+        for check in schema['properties']['exemptions']['items']['properties']['check']['enum']:
+            self.assertTrue((ROOT / f'.github/compat/checks/{check}.mjs').exists(), check)
+            self.assertIn(f'./{check}.mjs', index)
+
+
+if __name__ == '__main__':
+    unittest.main()

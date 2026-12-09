@@ -861,6 +861,110 @@ jobs:
 
 ---
 
+### Compat checks
+
+**Workflow:** `.github/workflows/compat.yml` · **Code:** `.github/compat/`
+
+Checks a change against the versions staging and production actually run (M3).
+An organization ruleset requires it on pull requests. A repository's
+`release-preflight.yml` calls it with `target: production` before a promotion.
+
+- **Plan** reads application-manifest and the repository's `.github/compat.yaml`
+  and lists the checks that apply. Each check then runs in a job of its own, in
+  parallel, so the pull request lists them one by one. **Report** writes one pull
+  request comment, updated in place on every push, and uploads `compat-result`.
+- A pull request is checked against staging. Checks of what the repository itself
+  changes (proto, migrations) also compare with production, because main can
+  reach production at any time. A promotion is checked against production.
+- The running commit of a service is the `ref` in application-manifest's
+  `deployment-ref.yaml`, confirmed by the GitHub Deployment `<environment>/<service>`
+  that `argocd-photon[bot]` marks successful with the declared images. Until that
+  confirmation, every `ref` declared since the last confirmed one may still run,
+  so all of them count; one that cannot be found leaves the check undecided.
+- A promotion with `app` checks that app, and reports it when the target
+  environment does not run it from this repository.
+- A check is a hint until its `mode` is `required`. A hint reports and never
+  fails the workflow. A required check fails on a finding, and when its job
+  breaks before deciding. An undecided result (unreadable source, unresolved
+  dependency) is a hint before merging and fails a required check before
+  promoting. Once a check is required, an invalid `.github/compat.yaml` fails
+  too, and so does a promotion whose report did not finish.
+- Each finding gives the location, the problem and what to do. Findings in the
+  repository's own files are also annotated on the diff.
+- `compat-result.json` (artifact `compat-result`) holds every check's status,
+  findings and `unmet` conditions, for M4 to re-run on. An unmet condition is
+  `{ type, ...fields }`; the types so far:
+  - `contains`: `branch` of `repository` contains `commit`.
+  - `running`: `service` runs a commit containing `contains` in `environment`.
+  - `manifest`: application-manifest's `path` in `environment` contains `contains`.
+- Never runs the caller's code: it reads the checkout with git. A merge queue, a
+  public repository, a fork's pull request and a Dependabot run are not checked.
+- Reads other repositories with the read-only Compat GitHub App: its client ID in
+  the organization variable `COMPAT_APP_CLIENT_ID`, its key in the organization
+  secret `COMPAT_APP_PRIVATE_KEY`, and only Contents: read and Deployments: read.
+  Without them every check is undecided, which only reports until a check is
+  required.
+
+#### Per-repository config
+
+`.github/compat.yaml` is optional; `.github/compat/compat.schema.json` is its
+schema. The repository's apps are the application-manifest services it deploys.
+
+```yaml
+version: 1
+apps:
+  example:                         # directory under clusters/<environment>/
+    workloads:                     # the app's Deployments and the role each runs
+      example-api: { role: service }
+      example-worker: { role: worker }
+    roles:                         # the code each role runs
+      worker: { paths: ["src/worker/**"] }
+wrappers: ["@photon-hq/example-plugin"]   # packages that call other services
+exemptions:
+  - check: running-commit
+    key: production/example@<sha>  # optional; so are location (a glob) and app
+    reason: Rolled back by hand; the hotfix is being reverted
+    expires: 2027-01-31            # optional
+```
+
+An exemption waives a failure, never a result the check could not decide. It is
+read from the checked commit, so it is reviewed with the pull request, and the
+comment lists the ones the pull request adds.
+
+#### Adding a check
+
+Add `.github/compat/checks/<id>.mjs`, list it in `checks/index.mjs` and in the
+schema's `check` enum. `checks/index.mjs` describes the interface, and
+`checks/running-commit.mjs` is the sample: every commit an environment runs of
+the repository's apps must be in the checked commit, which catches a hotfix that
+never reached main. A check starts with `mode: "hint"`. It reads other
+repositories through `ctx.readFile` and `ctx.listFiles`, running commits through
+`ctx.runningCommits`, and computes per-commit results through `ctx.cached`.
+
+#### Release preflight
+
+```yaml
+jobs:
+  compat:
+    if: github.ref == 'refs/heads/main'
+    uses: photon-hq/buildspace/.github/workflows/compat.yml@<reviewed-commit-sha>
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      target: production
+      ref: ${{ inputs.request-sha }}
+      app: ${{ inputs.app }}
+    secrets:
+      COMPAT_APP_PRIVATE_KEY: ${{ secrets.COMPAT_APP_PRIVATE_KEY }}
+```
+
+Local tests: `node --test .github/compat/*.test.mjs` (after
+`npm ci --prefix .github/blocks/check-production-dependencies`) and
+`python3 -m unittest test.test_compat_workflow`.
+
+---
+
 ### Production dependency check
 
 **Action:** `.github/blocks/check-production-dependencies`

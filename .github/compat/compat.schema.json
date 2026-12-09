@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/photon-hq/buildspace/main/.github/compat/compat.schema.json",
+  "title": "Compat check configuration (.github/compat.yaml)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "properties": {
+    "version": { "const": 1 },
+    "apps": {
+      "description": "The repository's apps, keyed by their directory under application-manifest's clusters/<environment>/.",
+      "type": "object",
+      "additionalProperties": {
+        "type": ["object", "null"],
+        "additionalProperties": false,
+        "properties": {
+          "workloads": {
+            "description": "The app's Deployments and the role each one runs.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "role": { "type": "string" } }
+            }
+          },
+          "roles": {
+            "description": "Which code each role runs, when one image runs as several roles.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["paths"],
+              "properties": { "paths": { "type": "array", "items": { "type": "string", "minLength": 1 } } }
+            }
+          }
+        }
+      }
+    },
+    "wrappers": {
+      "description": "Packages this repository publishes that call other services for their users.",
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "exemptions": {
+      "description": "Findings a check reports wrongly. Each needs a reason; key, location and app narrow what it covers.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["check", "reason"],
+        "properties": {
+          "check": { "enum": ["running-commit"] },
+          "key": { "type": "string" },
+          "location": { "type": "string", "description": "A path glob" },
+          "app": { "type": "string" },
+          "reason": { "type": "string", "minLength": 1 },
+          "expires": { "type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$" }
+        }
+      }
+    }
+  }
+}

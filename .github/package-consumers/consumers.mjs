@@ -195,7 +195,7 @@ export function github(token, fetchImpl = fetch) {
   };
 }
 
-async function pool(items, size, task) {
+export async function pool(items, size, task) {
   const results = [];
   let next = 0;
   await Promise.all(Array.from({ length: size }, async () => {
@@ -207,23 +207,45 @@ async function pool(items, size, task) {
   return results;
 }
 
-/** Deployed services with their repository and the commits running in each environment. */
-export async function deployedServices(api) {
-  const services = new Map();
+/** A deployment-ref.yaml's source repository, commit and image digests; undefined for a placeholder. */
+export function parseDeploymentRef(text) {
+  const deployment = text && parseYaml(text)?.deployment;
+  const repository = /^https:\/\/github\.com\/(photon-hq\/[A-Za-z0-9._-]+)$/.exec(deployment?.repoURL ?? "")?.[1];
+  if (!repository || !/^[0-9a-f]{40}$/.test(deployment.ref ?? "")) return undefined;
+  const images = deployment.images ?? (deployment.image ? [deployment.image] : []);
+  return { repository, ref: deployment.ref, digests: images.map((image) => String(image).split("@sha256:")[1]).filter(Boolean) };
+}
+
+/**
+ * What application-manifest's main declares in each environment:
+ * { production: { <service>: { repository, ref, digests } }, staging: { ... } }.
+ */
+export async function readDeployments(api) {
+  const deployments = {};
   for (const [environment, root] of ENVIRONMENTS) {
     const listing = await api(`repos/${MANIFEST}/contents/${root}?ref=main`);
     // Not "no services": the previous comment must stay as it was.
     if (!listing) throw new Error(`Cannot read ${MANIFEST}/${root}`);
     const names = listing.filter((entry) => entry.type === "dir").map((entry) => entry.name);
+    const found = {};
     await pool(names, 8, async (name) => {
-      const text = await api(`repos/${MANIFEST}/contents/${root}/${name}/deployment-ref.yaml?ref=main`, "application/vnd.github.raw+json");
-      const deployment = text && parseYaml(text)?.deployment;
-      const repository = /^https:\/\/github\.com\/(photon-hq\/[A-Za-z0-9._-]+)$/.exec(deployment?.repoURL ?? "")?.[1];
-      if (!repository || !/^[0-9a-f]{40}$/.test(deployment.ref ?? "")) return;
-      const service = services.get(name) ?? { service: name, repository };
+      const deployment = parseDeploymentRef(await api(`repos/${MANIFEST}/contents/${root}/${name}/deployment-ref.yaml?ref=main`, "application/vnd.github.raw+json"));
+      if (deployment) found[name] = deployment;
+    });
+    deployments[environment] = Object.fromEntries(Object.entries(found).sort(([a], [b]) => a.localeCompare(b)));
+  }
+  return deployments;
+}
+
+/** Deployed services with their repository and the commits running in each environment. */
+export async function deployedServices(api) {
+  const services = new Map();
+  for (const [environment, found] of Object.entries(await readDeployments(api))) {
+    for (const [name, deployment] of Object.entries(found)) {
+      const service = services.get(name) ?? { service: name, repository: deployment.repository };
       service[environment] = deployment.ref;
       services.set(name, service);
-    });
+    }
   }
   for (const name of MAIN_ONLY)
     if (!services.has(name)) services.set(name, { service: name, repository: `photon-hq/${name}`, mainOnly: true });

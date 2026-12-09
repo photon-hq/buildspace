@@ -1,0 +1,20 @@
+// Every compat check, in the order the comment lists them. A check is
+//
+//   {
+//     id, title,
+//     mode: "hint" | "required",   // rollout state, set here and nowhere else
+//     environments?: { staging: [...], production: [...] },  // default: the target alone
+//     applies(repo) -> boolean,    // repo: { apps, config, paths }; false lists it as skipped
+//     evaluate(ctx) -> { findings, inconclusive, unmet },
+//     guidance: { <kind>: (finding, ctx) => ({ problem, action }) },
+//   }
+//
+// evaluate runs in a job that never runs the pull request's code; see README.
+// A finding is { kind, location, key?, app?, environment?, ...data }: guidance
+// turns it into the comment's problem and what to do, so every kind a check
+// emits needs an entry. `inconclusive` holds findings of the same shape for
+// what the check could not decide. `unmet` holds machine-readable conditions
+// that would change the result, { type, ...fields }, for M4 to re-run on.
+import runningCommit from "./running-commit.mjs";
+
+export const CHECKS = [runningCommit];
