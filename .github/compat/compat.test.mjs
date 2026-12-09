@@ -99,7 +99,20 @@ test("a confirmed deployment runs its commit; until then the previous one counts
   // Unreadable history: the declared commit is still checked.
   const noHistory = fakeApi({ ...f.table, [`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-staging-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=2`]: new Error("HTTP 502") });
   assert.deepEqual(await runningCommits(noHistory, "staging", "svc", { repository: REPO, ref: f.B, digests: [digest(2)] }),
-    { commits: [f.B], confirmation: "unknown" });
+    { commits: [f.B], confirmation: "unknown", previousUnknown: true });
+});
+
+test("an unreadable history during a rollout is undecided, and blocks a promotion when required", async (t) => {
+  const f = await fixture(t);
+  // Production declares B; ArgoCD has not confirmed it, and the history fails.
+  const table = { ...f.table, [`${MANIFEST}/contents/clusters/photon-production/svc/deployment-ref.yaml?ref=main`]: ref(REPO, f.B, 1) };
+  table[`repos/${REPO}/deployments?sha=${f.B}&environment=production%2Fsvc&per_page=100`] = [];
+  table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production%2Fsvc%2Fdeployment-ref.yaml&per_page=2`] = new Error("HTTP 502");
+  const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main" });
+  const result = await runCheck({ ...runningCommit, mode: "required" }, context, { api: fakeApi(table), git: f.git });
+  assert.deepEqual([result.status, result.blocking], ["inconclusive", true]);
+  assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.environment, finding.sha]), [["history-unavailable", "production", f.B]]);
+  assert.match(result.inconclusive[0].problem, /history in application-manifest could not be read/);
 });
 
 test("the config is optional, and a wrong field is named", () => {

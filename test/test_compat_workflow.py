@@ -59,7 +59,10 @@ class CompatWorkflowTests(unittest.TestCase):
         self.assertEqual(steps[-1]['if'], "env.READ == 'true'")
         self.assertEqual(steps[-1]['env']['BLOCKING'], '${{ steps.report.outputs.blocking }}')
         # An unfinished report blocks a promotion.
-        self.assertIn('[[ -z "$BLOCKING" && "$TARGET" == production ]]', steps[-1]['run'])
+        self.assertEqual(steps[-1]['env']['CHECK_RESULT'], '${{ needs.check.result }}')
+        self.assertEqual(steps[-1]['env']['REPORT_OUTCOME'], '${{ steps.report.outcome }}')
+        self.assertIn('[[ "$BLOCKING" == true || "$CHECK_RESULT" == failure ]]', steps[-1]['run'])
+        self.assertIn('[[ "$TARGET" == production && ( -z "$BLOCKING" || "$REPORT_OUTCOME" != success ) ]]', steps[-1]['run'])
         self.assertEqual(job['outputs']['blocking'], "${{ steps.verdict.outputs.blocking || 'false' }}")
         for step in steps[1:-1]:
             self.assertEqual(step.get('continue-on-error'), 'true', step.get('name') or step.get('uses'))

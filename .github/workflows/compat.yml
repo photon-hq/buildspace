@@ -285,10 +285,13 @@ jobs:
         if: env.READ == 'true'
         env:
           BLOCKING: ${{ steps.report.outputs.blocking }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          REPORT_OUTCOME: ${{ steps.report.outcome }}
         run: |
-          if [[ "$BLOCKING" == true ]]; then
+          # Only a required check's job fails, so a failed job blocks even when the report broke.
+          if [[ "$BLOCKING" == true || "$CHECK_RESULT" == failure ]]; then
             echo "::error::A required compatibility check failed; the pull request comment or the job summary says what to do."
-          elif [[ -z "$BLOCKING" && "$TARGET" == production ]]; then
+          elif [[ "$TARGET" == production && ( -z "$BLOCKING" || "$REPORT_OUTCOME" != success ) ]]; then
             echo "::error::The report did not finish, so this promotion is blocked; open the Report job's log."
           else
             echo "blocking=false" >> "$GITHUB_OUTPUT"

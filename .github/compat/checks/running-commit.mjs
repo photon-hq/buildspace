@@ -20,9 +20,12 @@ export default {
     for (const app of ctx.apps) {
       for (const environment of ctx.environments) {
         if (!ctx.deployments[environment]?.[app]) continue;
-        const { commits } = await ctx.runningCommits(environment, app);
+        const { commits, previousUnknown } = await ctx.runningCommits(environment, app);
+        const location = `application-manifest/${manifestPath(environment, app)}`;
+        // A rollout ArgoCD has not confirmed may still run a commit we could not read.
+        if (previousUnknown) inconclusive.push({ kind: "history-unavailable", app, environment, sha: commits[0], location });
         for (const sha of commits) {
-          const where = { app, environment, sha, location: `application-manifest/${manifestPath(environment, app)}` };
+          const where = { app, environment, sha, location };
           if (!(await ctx.hasCommit(sha))) inconclusive.push({ kind: "commit-unavailable", ...where });
           else if (!(await ctx.isAncestor(sha, ctx.commit))) {
             findings.push({ kind: "not-contained", key: `${environment}/${app}@${sha}`, ...where });
@@ -42,6 +45,10 @@ export default {
     "commit-unavailable": (finding) => ({
       problem: `${finding.environment} runs ${finding.app} at \`${short(finding.sha)}\`, which no branch of this repository holds`,
       action: "Push the branch that holds it, or correct deployment-ref.yaml in application-manifest",
+    }),
+    "history-unavailable": (finding) => ({
+      problem: `${finding.environment} may still run ${finding.app} at the commit declared before \`${short(finding.sha)}\`, but its history in application-manifest could not be read`,
+      action: "Run the check again; if it keeps failing, check that the Compat App can read application-manifest",
     }),
   },
 };

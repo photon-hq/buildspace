@@ -45,7 +45,8 @@ export async function previousRef(api, environment, service, deployment) {
  * runs its declared commit. Until ArgoCD confirms it (a rollout in progress, or
  * one that failed) the previous commit may still run, so both count.
  * `confirmation` is "confirmed", "unconfirmed", or "unknown" when the
- * Deployment or the previous commit could not be read.
+ * Deployment or the previous commit could not be read; `previousUnknown` marks
+ * the latter, where a commit that may still run is missing from `commits`.
  */
 export async function runningCommits(api, environment, service, deployment) {
   let confirmation;
@@ -56,6 +57,10 @@ export async function runningCommits(api, environment, service, deployment) {
   }
   if (confirmation === "confirmed") return { commits: [deployment.ref], confirmation };
   // An unreadable history leaves the previous commit unknown; the declared one is still checked.
-  const previous = await previousRef(api, environment, service, deployment).catch(() => { confirmation = "unknown"; });
-  return { commits: previous ? [deployment.ref, previous] : [deployment.ref], confirmation };
+  try {
+    const previous = await previousRef(api, environment, service, deployment);
+    return { commits: previous ? [deployment.ref, previous] : [deployment.ref], confirmation };
+  } catch {
+    return { commits: [deployment.ref], confirmation: "unknown", previousUnknown: true };
+  }
 }
