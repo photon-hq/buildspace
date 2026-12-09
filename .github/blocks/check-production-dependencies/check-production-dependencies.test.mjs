@@ -663,6 +663,17 @@ test("a peer token is local only when the lockfile links that package to its wor
   unlinked.lockfile.packages[`${kit}@1.0.0`] = {};
   unlinked.lockfile.snapshots[`${kit}@1.0.0`] = {};
   await assert.rejects(checkProductionDependencies(unlinked, metadata), /kit@packages\+kit: must be pinned/);
+  // A token is never a record's own identity, and a version-shaped token is
+  // a registry version even when a workspace directory carries that name.
+  for (const section of ["packages", "snapshots"]) {
+    const record = linkedPeerFixture();
+    record.lockfile[section][`${kit}@packages+kit`] = {};
+    await assert.rejects(checkProductionDependencies(record, metadata), /kit@packages\+kit: must be pinned/);
+  }
+  const versioned = linkedPeerFixture({ token: "1.0.0-staging.1", link: "link:1.0.0-staging.1" });
+  versioned.manifests["1.0.0-staging.1"] = versioned.manifests["packages/kit"];
+  delete versioned.manifests["packages/kit"];
+  await assert.rejects(checkProductionDependencies(versioned, metadata), /kit@1.0.0-staging.1: must be pinned/);
   // Another package's name cannot borrow the kit's token.
   const borrowed = linkedPeerFixture();
   borrowed.lockfile.snapshots[`public@1.0.0(${indirect}@packages+kit)`] = {};

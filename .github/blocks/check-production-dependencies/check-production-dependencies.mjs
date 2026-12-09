@@ -361,13 +361,16 @@ function inspectPnpmGraph({
   }
   // A peer token names the workspace package only when the lockfile also links
   // that package to its own workspace directory. Every link edge is audited
-  // below, so a link outside the workspace still fails on its own edge.
+  // below, so a link outside the workspace still fails on its own edge. A token
+  // that reads as a version is ambiguous with a registry peer and stays audited.
   const linkedPeers = new Set();
   for (const entry of Object.values(lockfile.snapshots ?? {})) {
     for (const field of ["dependencies", "optionalDependencies"]) {
-      for (const [name, value] of Object.entries(entry?.[field] ?? {}))
-        if (internal(name) && localLink(name, value, "."))
-          linkedPeers.add(`${name}@${peerLinkToken(localPackages.get(name))}`);
+      for (const [name, value] of Object.entries(entry?.[field] ?? {})) {
+        if (!internal(name) || !localLink(name, value, ".")) continue;
+        const token = peerLinkToken(localPackages.get(name));
+        if (semver.valid(token) === null) linkedPeers.add(`${name}@${token}`);
+      }
     }
   }
   for (const section of ["packages", "snapshots"]) {
@@ -377,7 +380,10 @@ function inspectPnpmGraph({
       // workspace: dependency; lockfile links are relative to the root.
       for (const match of key.matchAll(/(@photon-hq\/[^@()/\s]+)@([^()]+)/g)) {
         if (localLink(match[1], match[2], ".")) continue;
-        if (linkedPeers.has(`${match[1]}@${match[2]}`)) continue;
+        // Only a peer context may carry a token; a record's own identity is
+        // always a registry version.
+        if (key[match.index - 1] === "(" && linkedPeers.has(`${match[1]}@${match[2]}`))
+          continue;
         add(match[1], match[2]);
         if (!lockfile.packages?.[`${match[1]}@${match[2]}`])
           errors.add(
