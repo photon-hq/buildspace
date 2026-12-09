@@ -131,9 +131,11 @@ export function releaseChanges({ repository, prefix, paths = [], head, branch = 
   // includes, differs from that release, and a level check would count the
   // difference as a change. A pull request's run publishes nothing, and GitHub
   // may not have rebuilt its merge commit on the newest main yet.
-  if (from && !pending && !follows(git, from, head))
+  // The full ref, so no other ref of the same name stands in for the release.
+  const release = from && `refs/tags/${from}`;
+  if (from && !pending && !follows(git, release, head))
     throw new Error(`${head.slice(0, 12)} does not follow the latest release ${from}, so it cannot be released after it; release a newer commit of ${branch}`);
-  const commits = git("log", "--first-parent", "--format=%H%x00%s%x00%b%x1e", from ? `${from}..${head}` : head, "--", ...paths)
+  const commits = git("log", "--first-parent", "--format=%H%x00%s%x00%b%x1e", from ? `${release}..${head}` : head, "--", ...paths)
     .split("\x1e")
     .map((entry) => entry.replace(/^\n/, ""))
     .filter(Boolean)

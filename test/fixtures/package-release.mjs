@@ -73,7 +73,7 @@ const collectBoth = (overrides = {}) =>
 
 function world({ published = {}, tags = {}, releases = {}, latest = {}, staging = {}, parking = {}, environment = ["octocat"], attested = true, contents = {}, history = [], runs = [] } = {}) {
   const calls = [];
-  const state = { published, tags, releases, parking };
+  const state = { published, tags, releases, parking, history };
   const http404 = (message = "gh: Not Found (HTTP 404)") => Object.assign(new Error(message), { stderr: message });
   const run = (command, args) => {
     calls.push([command, ...args]);
@@ -123,7 +123,7 @@ function world({ published = {}, tags = {}, releases = {}, latest = {}, staging 
       // `history` lists main's commits, oldest first.
       const compared = /\/compare\/([a-f0-9]{40})\.\.\.([a-f0-9]{40})$/.exec(path);
       if (compared) {
-        const [base, head] = [history.indexOf(compared[1]), history.indexOf(compared[2])];
+        const [base, head] = [state.history.indexOf(compared[1]), state.history.indexOf(compared[2])];
         const status = base < 0 || head < 0 ? "diverged" : base < head ? "ahead" : base > head ? "behind" : "identical";
         return JSON.stringify({ status });
       }

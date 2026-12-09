@@ -219,7 +219,7 @@ test("a version the registry never serves stops publication before any tag or re
 test("a public build is promoted on npmjs, and only there", async () => {
   packPublic();
   const manifest = await collectBoth(PUBLIC);
-  const fake = world({ latest: { "@photon-ai/otel": "3.8.2" }, tags: { "v3.8.2": "c".repeat(40) } });
+  const fake = world({ latest: { "@photon-ai/otel": "3.8.2" }, tags: { "v3.8.2": "c".repeat(40) }, history: ["c".repeat(40), SHA] });
   await publishWith(fake, PUBLIC);
   fake.calls.length = 0;
   const { manifest: resolved, changes } = await resolveWith(fake, { ...PUBLIC, version: PUBLIC_STAGING });
