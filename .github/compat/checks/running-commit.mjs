@@ -1,6 +1,8 @@
 // The framework's sample check (ENG-5019): every commit an environment runs of
 // this repository's apps must be in the checked commit. One that is not is
 // usually a hotfix that never reached main, and releasing this commit drops it.
+// It stays a hint: a rollback to the previous Freight never contains the commit
+// it removes. A real compatibility check is what becomes required.
 import { manifestPath } from "../running.mjs";
 
 const short = (sha) => sha.slice(0, 7);

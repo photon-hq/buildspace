@@ -38,6 +38,12 @@ export const FRAMEWORK_GUIDANCE = {
     problem: `Cannot read application-manifest: ${finding.message}`,
     action: "Re-run; if it fails again, check that the COMPAT_APP_CLIENT_ID variable and COMPAT_APP_PRIVATE_KEY secret are visible to this repository",
   }),
+  "app-unknown": (finding) => ({
+    problem: finding.owner
+      ? `${finding.app} runs in ${finding.environment} from ${finding.owner}, not from this repository`
+      : `${finding.environment} runs no service named ${finding.app}`,
+    action: "Check the app the release preflight passes: the service's directory under clusters/<environment>/ in application-manifest",
+  }),
   "plan-failed": () => ({
     problem: "The plan job left no result, so no check ran",
     action: "Open the Plan job's log; check that the COMPAT_APP_CLIENT_ID variable and COMPAT_APP_PRIVATE_KEY secret are visible to this repository",
@@ -68,6 +74,11 @@ export async function plan({ api, git, repository, target, commit, head = commit
   const own = new Set();
   for (const services of Object.values(context.deployments))
     for (const [name, deployment] of Object.entries(services)) if (deployment.repository === repository) own.add(name);
+  // A promotion of a named app must find it; checking none of it is not a pass.
+  if (app && context.deployments[target]?.[app]?.repository !== repository) {
+    context.problems.push({ kind: "app-unknown", app, environment: target, owner: context.deployments[target]?.[app]?.repository });
+    return context;
+  }
   const ids = checks.map((check) => check.id);
   const configAt = async (sha) => sha ? git("show", `${sha}:${CONFIG_PATH}`).catch(() => "") : "";
   try {
@@ -84,7 +95,7 @@ export async function plan({ api, git, repository, target, commit, head = commit
     // The base's config was invalid: every exemption is new.
   }
   for (const exemption of context.config.exemptions) if (base && !before.has(exemptionId(exemption))) exemption.added = true;
-  context.apps = [...own].filter((name) => !app || name === app).sort();
+  context.apps = app ? [app] : [...own].sort();
   const paths = (await git("ls-tree", "-r", "--name-only", "-z", commit)).split("\0").filter(Boolean);
   for (const check of checks) {
     const entry = { id: check.id, title: check.title, required: check.mode === "required" };

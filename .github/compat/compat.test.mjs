@@ -12,7 +12,7 @@ import {
   annotations, checkContext, collect, isBlocking, MARKER, plan, publishComment, renderComment, runCheck,
 } from "./compat.mjs";
 import { exempts, parseConfig } from "./config.mjs";
-import { ARGO, deployedDigestsMatch, runningCommits } from "./running.mjs";
+import { ARGO, deployedDigestsMatch, HISTORY, runningCommits } from "./running.mjs";
 
 const MANIFEST = "repos/photon-hq/application-manifest";
 const REPO = "photon-hq/svc";
@@ -66,7 +66,7 @@ async function fixture(t) {
     [`repos/${REPO}/deployments/1/statuses?per_page=100`]: [{ creator: { login: ARGO }, state: "success", description: `Deployed ecr/x@sha256:${digest(1)}` }],
     // Staging: B is rolling out; A ran before it.
     [`repos/${REPO}/deployments?sha=${B}&environment=staging%2Fsvc&per_page=100`]: [],
-    [`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-staging-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=2`]: [{ sha: "m2" }, { sha: "m1" }],
+    [`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-staging-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`]: [{ sha: "m2" }, { sha: "m1" }],
     [`${MANIFEST}/contents/clusters/photon-staging-usw2/svc/deployment-ref.yaml?ref=m1`]: ref(REPO, A, 3),
   };
   return { dir, git, table, A, B, H, P };
@@ -97,7 +97,7 @@ test("a confirmed deployment runs its commit; until then the previous one counts
   const unreadable = fakeApi({ ...f.table, [`repos/${REPO}/deployments?sha=${f.H}&environment=production%2Fsvc&per_page=100`]: new Error("HTTP 403") });
   assert.equal((await runningCommits(unreadable, "production", "svc", { repository: REPO, ref: f.H, digests: [digest(1)] })).confirmation, "unknown");
   // Unreadable history: the declared commit is still checked.
-  const noHistory = fakeApi({ ...f.table, [`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-staging-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=2`]: new Error("HTTP 502") });
+  const noHistory = fakeApi({ ...f.table, [`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-staging-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`]: new Error("HTTP 502") });
   assert.deepEqual(await runningCommits(noHistory, "staging", "svc", { repository: REPO, ref: f.B, digests: [digest(2)] }),
     { commits: [f.B], confirmation: "unknown", previousUnknown: true });
 });
@@ -107,7 +107,7 @@ test("an unreadable history during a rollout is undecided, and blocks a promotio
   // Production declares B; ArgoCD has not confirmed it, and the history fails.
   const table = { ...f.table, [`${MANIFEST}/contents/clusters/photon-production/svc/deployment-ref.yaml?ref=main`]: ref(REPO, f.B, 1) };
   table[`repos/${REPO}/deployments?sha=${f.B}&environment=production%2Fsvc&per_page=100`] = [];
-  table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production%2Fsvc%2Fdeployment-ref.yaml&per_page=2`] = new Error("HTTP 502");
+  table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`] = new Error("HTTP 502");
   const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main" });
   const result = await runCheck({ ...runningCommit, mode: "required" }, context, { api: fakeApi(table), git: f.git });
   assert.deepEqual([result.status, result.blocking], ["inconclusive", true]);
@@ -117,6 +117,33 @@ test("an unreadable history during a rollout is undecided, and blocks a promotio
   const blanket = { ...context.config, exemptions: [{ check: "running-commit", reason: "Known" }] };
   const exempted = await runCheck({ ...runningCommit, mode: "required" }, { ...context, config: blanket }, { api: fakeApi(table), git: f.git });
   assert.deepEqual([exempted.status, exempted.blocking, exempted.exempted], ["inconclusive", true, []]);
+});
+
+test("until a deployment is confirmed, every commit declared since the last confirmed one counts", async () => {
+  const [X1, X2, X3, X0] = ["1", "2", "3", "0"].map((n) => n.repeat(40));
+  const path = "clusters/photon-production/svc/deployment-ref.yaml";
+  const history = `${MANIFEST}/commits?sha=main&path=${encodeURIComponent(path)}&per_page=${HISTORY}`;
+  // X1 was confirmed, then X2 and X3 were declared and neither confirmed.
+  const table = {
+    [history]: [{ sha: "m3" }, { sha: "m2" }, { sha: "m1" }, { sha: "m0" }],
+    [`${MANIFEST}/contents/${path}?ref=m2`]: ref(REPO, X2, 2),
+    [`${MANIFEST}/contents/${path}?ref=m1`]: ref(REPO, X1, 1),
+    [`${MANIFEST}/contents/${path}?ref=m0`]: ref(REPO, X0, 4),
+    [`repos/${REPO}/deployments?sha=${X1}&environment=production%2Fsvc&per_page=100`]: [{ id: 1, creator: { login: ARGO } }],
+    [`repos/${REPO}/deployments/1/statuses?per_page=100`]: [{ creator: { login: ARGO }, state: "success", description: `Deployed ecr/x@sha256:${digest(1)}` }],
+  };
+  const api = fakeApi(table);
+  assert.deepEqual(await runningCommits(api, "production", "svc", { repository: REPO, ref: X3, digests: [digest(3)] }),
+    { commits: [X3, X2, X1], confirmation: "unconfirmed" });
+  assert.ok(!api.calls.some((call) => call.endsWith("ref=m0")), "stops at the confirmed deployment");
+  // No confirmed deployment in the last HISTORY changes: an older commit may still run.
+  const long = { ...table, [history]: Array.from({ length: HISTORY }, () => ({ sha: "m2" })) };
+  assert.deepEqual(await runningCommits(fakeApi(long), "production", "svc", { repository: REPO, ref: X3, digests: [digest(3)] }),
+    { commits: [X3, X2], confirmation: "unknown", previousUnknown: true });
+  // An earlier deployment from another repository is not ours to read.
+  const moved = { ...table, [`${MANIFEST}/contents/${path}?ref=m2`]: ref("photon-hq/old", X2, 2) };
+  assert.deepEqual(await runningCommits(fakeApi(moved), "production", "svc", { repository: REPO, ref: X3, digests: [digest(3)] }),
+    { commits: [X3], confirmation: "unknown", previousUnknown: true });
 });
 
 test("the config is optional, and a wrong field is named", () => {
@@ -168,8 +195,17 @@ test("the plan finds the repository's apps and the checks that apply", async (t)
   // A repository no service deploys from skips the check.
   const library = await planFor(f, { repository: "photon-hq/library" });
   assert.deepEqual([library.checks, library.skipped.map((check) => check.id)], [[], ["running-commit"]]);
-  // release-preflight checks one app.
-  assert.deepEqual((await planFor(f, { app: "ghost" })).apps, []);
+  // release-preflight checks one app, and says so when the target does not run it from this repository.
+  assert.deepEqual((await planFor(f, { app: "svc", target: "production" })).apps, ["svc"]);
+  for (const [app, owner, message] of [["ghost", undefined, /production runs no service named ghost/], ["other", "photon-hq/other", /other runs in production from photon-hq\/other/]]) {
+    const context = await planFor(f, { app, target: "production" });
+    assert.deepEqual([context.apps, context.checks, context.problems], [[], [], [{ kind: "app-unknown", app, environment: "production", owner }]]);
+    const record = collect(context, [], { target: "production" });
+    assert.match(record.problems[0].problem, message);
+    assert.match(renderComment(record), /Check the app the release preflight passes/);
+    // Blocks once a check is required, like any problem on a promotion.
+    assert.equal(collect(context, [], { target: "production", checks: [{ mode: "required" }] }).blocking, true);
+  }
 });
 
 test("the plan turns an unreadable manifest or a wrong config into a problem, never a throw", async (t) => {
@@ -224,7 +260,7 @@ test("a promotion looks at production alone, and a commit the clone lacks is und
   const missing = "e".repeat(40);
   const table = { ...f.table, [`${MANIFEST}/contents/clusters/photon-production/svc/deployment-ref.yaml?ref=main`]: ref(REPO, missing, 1) };
   table[`repos/${REPO}/deployments?sha=${missing}&environment=production%2Fsvc&per_page=100`] = [];
-  table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production%2Fsvc%2Fdeployment-ref.yaml&per_page=2`] = [{ sha: "m1" }];
+  table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`] = [{ sha: "m1" }];
   const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main" });
   const result = await runCheck(runningCommit, context, { api: fakeApi(table), git: f.git });
   assert.equal(result.status, "inconclusive");

@@ -31,36 +31,40 @@ export async function confirmed(api, environment, service, deployment) {
   return false;
 }
 
-/** The commit deployment-ref.yaml declared before its latest change, if it came from the same repository. */
-export async function previousRef(api, environment, service, deployment) {
-  const path = manifestPath(environment, service);
-  const commits = (await api(`repos/${MANIFEST}/commits?sha=main&path=${encodeURIComponent(path)}&per_page=2`)) ?? [];
-  if (commits.length < 2) return undefined;
-  const before = parseDeploymentRef(await api(`repos/${MANIFEST}/contents/${path}?ref=${commits[1].sha}`, "application/vnd.github.raw+json"));
-  return before?.repository === deployment.repository && before.ref !== deployment.ref ? before.ref : undefined;
-}
+/** How many changes of deployment-ref.yaml to look back for a confirmed deployment. */
+export const HISTORY = 20;
 
 /**
- * The commits a service runs: { commits, confirmation }. A confirmed deployment
- * runs its declared commit. Until ArgoCD confirms it (a rollout in progress, or
- * one that failed) the previous commit may still run, so both count.
- * `confirmation` is "confirmed", "unconfirmed", or "unknown" when the
- * Deployment or the previous commit could not be read; `previousUnknown` marks
- * the latter, where a commit that may still run is missing from `commits`.
+ * The commits a service may run: { commits, confirmation, previousUnknown? }.
+ * A confirmed deployment runs its declared commit. Until ArgoCD confirms it,
+ * every commit declared since the last confirmed deployment may still run, that
+ * one included: A confirmed, then B and C declared, may run C, B or A.
+ * `confirmation` is the declared commit's: "confirmed", "unconfirmed", or
+ * "unknown" when its Deployment or the history could not be read.
+ * `previousUnknown` means a commit that may still run is missing from
+ * `commits`: the history was unreadable, its last HISTORY changes held no
+ * confirmed deployment, or an earlier one came from another repository.
  */
 export async function runningCommits(api, environment, service, deployment) {
-  let confirmation;
+  // An unreadable Deployment counts as unconfirmed: it can only add commits.
+  const isConfirmed = (entry) => confirmed(api, environment, service, entry).catch(() => undefined);
+  const latest = await isConfirmed(deployment);
+  if (latest) return { commits: [deployment.ref], confirmation: "confirmed" };
+  const confirmation = latest === false ? "unconfirmed" : "unknown";
+  const commits = [deployment.ref];
+  const unknown = { commits, confirmation: "unknown", previousUnknown: true };
+  const path = manifestPath(environment, service);
   try {
-    confirmation = (await confirmed(api, environment, service, deployment)) ? "confirmed" : "unconfirmed";
+    const history = (await api(`repos/${MANIFEST}/commits?sha=main&path=${encodeURIComponent(path)}&per_page=${HISTORY}`)) ?? [];
+    for (const { sha } of history.slice(1)) {
+      const before = parseDeploymentRef(await api(`repos/${MANIFEST}/contents/${path}?ref=${sha}`, "application/vnd.github.raw+json"));
+      if (before?.repository !== deployment.repository) return unknown;
+      if (!commits.includes(before.ref)) commits.push(before.ref);
+      if (await isConfirmed(before)) return { commits, confirmation };
+    }
+    // The whole history was read: nothing ran before its first deployment.
+    return history.length < HISTORY ? { commits, confirmation } : unknown;
   } catch {
-    confirmation = "unknown";
-  }
-  if (confirmation === "confirmed") return { commits: [deployment.ref], confirmation };
-  // An unreadable history leaves the previous commit unknown; the declared one is still checked.
-  try {
-    const previous = await previousRef(api, environment, service, deployment);
-    return { commits: previous ? [deployment.ref, previous] : [deployment.ref], confirmation };
-  } catch {
-    return { commits: [deployment.ref], confirmation: "unknown", previousUnknown: true };
+    return unknown;
   }
 }

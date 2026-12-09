@@ -879,7 +879,10 @@ An organization ruleset requires it on pull requests. A repository's
 - The running commit of a service is the `ref` in application-manifest's
   `deployment-ref.yaml`, confirmed by the GitHub Deployment `<environment>/<service>`
   that `argocd-photon[bot]` marks successful with the declared images. Until that
-  confirmation, the previous `ref` may still run, so both count.
+  confirmation, every `ref` declared since the last confirmed one may still run,
+  so all of them count; one that cannot be found leaves the check undecided.
+- A promotion with `app` checks that app, and reports it when the target
+  environment does not run it from this repository.
 - A check is a hint until its `mode` is `required`. A hint reports and never
   fails the workflow. A required check fails on a finding, and when its job
   breaks before deciding. An undecided result (unreadable source, unresolved
