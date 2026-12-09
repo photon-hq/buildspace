@@ -6,7 +6,7 @@ import { parse as parseToml } from "smol-toml";
 import {
   cached, DEPENDENCY_FIELDS, dependencyTarget, exec, MANIFEST, matchesPackage, notFound, readCrate,
   readManifest, readTarballManifest, registryMetadata, releaseNames, sha256,
-  STABLE, verifyManifest,
+  STABLE, stagingVersion, verifyManifest,
 } from "./package-artifacts.mjs";
 import { changesSince, tagCommit } from "./package-publish.mjs";
 import { releaseLevel } from "./release-version.mjs";
@@ -234,16 +234,25 @@ export function stagedBuild({ repository, names, sourceSha, run = exec }) {
   throw new Error(`${build.tag} is more than 1000 stage runs old; promote it by its staging version`);
 }
 
-/** The newest staging prerelease of this package line, as its staging version. */
+/**
+ * The newest staging prerelease of this package line, as its staging version:
+ * the highest `(runId, attempt)` across non-draft prereleases whose tag names
+ * a valid `STABLE` + `-staging.<run>.<attempt>` version under `names.tagPrefix`.
+ */
 export function latestStagingBuild({ repository, names, run = exec }) {
+  let newest;
   for (let page = 1; ; page++) {
     const releases = JSON.parse(run("gh", ["api", `repos/${repository}/releases?per_page=100&page=${page}`]));
     for (const release of releases) {
       if (!release.prerelease || release.draft || !release.tag_name?.startsWith(names.tagPrefix)) continue;
       const version = release.tag_name.slice(names.tagPrefix.length);
-      if (/-staging\.(\d+)\.(\d+)$/.test(version) && semver.valid(version)) return version;
+      const match = /^(.*)-staging\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(version);
+      if (!match || !STABLE.test(match[1])) continue;
+      const candidate = { version, runId: Number(match[2]), attempt: Number(match[3]) };
+      if (!newest || candidate.runId > newest.runId || (candidate.runId === newest.runId && candidate.attempt > newest.attempt))
+        newest = candidate;
     }
-    if (releases.length < 100) return undefined;
+    if (releases.length < 100) return newest?.version;
   }
 }
 
@@ -311,7 +320,7 @@ export async function resolveCandidate({
   }
   const manifest = await readManifest(output);
   const primary = manifest.packages.find(({ name }) => name === names.primary);
-  if (manifest.stagingTag !== tag || !primary || `${primary.production.version}${manifest.suffix}` !== version)
+  if (manifest.stagingTag !== tag || !primary?.production || stagingVersion(manifest) !== version)
     throw new Error(`The manifest attached to ${tag} does not describe ${names.primary}@${version}`);
   if (tagCommit(run, repository, tag) !== manifest.sourceSha)
     throw new Error(`${tag} no longer names the commit it was built from`);

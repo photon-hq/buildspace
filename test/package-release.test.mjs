@@ -303,21 +303,29 @@ test("promotion resolves the current staging build and verifies each candidate's
   ]);
 });
 
-test("blank staging-version resolves the newest staging prerelease for this package line, ignoring drafts, stable releases and other prefixes", async () => {
+test("blank staging-version resolves the highest (runId, attempt) staging prerelease, ignoring drafts, stable releases, other prefixes and invalid versions", async () => {
   const { manifest, fake } = await stagedWorld({
     world: {
       releases: {
-        "adapter-staging-1.1.0-staging.800.1": { prerelease: true, assets: [] },
+        // Older run with a higher semver (e.g. a breaking change later reverted on main).
+        "adapter-staging-2.0.0-staging.850.1": { prerelease: true, assets: [] },
       },
     },
   });
-  // Later releases that are not staging prereleases of this package line are skipped.
+  // Later releases in /releases order: an older retried run, non-matching releases, and non-STABLE prefixes.
+  fake.state.releases["adapter-staging-1.1.0-staging.800.2"] = { prerelease: true, assets: [] };
   fake.state.releases["other-staging-2.0.0-staging.950.1"] = { prerelease: true, assets: [] };
   fake.state.releases["v1.1.0"] = { prerelease: false, assets: [] };
   fake.state.releases["adapter-staging-1.3.0-staging.960.1"] = { prerelease: true, draft: true, assets: [] };
+  fake.state.releases["adapter-staging-v1.2.0-staging.970.1"] = { prerelease: true, assets: [] };
+  fake.state.releases["adapter-staging-1.0.0-rc.1-staging.980.1"] = { prerelease: true, assets: [] };
+  fake.state.releases["adapter-staging-1.2.0-staging.0990.1"] = { prerelease: true, assets: [] };
   fake.state.releases["adapter-staging-not-semver"] = { prerelease: true, assets: [] };
   const { manifest: resolved } = await resolveWith(fake);
   assert.deepEqual(resolved, manifest);
+  // A higher attempt of the same run wins over an earlier attempt.
+  fake.state.releases["adapter-staging-1.2.0-staging.900.2"] = { prerelease: true, assets: [], files: [] };
+  await assert.rejects(resolveWith(fake), /adapter-staging-1\.2\.0-staging\.900\.2 has no promotion candidates/);
   await assert.rejects(resolveWith(world()), /@photon-hq\/adapter has no staging build/);
 });
 
