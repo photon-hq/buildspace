@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import semver from "semver";
 import {
   cached, collect, GITHUB_PACKAGES, registryMetadata, releasedAsPacked, releaseNames, reportedPackages, stagingVersion,
-  stampSource,
+  stampSource, writeInArchive,
 } from "./package-artifacts.mjs";
 import { crateVersionFindings, releasedCrates, resolveCandidate } from "./package-promotion.mjs";
 import { crateTable, packageTable, publish, pullRequestMoved, releaseNotes, upsertComment, waitForCi } from "./package-publish.mjs";
@@ -20,6 +20,7 @@ export {
   readTarballManifest,
   readArchive,
   replaceInArchive,
+  writeInArchive,
   releasedAsPacked,
   reportedPackages,
   stampSource,
@@ -69,6 +70,17 @@ async function outputs(values) {
     );
 }
 
+/** What the checkout's packages use of other services' APIs. Without it a release goes on, its packages listing nothing. */
+async function usageLists(checkout) {
+  try {
+    const { packageManifests } = await import("../compat/proto-usage/proto-usage.mjs");
+    return packageManifests(checkout);
+  } catch (error) {
+    console.log(`::warning::These packages are published without their usage lists (dist/proto-usage.json): ${error.message}`);
+    return new Map();
+  }
+}
+
 async function main() {
   const { positionals, values } = parseArgs({
     allowPositionals: true,
@@ -90,6 +102,7 @@ async function main() {
       "package-selection": { type: "string", default: "" },
       paths: { type: "string", default: "" },
       production: { type: "string" },
+      "proto-usage": { type: "string" },
       "signer-workflow": { type: "string" },
       suffix: { type: "string" },
       "tag-prefix": { type: "string", default: "" },
@@ -158,7 +171,8 @@ async function main() {
       });
       for (const name of kept)
         console.log(`::notice::${name} is released with exactly these files; it is left as packed so it still matches its release`);
-      await stampSource({ directory: resolve(values.production), gitHead: values["git-head"], repository, kept, log: console.log });
+      const usage = values["proto-usage"] ? await usageLists(resolve(values["proto-usage"])) : new Map();
+      await stampSource({ directory: resolve(values.production), gitHead: values["git-head"], repository, kept, usage, log: console.log });
       return;
     }
     case "comment": {

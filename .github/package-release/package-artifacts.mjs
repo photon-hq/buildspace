@@ -170,14 +170,44 @@ export function replaceInArchive(gzipped, path, contents) {
   const [{ type, offset, next, header, sized }] = matches;
   if (!isRegular(type)) throw new Error(`${path} is not a regular file`);
   if (sized) throw new Error(`${path} has its size in an extended header, which is not supported`);
-  const replaced = Buffer.from(header);
-  replaced.write(`${contents.length.toString(8).padStart(11, "0")}\0`, 124, 12, "latin1");
-  replaced.fill(" ", 148, 156);
-  const checksum = replaced.reduce((sum, byte) => sum + byte, 0);
-  replaced.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "latin1");
-  const padded = Buffer.alloc(Math.ceil(contents.length / 512) * 512);
-  contents.copy(padded);
-  return gzipSync(Buffer.concat([archive.subarray(0, offset), replaced, padded, archive.subarray(next)]));
+  return gzipSync(Buffer.concat([archive.subarray(0, offset), sizedHeader(header, contents.length), padded(contents), archive.subarray(next)]));
+}
+
+/**
+ * Adds a file to a packed package, or replaces the one there. A new entry
+ * takes its mode, owner and time from package/package.json, so packing
+ * twice still gives the same bytes.
+ */
+export function writeInArchive(gzipped, path, contents) {
+  const archive = gunzipSync(gzipped);
+  const entries = [...tarEntries(archive)];
+  if (entries.some(({ name }) => name === path)) return replaceInArchive(gzipped, path, contents);
+  if (Buffer.byteLength(path) > 100) throw new Error(`${path} is too long to add`);
+  const template = entries.find(({ name }) => name === "package/package.json");
+  if (!template) throw new Error("The archive has no package/package.json");
+  const header = Buffer.from(template.header);
+  header.fill(0, 0, 100);
+  header.write(path, 0, 100, "utf8");
+  if (header.subarray(257, 263).toString("latin1") === "ustar\0") header.fill(0, 345, 500);
+  header.write("0", 156, 1, "latin1");
+  const end = entries.at(-1).next;
+  return gzipSync(Buffer.concat([archive.subarray(0, end), sizedHeader(header, contents.length), padded(contents), Buffer.alloc(1024)]));
+}
+
+/** A tar header for `size` bytes of contents, its checksum recomputed. */
+function sizedHeader(header, size) {
+  const sized = Buffer.from(header);
+  sized.write(`${size.toString(8).padStart(11, "0")}\0`, 124, 12, "latin1");
+  sized.fill(" ", 148, 156);
+  const checksum = sized.reduce((sum, byte) => sum + byte, 0);
+  sized.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "latin1");
+  return sized;
+}
+
+function padded(contents) {
+  const blocks = Buffer.alloc(Math.ceil(contents.length / 512) * 512);
+  contents.copy(blocks);
+  return blocks;
 }
 
 /** The owner/name of a GitHub repository URL, lowercased, or undefined for anything else. */
@@ -208,9 +238,11 @@ export async function releasedAsPacked({ bump, directory, lookup }) {
  * and its source commit, as npm records them: `repository` and `gitHead`. A
  * `directory` the package declares for this repository is kept; a repository
  * that names another source is replaced, with a warning. Packages named in
- * `kept` are left as packed.
+ * `kept` are left as packed. A package in `usage` (name → usage list) also
+ * gets its list of other services' APIs at dist/proto-usage.json, where a
+ * consumer's compat check reads it.
  */
-export async function stampSource({ directory, gitHead, repository, kept = new Set(), log = () => {} }) {
+export async function stampSource({ directory, gitHead, repository, kept = new Set(), usage = new Map(), log = () => {} }) {
   if (!SHA.test(gitHead)) throw new Error("An exact source commit is required");
   const url = `git+https://github.com/${repository}.git`;
   for (const file of (await readdir(directory)).filter((name) => name.endsWith(".tgz")).sort()) {
@@ -224,7 +256,13 @@ export async function stampSource({ directory, gitHead, repository, kept = new S
     manifest.repository = { type: "git", url, ...(ours && declared.directory && { directory: declared.directory }) };
     manifest.gitHead = gitHead;
     const contents = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
-    await writeFile(path, replaceInArchive(await readFile(path), "package/package.json", contents));
+    let packed = replaceInArchive(await readFile(path), "package/package.json", contents);
+    const uses = usage.get(manifest.name);
+    if (uses) {
+      const list = Buffer.from(`${JSON.stringify({ ...uses, package: `${manifest.name}@${manifest.version}` })}\n`);
+      packed = writeInArchive(packed, "package/dist/proto-usage.json", list);
+    }
+    await writeFile(path, packed);
   }
 }
 

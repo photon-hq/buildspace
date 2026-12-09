@@ -17,6 +17,7 @@ import {
   requireReviewers,
   stampSource,
   upsertComment,
+  writeInArchive,
 } from "../.github/package-release/package-release.mjs";
 
 const REPOSITORY = "photon-hq/adapter";
@@ -72,6 +73,32 @@ test("stamping the same pack twice gives the same bytes", async () => {
   await stampSource({ directory: join(root, "one"), gitHead: HEAD, repository: REPOSITORY });
   await stampSource({ directory: join(root, "two"), gitHead: HEAD, repository: REPOSITORY });
   assert.deepEqual(readFileSync(first), readFileSync(join(root, "two", "adapter.tgz")));
+});
+
+test("stamping adds the usage list of a package that has one, and tar still reads the pack", async (t) => {
+  const list = { format: 1, tool: "proto-usage/1", package: "@photon-hq/adapter@0.0.0", entries: [], nodes: {} };
+  for (const format of ["gnu", "posix"])
+    await t.test(format, async () => {
+      const directory = mkdtempSync(join(root, "pack-"));
+      const file = pack(directory, { name: "@photon-hq/adapter", version: "1.2.0" }, { format });
+      const other = pack(directory, { name: "@photon-hq/other", version: "1.0.0" }, { format });
+      const before = readArchive(other);
+      await stampSource({ directory, gitHead: HEAD, repository: REPOSITORY, usage: new Map([["@photon-hq/adapter", list]]) });
+      const files = readArchive(file);
+      assert.deepEqual(JSON.parse(files.get("package/dist/proto-usage.json")), { ...list, package: "@photon-hq/adapter@1.2.0" });
+      assert.deepEqual(execFileSync("tar", ["-tzf", file], { encoding: "utf8" }).split("\n").filter((name) => name && !name.endsWith("/")).sort(),
+        ["package/dist/proto-usage.json", "package/index.js", "package/package.json"]);
+      assert.equal(execFileSync("tar", ["-xzOf", file, "package/dist/proto-usage.json"], { encoding: "utf8" }), files.get("package/dist/proto-usage.json").toString());
+      assert.deepEqual([...readArchive(other).keys()], [...before.keys()]);
+    });
+});
+
+test("writing a file the pack already holds replaces it", () => {
+  const file = pack(join(root, "pack"), { name: "@photon-hq/adapter", version: "1.2.0" }, { extra: { "package/dist/proto-usage.json": "{}" } });
+  const written = writeInArchive(readFileSync(file), "package/dist/proto-usage.json", Buffer.from("[]"));
+  writeFileSync(file, written);
+  assert.equal(readArchive(file).get("package/dist/proto-usage.json").toString(), "[]");
+  assert.equal(readArchive(file).size, 3);
 });
 
 test("stamping keeps a directory declared for this repository and replaces another repository", async (t) => {

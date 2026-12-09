@@ -121,6 +121,7 @@ jobs:
           git -C "$RUNNER_TEMP/buildspace" fetch -q --depth 1 "https://github.com/$WORKFLOW_REPOSITORY" "$WORKFLOW_SHA"
           git -C "$RUNNER_TEMP/buildspace" checkout -q FETCH_HEAD
           npm ci --prefix "$RUNNER_TEMP/buildspace/.github/package-release" --ignore-scripts --no-audit --no-fund
+          npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/proto-usage" --ignore-scripts --no-audit --no-fund
           echo "RELEASE_TOOLS=$RUNNER_TEMP/buildspace/.github/package-release" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -272,7 +273,10 @@ jobs:
       # neither. The commit is the newest to touch paths, so a build whose
       # paths did not change packs the same bytes as the build released before.
       # A package whose packed files already are its release, such as one
-      # released before this, is left as packed.
+      # released before this, is left as packed. Each package also gets
+      # dist/proto-usage.json, the other services' APIs it uses (empty when
+      # none), which a consumer's compat check merges; if the analysis fails
+      # it is left out, with a warning.
       - name: Record the source commit and repository in every package
         if: inputs.registry != 'https://registry.npmjs.org'
         env:
@@ -280,7 +284,7 @@ jobs:
           BUMP: ${{ steps.level.outputs.bump }}
         run: |
           node "$RELEASE_TOOLS/package-release.mjs" stamp --git-head "$SOURCE_COMMIT" --bump "$BUMP" \
-            --production "$RUNNER_TEMP/pack/production"
+            --production "$RUNNER_TEMP/pack/production" --proto-usage "$GITHUB_WORKSPACE"
       - name: Collect
         id: collect
         env:
