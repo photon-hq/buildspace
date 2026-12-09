@@ -16,6 +16,26 @@ const FIELDS = [
   "peerDependencies",
 ];
 const internal = (name) => name.startsWith(INTERNAL_PREFIX);
+// pnpm names a peer resolved to a link: target in a snapshot key by a
+// filename-safe token of the link path, not by "link:<path>": leading dots are
+// dropped and each run of reserved characters, "/" included, becomes one "+"
+// ("packages/kit" is "packages+kit"). This mirrors pnpm's
+// link_path_to_peer_version. The token is lossy: "../packages/kit" encodes the
+// same way, so a token alone never proves a link stays inside the workspace.
+export const peerLinkToken = (path) => {
+  let token = "";
+  let plus = true;
+  for (const character of path.replace(/^\.+/, "")) {
+    if (!/[\p{Cc}"*+/:<>?\\|]/u.test(character)) {
+      token += character;
+      plus = false;
+    } else if (!plus) {
+      token += "+";
+      plus = true;
+    }
+  }
+  return token.replace(/[+.]+$/, "") || (path ? "+" : "");
+};
 const baseVersion = (version) => String(version ?? "").split("(")[0];
 const exactStable = (version) => {
   const parsed = typeof version === "string" ? semver.parse(version) : null;
@@ -339,6 +359,20 @@ function inspectPnpmGraph({
       }
     }
   }
+  // A peer token names the workspace package only when the lockfile also links
+  // that package to its own workspace directory. Every link edge is audited
+  // below, so a link outside the workspace still fails on its own edge. A token
+  // that reads as a version is ambiguous with a registry peer and stays audited.
+  const linkedPeers = new Set();
+  for (const entry of Object.values(lockfile.snapshots ?? {})) {
+    for (const field of ["dependencies", "optionalDependencies"]) {
+      for (const [name, value] of Object.entries(entry?.[field] ?? {})) {
+        if (!internal(name) || !localLink(name, value, ".")) continue;
+        const token = peerLinkToken(localPackages.get(name));
+        if (semver.valid(token) === null) linkedPeers.add(`${name}@${token}`);
+      }
+    }
+  }
   for (const section of ["packages", "snapshots"]) {
     for (const [key, entry] of Object.entries(lockfile[section] ?? {})) {
       // Include peer contexts, including internal peers of third-party packages.
@@ -346,6 +380,10 @@ function inspectPnpmGraph({
       // workspace: dependency; lockfile links are relative to the root.
       for (const match of key.matchAll(/(@photon-hq\/[^@()/\s]+)@([^()]+)/g)) {
         if (localLink(match[1], match[2], ".")) continue;
+        // Only a peer context may carry a token; a record's own identity is
+        // always a registry version.
+        if (key[match.index - 1] === "(" && linkedPeers.has(`${match[1]}@${match[2]}`))
+          continue;
         add(match[1], match[2]);
         if (!lockfile.packages?.[`${match[1]}@${match[2]}`])
           errors.add(

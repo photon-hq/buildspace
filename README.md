@@ -882,7 +882,10 @@ jobs:
   instead be a range without a prerelease bound, such as `>=0.25.0`, which the
   version its lockfile installs must satisfy; that version is audited like any
   other pin. Valid local `workspace:` links are source in the same commit;
-  their package dependencies are still audited.
+  their package dependencies are still audited. So is a registry package's
+  peer that pnpm resolved to a workspace package, which the lockfile names by
+  an encoded path such as `packages+kit`: it counts as local only when the
+  lockfile also links that package to its own directory inside the workspace.
 - **Cargo:** internal crates are the ones fetched from the owner's GitHub
   repositories, and their release is a `vX.Y.Z` tag (see
   [Package Stage and Promote](#package-stage-and-promote)). Every such crate in
