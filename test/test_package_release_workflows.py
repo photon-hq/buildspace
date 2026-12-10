@@ -263,37 +263,21 @@ class WorkflowTests(unittest.TestCase):
             'BUMP': '${{ steps.level.outputs.bump }}',
             'PRODUCTION_TAG_PREFIX': '${{ inputs.production-tag-prefix }}',
             'REGISTRY': '${{ inputs.registry }}',
-            'CRATES': '${{ inputs.crates }}',
-            'LEVEL_CHECK': '${{ inputs.level-check }}',
         })
+        self.assertIn('unchanged --bump "$BUMP" --production-tag-prefix "$PRODUCTION_TAG_PREFIX"', keep['run'])
+        self.assertIn('--registry "$REGISTRY" --production "$RUNNER_TEMP/pack/production"', keep['run'])
         self.assertEqual(build['outputs']['unchanged'], '${{ steps.unchanged.outputs.unchanged }}')
         self.assertEqual(json.dumps(STAGE).count(UNCHANGED_GATE), 2)
-        with tempfile.TemporaryDirectory() as directory:
-            tools = Path(directory, 'tools')
-            tools.mkdir()
-            calls = Path(directory, 'calls')
-            Path(tools, 'package-release.mjs').write_text(
-                'import { appendFileSync } from "node:fs";\n'
-                'appendFileSync(process.env.CALLS, JSON.stringify(process.argv.slice(2)) + "\\n");\n')
-
-            def run(crates='', level_check=''):
-                calls.write_text('')
-                env = dict(PATH=os.environ['PATH'], RUNNER_TEMP=directory, RELEASE_TOOLS=str(tools), CALLS=str(calls),
-                           BUMP='{"from":"v1.4.2"}', PRODUCTION_TAG_PREFIX='', REGISTRY='https://npm.pkg.github.com',
-                           CRATES=crates, LEVEL_CHECK=level_check)
-                result = subprocess.run(['bash', '-c', keep['run']], env=env, capture_output=True, text=True, timeout=10)
-                return result, [json.loads(line) for line in calls.read_text().splitlines()]
-
-            result, invoked = run()
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(invoked, [['unchanged', '--bump', '{"from":"v1.4.2"}', '--production-tag-prefix', '',
-                                        '--registry', 'https://npm.pkg.github.com', '--production', f'{directory}/pack/production']])
-            # Crates and a level check decide releases of their own, so neither combines with it.
-            for crates, level_check in (('adapter', ''), ('', 'npm run api-check')):
-                result, invoked = run(crates, level_check)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn('cannot be combined with crates or level-check', result.stderr)
-                self.assertEqual(invoked, [])
+        # Crates and a level check decide releases of their own, so neither combines
+        # with it; the build refuses them before it fetches or runs anything.
+        refuse = build['steps'][0]
+        self.assertEqual((refuse['name'], refuse['if']), ('Refuse skip-unchanged with crates or a level check', 'inputs.skip-unchanged'))
+        self.assertEqual(refuse['env'], {'CRATES': '${{ inputs.crates }}', 'LEVEL_CHECK': '${{ inputs.level-check }}'})
+        for crates, level_check, refused in (('', '', False), (' ', '\n', False), ('adapter', '', True), ('', 'npm run api-check', True)):
+            result = subprocess.run(['bash', '-c', refuse['run']], env=dict(PATH=os.environ['PATH'], CRATES=crates, LEVEL_CHECK=level_check),
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode != 0, refused, (crates, level_check))
+            self.assertEqual('cannot be combined with crates or level-check' in result.stderr, refused, (crates, level_check))
 
     def test_stage_packs_only_the_candidate_and_publishes_no_staging_package(self):
         inputs = STAGE['on']['workflow_call']['inputs']

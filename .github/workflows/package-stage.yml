@@ -183,6 +183,18 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       NODE_AUTH_TOKEN: ${{ github.token }}
     steps:
+      # Crates and a level check decide releases of their own. Checked first,
+      # so a caller that combines them with skip-unchanged builds nothing.
+      - name: Refuse skip-unchanged with crates or a level check
+        if: inputs.skip-unchanged
+        env:
+          CRATES: ${{ inputs.crates }}
+          LEVEL_CHECK: ${{ inputs.level-check }}
+        run: |
+          if [[ -n "${CRATES//[[:space:]]/}" || -n "${LEVEL_CHECK//[[:space:]]/}" ]]; then
+            echo "::error::skip-unchanged compares packed files alone; it cannot be combined with crates or level-check" >&2
+            exit 1
+          fi
       - *fetch-release-tools
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -304,14 +316,7 @@ jobs:
           BUMP: ${{ steps.level.outputs.bump }}
           PRODUCTION_TAG_PREFIX: ${{ inputs.production-tag-prefix }}
           REGISTRY: ${{ inputs.registry }}
-          CRATES: ${{ inputs.crates }}
-          LEVEL_CHECK: ${{ inputs.level-check }}
         run: |
-          set -euo pipefail
-          if [[ -n "${CRATES//[[:space:]]/}" || -n "${LEVEL_CHECK//[[:space:]]/}" ]]; then
-            echo "::error::skip-unchanged compares packed files alone; it cannot be combined with crates or level-check" >&2
-            exit 1
-          fi
           node "$RELEASE_TOOLS/package-release.mjs" unchanged --bump "$BUMP" --production-tag-prefix "$PRODUCTION_TAG_PREFIX" \
             --registry "$REGISTRY" --production "$RUNNER_TEMP/pack/production"
       - name: Collect

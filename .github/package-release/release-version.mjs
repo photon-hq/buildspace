@@ -226,6 +226,14 @@ export function requireLevel(bump, required, base) {
 }
 
 /**
+ * Whether a Release-As raised a bump above what its changes ask for, from the
+ * latest release at `base`: the line moves to it even when no file changed.
+ */
+export function releaseAsRaised(bump, base) {
+  return bump.level !== "none" && semver.gt(bump.version, semver.inc(base, releaseLevel(base, bump.level)));
+}
+
+/**
  * A bump whose build packs the same files as the latest release, at `base`:
  * it keeps that release's version and releases nothing. Its changes still
  * count toward the next release.

@@ -217,6 +217,14 @@ test("unchanged CLI leaves a changed build, a first release and a build no chang
   }
 });
 
+test("unchanged CLI releases a Release-As above what the changes ask for, though no file changed", () => {
+  const result = unchanged({ bump: { ...KEPT_BUMP, version: "1.0.0" } });
+  assert.equal(result.status, 0, result.log);
+  assert.equal(result.output, "unchanged=false\n");
+  assert.match(result.log, /::notice::A Release-As asks for 1\.0\.0, more than the changes since adapter-v0\.1\.0/);
+  assert.equal(tarballManifest(result.production).version, "0.2.0");
+});
+
 const PULL = { number: 8, title: "feat: add a field", body: null, head: { sha: SHA } };
 const MINOR = { version: "0.2.0", from: "v0.1.0", level: "minor", total: 1, changes: [{ number: 8, title: "feat: add a field", level: "minor" }], warnings: [] };
 

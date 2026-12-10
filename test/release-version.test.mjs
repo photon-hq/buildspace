@@ -9,6 +9,7 @@ import {
   classify,
   latestReleaseTag,
   nextVersion,
+  releaseAsRaised,
   releaseBump,
   releaseChanges,
   releaseLevel,
@@ -318,6 +319,11 @@ test("a build whose packages hold the latest release's files keeps that release"
   const kept = unchangedBump(bump, "1.1.0");
   assert.deepEqual(kept, { ...bump, version: "1.1.0", level: "none", unchanged: true });
   assert.throws(() => unchangedBump({ ...bump, from: null }, undefined), /Only a build after a release can keep that release/);
+  // A Release-As above what the changes ask for releases whatever the files.
+  assert.equal(releaseAsRaised(bump, "1.1.0"), false);
+  assert.equal(releaseAsRaised({ ...bump, version: "2.0.0" }, "1.1.0"), true);
+  assert.equal(releaseAsRaised({ ...bump, version: "0.4.0", level: "major" }, "0.3.2"), false);
+  assert.equal(releaseAsRaised({ ...bump, version: "1.1.0", level: "none" }, "1.1.0"), false);
   const notes = bumpNotes(kept, REPOSITORY);
   assert.deepEqual(notes.slice(0, 5), [
     "### Version `1.1.0`",

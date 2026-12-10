@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
@@ -33,12 +33,13 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 /** A packed package as npm lays it out, with fixed times so packing twice gives the same bytes. */
-function pack(directory, manifest, { format = "gnu", extra = {} } = {}) {
+function pack(directory, manifest, { format = "gnu", extra = {}, modes = {} } = {}) {
   const source = mkdtempSync(join(root, "source-"));
   const files = { "package/package.json": JSON.stringify(manifest), "package/index.js": "export {};\n", ...extra };
   for (const [path, contents] of Object.entries(files)) {
     mkdirSync(join(source, path, ".."), { recursive: true });
     writeFileSync(join(source, path), contents);
+    chmodSync(join(source, path), modes[path] ?? 0o644);
   }
   mkdirSync(directory, { recursive: true });
   const file = join(directory, `${manifest.name.replace(/^@/, "").replace("/", "-")}-${manifest.version}.tgz`);
@@ -146,8 +147,13 @@ test("a package holds the same files as its release whatever version, source com
     pack(join(root, "usage"), manifest("1.2.0", { gitHead: HEAD }), { extra: usage("1.2.0", ["photon.Api/List"]) }),
     pack(join(root, "added"), manifest("1.2.0", { gitHead: HEAD }), { extra: { ...usage("1.2.0"), "package/README.md": "# API\n" } }),
     pack(join(root, "removed"), manifest("1.2.0", { gitHead: HEAD })),
+    // Made executable: a consumer runs it, so the release changed.
+    pack(join(root, "executable"), manifest("1.2.0", { gitHead: HEAD }), { extra: usage("1.2.0"), modes: { "package/index.js": 0o755 } }),
   ];
   for (const file of changed) assert.equal(samePackage(readFileSync(file), released), false, file);
+  // Another umask is not a change.
+  const umask = pack(join(root, "umask"), manifest("1.2.0", { gitHead: HEAD }), { extra: usage("1.2.0"), modes: { "package/index.js": 0o664 } });
+  assert.equal(samePackage(readFileSync(umask), released), true);
 });
 
 test("a build keeps the latest release only when every package holds its files", async () => {

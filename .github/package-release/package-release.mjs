@@ -10,7 +10,7 @@ import {
 import { crateVersionFindings, releasedCrates, resolveCandidate } from "./package-promotion.mjs";
 import { crateTable, packageTable, publish, pullRequestMoved, releaseNotes, upsertComment, waitForCi } from "./package-publish.mjs";
 import {
-  bumpNotes, releaseBump, releaseChanges, requireLevel, sourceCommit, tagVersion, unchangedBump, versionComment,
+  bumpNotes, releaseAsRaised, releaseBump, releaseChanges, requireLevel, sourceCommit, tagVersion, unchangedBump, versionComment,
 } from "./release-version.mjs";
 
 export {
@@ -208,7 +208,9 @@ async function main() {
       const { productionTagPrefix: prefix } = releaseNames({ repository, productionTagPrefix: values["production-tag-prefix"] });
       // A first release has nothing to compare with; a build no change counts toward already keeps its release.
       const base = bump.from == null || bump.level === "none" ? undefined : tagVersion(bump.from, prefix);
-      const kept = Boolean(base) && await keepRelease({
+      if (base && releaseAsRaised(bump, base))
+        console.log(`::notice::A Release-As asks for ${bump.version}, more than the changes since ${bump.from}; it is released whether or not any file changed`);
+      const kept = Boolean(base) && !releaseAsRaised(bump, base) && await keepRelease({
         directory: resolve(values.production),
         version: base,
         lookup: cached(registryMetadata(values.registry)),

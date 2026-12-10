@@ -162,14 +162,20 @@ const isRegular = (type) => type === "0" || type === "\0";
 export const readArchive = (path) => archiveFiles(readFileSync(path), path);
 
 function archiveFiles(gzipped, label) {
-  const files = new Map();
-  for (const { name, type, body } of tarEntries(gunzipSync(gzipped))) {
+  return new Map([...regularFiles(gzipped, label)].map(({ name, body }) => [name, body]));
+}
+
+/** The regular files of a gzipped tar archive, each with its mode. */
+function* regularFiles(gzipped, label) {
+  const names = new Set();
+  for (const { name, type, header, body } of tarEntries(gunzipSync(gzipped))) {
     if (type === "5") continue;
     if (!isRegular(type)) throw new Error(`${label}: ${name} is not a regular file`);
-    if (files.has(name)) throw new Error(`${label} holds ${name} more than once`);
-    files.set(name, body);
+    if (names.has(name)) throw new Error(`${label} holds ${name} more than once`);
+    names.add(name);
+    const mode = Number.parseInt(header.subarray(100, 108).toString("latin1").replace(/\0.*$/s, "").trim() || "0", 8);
+    yield { name, body, mode };
   }
-  return files;
 }
 
 /**
@@ -272,16 +278,19 @@ const USAGE_PATH = "dist/proto-usage.json";
 /**
  * A packed package's files as a consumer installs them, less what every build
  * records anew: the version, the source commit (`gitHead`) and the version its
- * usage list names.
+ * usage list names. Of a file's mode only whether it is executable counts, as
+ * in Git: runners pack with different umasks and owners.
  */
 function installedFiles(gzipped, label) {
-  const files = archiveFiles(gzipped, label);
+  const files = new Map(
+    [...regularFiles(gzipped, label)].map(({ name, body, mode }) => [name, { contents: body, executable: (mode & 0o111) !== 0 }])
+  );
   const without = (path, fields) => {
-    const contents = files.get(path);
-    if (!contents) return;
-    const parsed = JSON.parse(contents.toString("utf8"));
+    const file = files.get(path);
+    if (!file) return;
+    const parsed = JSON.parse(file.contents.toString("utf8"));
     for (const field of fields) delete parsed[field];
-    files.set(path, Buffer.from(JSON.stringify(parsed)));
+    file.contents = Buffer.from(JSON.stringify(parsed));
   };
   without("package/package.json", ["version", "gitHead"]);
   without(`package/${USAGE_PATH}`, ["package"]);
@@ -292,7 +301,10 @@ function installedFiles(gzipped, label) {
 export function samePackage(packed, released) {
   const left = installedFiles(packed, "the packed package");
   const right = installedFiles(released, "the released package");
-  return left.size === right.size && [...left].every(([path, contents]) => right.get(path)?.equals(contents));
+  return left.size === right.size && [...left].every(([path, { contents, executable }]) => {
+    const other = right.get(path);
+    return other?.executable === executable && other.contents.equals(contents);
+  });
 }
 
 /**
