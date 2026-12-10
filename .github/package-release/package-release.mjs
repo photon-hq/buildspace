@@ -4,12 +4,14 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import semver from "semver";
 import {
-  cached, collect, GITHUB_PACKAGES, NPMJS, registryMetadata, registryTarball, releasedAsPacked, releasedUsage, releaseNames, reportedPackages,
-  stagingVersion, stampSource, writeInArchive,
+  cached, collect, GITHUB_PACKAGES, keepRelease, NPMJS, registryMetadata, registryTarball, releasedAsPacked, releasedUsage, releaseNames,
+  reportedPackages, stagingVersion, stampSource, writeInArchive,
 } from "./package-artifacts.mjs";
 import { crateVersionFindings, releasedCrates, resolveCandidate } from "./package-promotion.mjs";
 import { crateTable, packageTable, publish, pullRequestMoved, releaseNotes, upsertComment, waitForCi } from "./package-publish.mjs";
-import { bumpNotes, releaseBump, releaseChanges, requireLevel, sourceCommit, tagVersion, versionComment } from "./release-version.mjs";
+import {
+  bumpNotes, releaseBump, releaseChanges, requireLevel, sourceCommit, tagVersion, unchangedBump, versionComment,
+} from "./release-version.mjs";
 
 export {
   sha256,
@@ -23,6 +25,8 @@ export {
   writeInArchive,
   releasedAsPacked,
   releasedUsage,
+  samePackage,
+  keepRelease,
   reportedPackages,
   stampSource,
   readCrate,
@@ -115,6 +119,7 @@ async function main() {
       registry: { type: "string", default: GITHUB_PACKAGES },
       "required-level": { type: "string", default: "" },
       "timeout-minutes": { type: "string", default: "20" },
+      unchanged: { type: "string", default: "" },
       version: { type: "string", default: "" },
       workflow: { type: "string" },
     },
@@ -131,6 +136,17 @@ async function main() {
     if (!required) return bump;
     const { productionTagPrefix: prefix } = releaseNames({ repository, productionTagPrefix: values["production-tag-prefix"] });
     return requireLevel(bump, required, bump.from == null ? undefined : tagVersion(bump.from, prefix));
+  };
+  // The levelled bump, kept at the latest release when the build found every
+  // package holds that release's files. Only the build can tell, so a job that
+  // writes takes its word; promotion still publishes nothing but those files.
+  const settled = (bump) => {
+    const unchanged = values.unchanged.trim();
+    if (!["", "true", "false"].includes(unchanged)) throw new Error(`The build reported unchanged "${unchanged.slice(0, 40)}"; report true or false`);
+    const result = levelled(bump);
+    if (unchanged !== "true") return result;
+    const { productionTagPrefix: prefix } = releaseNames({ repository, productionTagPrefix: values["production-tag-prefix"] });
+    return unchangedBump(result, result.from == null ? undefined : tagVersion(result.from, prefix));
   };
   switch (positionals[0]) {
     case "wait-ci":
@@ -187,12 +203,33 @@ async function main() {
       await stampSource({ directory, gitHead: values["git-head"], repository, kept, usage, source: values.registry !== NPMJS, log: console.log });
       return;
     }
+    case "unchanged": {
+      const bump = JSON.parse(values.bump);
+      const { productionTagPrefix: prefix } = releaseNames({ repository, productionTagPrefix: values["production-tag-prefix"] });
+      // A first release has nothing to compare with; a build no change counts toward already keeps its release.
+      const base = bump.from == null || bump.level === "none" ? undefined : tagVersion(bump.from, prefix);
+      const kept = Boolean(base) && await keepRelease({
+        directory: resolve(values.production),
+        version: base,
+        lookup: cached(registryMetadata(values.registry)),
+        download: registryTarball(values.registry),
+      });
+      if (!kept) {
+        await outputs({ unchanged: "false" });
+        return;
+      }
+      const unchanged = unchangedBump(bump, base);
+      console.log(`::notice::Every package holds the same files as ${bump.from}, apart from the version; the build keeps that release and releases nothing`);
+      await summarize(bumpNotes(unchanged, repository).join("\n"));
+      await outputs({ unchanged: "true", bump: JSON.stringify(unchanged) });
+      return;
+    }
     case "comment": {
       const pull = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, "utf8")).pull_request;
       if (!pull?.number) throw new Error("Only a pull request run comments its version");
       const names = releaseNames({ repository, packageInput: values.package, packageSelection: values["package-selection"], registryUrl: values.registry });
       const body = versionComment({
-        bump: levelled(JSON.parse(values.bump)),
+        bump: settled(JSON.parse(values.bump)),
         number: pull.number,
         packages: reportedPackages(values.packages, names),
         repository,
@@ -277,7 +314,7 @@ async function main() {
         crates,
         runId: env.GITHUB_RUN_ID,
         runAttempt: env.GITHUB_RUN_ATTEMPT,
-        bump: values.bump && levelled(JSON.parse(values.bump)),
+        bump: values.bump && settled(JSON.parse(values.bump)),
       });
       await summarize(values["dry-run"] ? `Verified the local ${values.channel} publish plan; nothing published.` : `Published ${values.channel} release [\`${tag}\`](${env.GITHUB_SERVER_URL}/${repository}/releases/tag/${tag}).`);
       return;
@@ -330,7 +367,7 @@ async function main() {
       return;
     }
     default:
-      throw new Error("Usage: package-release.mjs wait-ci|version|require-level|stamp|collect|publish|resolve|comment [options]");
+      throw new Error("Usage: package-release.mjs wait-ci|version|require-level|stamp|unchanged|collect|publish|resolve|comment [options]");
   }
 }
 

@@ -24,6 +24,9 @@ TRUSTED_DISPATCH = "github.event_name == 'workflow_dispatch' && inputs.trusted-a
 # A push to main is a reviewed merge where main requires pull requests; the
 # caller opts in. Dispatches, schedules and other branches are not.
 MERGED_PUSH = "inputs.merge-approves && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+# Likewise, later jobs take the build's word that it kept the latest release
+# only when the caller turned skip-unchanged on.
+UNCHANGED_GATE = "${{ inputs.skip-unchanged && needs.build.outputs.unchanged || '' }}"
 
 
 def step(job, name):
@@ -119,14 +122,15 @@ class WorkflowTests(unittest.TestCase):
         pack = step(build, 'Pack the production candidate')
         self.assertEqual(pack['env']['RELEASE_VERSION'], '${{ steps.level.outputs.version }}')
         collect = step(build, 'Collect')
-        self.assertEqual(collect['env']['BUMP'], '${{ steps.level.outputs.bump }}')
+        self.assertEqual(collect['env']['BUMP'], '${{ steps.unchanged.outputs.bump || steps.level.outputs.bump }}')
         self.assertIn('--bump "$BUMP"', collect['run'])
         # The publish job takes the bump from the read-only job and applies the build's level itself.
         publish = step(STAGE['jobs']['publish'], 'Publish the staging build and attach its candidates')
         self.assertEqual(publish['env']['BUMP'], '${{ needs.version.outputs.bump }}')
         self.assertEqual(publish['env']['REQUIRED_LEVEL'], LEVEL_GATE)
+        self.assertEqual(publish['env']['UNCHANGED'], UNCHANGED_GATE)
         self.assertIn('--bump "$BUMP"', publish['run'])
-        self.assertIn('--required-level="$REQUIRED_LEVEL"', publish['run'])
+        self.assertIn('--required-level="$REQUIRED_LEVEL" --unchanged="$UNCHANGED"', publish['run'])
         self.assertEqual(build['outputs']['required-level'], '${{ steps.level.outputs.required-level }}')
 
     def test_the_level_check_runs_after_verification_and_before_the_packs(self):
@@ -245,6 +249,52 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('--production "$RUNNER_TEMP/pack/production" --proto-usage "$GITHUB_WORKSPACE"', stamp['run'])
         self.assertNotIn('--staging', stamp['run'])
 
+    def test_an_unchanged_build_keeps_the_latest_release_only_when_the_caller_asks(self):
+        inputs = STAGE['on']['workflow_call']['inputs']
+        self.assertEqual((inputs['skip-unchanged']['type'], inputs['skip-unchanged']['default']), ('boolean', 'false'))
+        build = STAGE['jobs']['build']
+        names = [s.get('name') for s in build['steps']]
+        keep = step(build, 'Keep the latest release when no package changed')
+        # It compares the stamped packages, and collection takes its bump.
+        self.assertLess(names.index('Record the source commit, repository and usage list in every package'), names.index(keep['name']))
+        self.assertEqual(names.index(keep['name']) + 1, names.index('Collect'))
+        self.assertEqual((keep['id'], keep['if']), ('unchanged', 'inputs.skip-unchanged'))
+        self.assertEqual(keep['env'], {
+            'BUMP': '${{ steps.level.outputs.bump }}',
+            'PRODUCTION_TAG_PREFIX': '${{ inputs.production-tag-prefix }}',
+            'REGISTRY': '${{ inputs.registry }}',
+            'CRATES': '${{ inputs.crates }}',
+            'LEVEL_CHECK': '${{ inputs.level-check }}',
+        })
+        self.assertEqual(build['outputs']['unchanged'], '${{ steps.unchanged.outputs.unchanged }}')
+        self.assertEqual(json.dumps(STAGE).count(UNCHANGED_GATE), 2)
+        with tempfile.TemporaryDirectory() as directory:
+            tools = Path(directory, 'tools')
+            tools.mkdir()
+            calls = Path(directory, 'calls')
+            Path(tools, 'package-release.mjs').write_text(
+                'import { appendFileSync } from "node:fs";\n'
+                'appendFileSync(process.env.CALLS, JSON.stringify(process.argv.slice(2)) + "\\n");\n')
+
+            def run(crates='', level_check=''):
+                calls.write_text('')
+                env = dict(PATH=os.environ['PATH'], RUNNER_TEMP=directory, RELEASE_TOOLS=str(tools), CALLS=str(calls),
+                           BUMP='{"from":"v1.4.2"}', PRODUCTION_TAG_PREFIX='', REGISTRY='https://npm.pkg.github.com',
+                           CRATES=crates, LEVEL_CHECK=level_check)
+                result = subprocess.run(['bash', '-c', keep['run']], env=env, capture_output=True, text=True, timeout=10)
+                return result, [json.loads(line) for line in calls.read_text().splitlines()]
+
+            result, invoked = run()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(invoked, [['unchanged', '--bump', '{"from":"v1.4.2"}', '--production-tag-prefix', '',
+                                        '--registry', 'https://npm.pkg.github.com', '--production', f'{directory}/pack/production']])
+            # Crates and a level check decide releases of their own, so neither combines with it.
+            for crates, level_check in (('adapter', ''), ('', 'npm run api-check')):
+                result, invoked = run(crates, level_check)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('cannot be combined with crates or level-check', result.stderr)
+                self.assertEqual(invoked, [])
+
     def test_stage_packs_only_the_candidate_and_publishes_no_staging_package(self):
         inputs = STAGE['on']['workflow_call']['inputs']
         self.assertNotIn('staging-package', inputs)
@@ -277,6 +327,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(post['env'], {
             'BUMP': '${{ needs.version.outputs.bump }}',
             'REQUIRED_LEVEL': LEVEL_GATE,
+            'UNCHANGED': UNCHANGED_GATE,
             'PRODUCTION_TAG_PREFIX': '${{ inputs.production-tag-prefix }}',
             'PACKAGE': '${{ inputs.package }}',
             'PACKAGE_SELECTION': '${{ inputs.package-selection }}',
@@ -284,7 +335,7 @@ class WorkflowTests(unittest.TestCase):
             'PACKAGES': '${{ needs.build.outputs.packages }}',
         })
         self.assertIn('--package "$PACKAGE"', post['run'])
-        self.assertIn('--required-level="$REQUIRED_LEVEL"', post['run'])
+        self.assertIn('--required-level="$REQUIRED_LEVEL" --unchanged="$UNCHANGED"', post['run'])
         self.assertEqual(STAGE['jobs']['build']['outputs']['packages'], '${{ steps.collect.outputs.packages }}')
         self.assertNotIn('package', STAGE['jobs']['build']['outputs'])
 

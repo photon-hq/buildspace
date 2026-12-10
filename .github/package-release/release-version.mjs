@@ -226,6 +226,16 @@ export function requireLevel(bump, required, base) {
 }
 
 /**
+ * A bump whose build packs the same files as the latest release, at `base`:
+ * it keeps that release's version and releases nothing. Its changes still
+ * count toward the next release.
+ */
+export function unchangedBump(bump, base) {
+  if (!bump.from || !STABLE.test(base ?? "")) throw new Error("Only a build after a release can keep that release");
+  return { ...bump, version: base, level: "none", unchanged: true };
+}
+
+/**
  * The part of the version a bump raised, and why when it is not its level: a
  * major change below 1.0.0 raises the minor. Only then does a major bump stay
  * at 0.x, since Release-As never lowers a version.
@@ -241,6 +251,8 @@ export function bumpNotes(bump, repository) {
   const release = (tag) => `[\`${tag}\`](${server}/${repository}/releases/tag/${tag})`;
   const lines = [`### Version \`${bump.version}\``, ""];
   if (!bump.from) lines.push("The first release of this line.");
+  else if (bump.unchanged)
+    lines.push(`The packages hold the same files as ${release(bump.from)}, apart from the version, so nothing is released.${bump.changes.length ? " The changes since count toward the next release:" : ""}`);
   else if (bump.level === "none") lines.push(`No change since ${release(bump.from)} counts toward a new version.`);
   else {
     const { level, reason } = raisedPart(bump);
@@ -261,13 +273,20 @@ export function bumpNotes(bump, repository) {
 /**
  * The pull request comment that says what merging pull request `number`
  * publishes, or null when merging publishes no new version: the line has a
- * release and no change counts toward another.
+ * release and no change counts toward another. A build whose packages hold
+ * the files of the latest release says so, since its title still counts.
  */
 export function versionComment({ bump, number, packages, repository, head }) {
-  if (bump.from && bump.level === "none") return null;
+  if (bump.from && bump.level === "none" && !bump.unchanged) return null;
   const server = process.env.GITHUB_SERVER_URL ?? "https://github.com";
   const names = packages.map((name) => `\`${name}\``).join(", ");
   const release = bump.from && `[\`${bump.from}\`](${server}/${repository}/releases/tag/${bump.from})`;
+  if (bump.unchanged)
+    return [
+      `Merging publishes nothing: ${names} would hold the same files as ${release}, apart from the version. This pull request still counts toward the next release.`,
+      "",
+      `<sub>Computed for ${head.slice(0, 12)}.</sub>`,
+    ].join("\n");
   const counted = bump.changes.some((change) => change.number === number);
   const earlier = bump.total - (counted ? 1 : 0);
   const changes = (count) => (count === 1 ? "1 earlier change" : `${count} earlier changes`);

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, test } from "node:test";
 import { gzipSync } from "node:zlib";
 import {
   integrity,
+  keepRelease,
   pullRequestMoved,
   readArchive,
   readTarballManifest,
@@ -16,6 +17,7 @@ import {
   replaceInArchive,
   reportedPackages,
   requireReviewers,
+  samePackage,
   stampSource,
   upsertComment,
   writeInArchive,
@@ -130,6 +132,60 @@ test("a build that releases no new version keeps the usage list each package was
     "@photon-hq/unlisted": null,
   });
   assert.equal((await releasedUsage({ bump: { ...unchanged, level: "patch" }, directory, lookup, download })).size, 0);
+});
+
+test("a package holds the same files as its release whatever version, source commit and usage list version each records", () => {
+  const usage = (version, entries = ["photon.Api/Get"]) => ({ "package/dist/proto-usage.json": JSON.stringify({ format: 1, package: `@photon-hq/adapter-api@${version}`, entries }) });
+  const manifest = (version, extra = {}) => ({ name: "@photon-hq/adapter-api", version, repository: { type: "git", url: "git+https://github.com/photon-hq/adapter.git" }, ...extra });
+  const released = readFileSync(pack(join(root, "released"), manifest("1.1.0", { gitHead: "c".repeat(40) }), { extra: usage("1.1.0") }));
+  const same = readFileSync(pack(join(root, "same"), manifest("1.2.0", { gitHead: HEAD }), { extra: usage("1.2.0") }));
+  assert.equal(samePackage(same, released), true);
+  const changed = [
+    pack(join(root, "types"), manifest("1.2.0", { gitHead: HEAD }), { extra: { ...usage("1.2.0"), "package/index.js": "export const field = 1;\n" } }),
+    pack(join(root, "dependency"), manifest("1.2.0", { gitHead: HEAD, dependencies: { zod: "4.4.3" } }), { extra: usage("1.2.0") }),
+    pack(join(root, "usage"), manifest("1.2.0", { gitHead: HEAD }), { extra: usage("1.2.0", ["photon.Api/List"]) }),
+    pack(join(root, "added"), manifest("1.2.0", { gitHead: HEAD }), { extra: { ...usage("1.2.0"), "package/README.md": "# API\n" } }),
+    pack(join(root, "removed"), manifest("1.2.0", { gitHead: HEAD })),
+  ];
+  for (const file of changed) assert.equal(samePackage(readFileSync(file), released), false, file);
+});
+
+test("a build keeps the latest release only when every package holds its files", async () => {
+  const directory = join(root, "pack");
+  const manifest = (name, version) => ({ name, version, gitHead: version === "1.1.0" ? "c".repeat(40) : HEAD });
+  const released = {
+    "@photon-hq/adapter-api": readFileSync(pack(join(root, "released"), manifest("@photon-hq/adapter-api", "1.1.0"))),
+    "@photon-hq/adapter-query-api": readFileSync(pack(join(root, "released"), manifest("@photon-hq/adapter-query-api", "1.1.0"))),
+  };
+  const registry = (names) => Object.fromEntries(names.map((name) => [
+    name,
+    { versions: { "1.1.0": { dist: { tarball: `https://registry.test/${encodeURIComponent(name)}`, integrity: integrity(released[name]) } } } },
+  ]));
+  const download = async ({ tarball }) => released[decodeURIComponent(tarball.slice("https://registry.test/".length))];
+  const build = (extra = {}) => {
+    rmSync(directory, { recursive: true, force: true });
+    pack(directory, manifest("@photon-hq/adapter-api", "1.2.0"));
+    return pack(directory, manifest("@photon-hq/adapter-query-api", "1.2.0"), { extra });
+  };
+
+  build();
+  const lookup = async (name) => registry(Object.keys(released))[name];
+  assert.equal(await keepRelease({ directory, version: "1.1.0", lookup, download }), true);
+  assert.deepEqual(readFileSync(join(directory, "photon-hq-adapter-api-1.2.0.tgz")), released["@photon-hq/adapter-api"]);
+  assert.deepEqual(readFileSync(join(directory, "photon-hq-adapter-query-api-1.2.0.tgz")), released["@photon-hq/adapter-query-api"]);
+
+  // One changed package releases them all, as packed.
+  const query = build({ "package/index.js": "export const field = 1;\n" });
+  const packed = readFileSync(query);
+  assert.equal(await keepRelease({ directory, version: "1.1.0", lookup, download }), false);
+  assert.deepEqual(readFileSync(query), packed);
+  assert.equal(readTarballManifest(join(directory, "photon-hq-adapter-api-1.2.0.tgz")).version, "1.2.0");
+
+  // A package with no release at that version is new.
+  build();
+  const partial = async (name) => registry(["@photon-hq/adapter-api"])[name] ?? { versions: {}, "dist-tags": {} };
+  assert.equal(await keepRelease({ directory, version: "1.1.0", lookup: partial, download }), false);
+  assert.equal(readTarballManifest(join(directory, "photon-hq-adapter-api-1.2.0.tgz")).version, "1.2.0");
 });
 
 test("writing a file the pack already holds replaces it", () => {

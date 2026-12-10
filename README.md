@@ -639,6 +639,21 @@ source commit, and moves `latest`.
     When a build's contents changed but no change inside `paths` counted, the
     staging run warns that it cannot be promoted: widen `paths` or merge a
     `Release-As`.
+  - **Unchanged packages.** With `skip-unchanged: true`, a build whose
+    packages all hold the same files as the latest release releases nothing.
+    The version, the source commit (`gitHead`) and the version the usage list
+    names are not compared, since every build records them anew. The build
+    carries the released packages at the released version, so promotion finds
+    them published and publishes nothing, and the source commit stays the one
+    that last changed them. Its changes still count toward the next release.
+    It suits a package built from more than its own files, such as a service's
+    API types, where most merges change the service and not the package. A
+    package with no release at that version, or any changed file, releases
+    every package as usual; so does a pack that writes the version, or
+    anything else that differs per build, into another file. It cannot be combined with `crates` or
+    `level-check`. Only the build job can compare, so later jobs take its word
+    only when the input is set, and promotion still checks that the files are
+    the release's.
 - **Moving to computed versions.** Builds staged before it keep the version
   their `package.json` gave them and still promote. A caller moving its pins
   grants `pull-requests: read` to the stage call, passes the paths its push
@@ -783,7 +798,8 @@ jobs:
   ``Merging publishes `@acme/adapter` **0.8.0**, a minor release after
   `v0.7.2`.``, with a warning when the title is not a Conventional Commit and
   so counts as a patch, or when `level-check` raised the version. The comment is updated on every run and removed when
-  merging would publish nothing; a run whose pull request was pushed to or
+  merging would publish nothing, except that with `skip-unchanged` it says
+  merging publishes nothing because the packages are unchanged; a run whose pull request was pushed to or
   edited after it started leaves it to the newer run. A run whose build fails
   leaves the comment as the last successful run wrote it, naming the commit it
   was computed for. The version is computed against `main` as the run found it:

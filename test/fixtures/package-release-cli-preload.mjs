@@ -46,6 +46,7 @@ syncBuiltinESMExports();
 
 globalThis.fetch = async (url) => {
   if (url === "https://registry.npmjs.org/adapter?write=true") return new Response(JSON.stringify(fixture.registry));
+  if (fixture.tarballs?.[url]) return new Response(Buffer.from(fixture.tarballs[url], "base64"));
   const name = url.startsWith("https://npm.pkg.github.com/") && decodeURIComponent(url.slice("https://npm.pkg.github.com/".length));
   if (name && fixture.packages?.[name]) return new Response(JSON.stringify(fixture.packages[name]));
   if (name) return new Response("", { status: 404 });

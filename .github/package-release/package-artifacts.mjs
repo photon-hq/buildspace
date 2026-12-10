@@ -270,6 +270,55 @@ export async function releasedUsage({ bump, directory, lookup, download }) {
 const USAGE_PATH = "dist/proto-usage.json";
 
 /**
+ * A packed package's files as a consumer installs them, less what every build
+ * records anew: the version, the source commit (`gitHead`) and the version its
+ * usage list names.
+ */
+function installedFiles(gzipped, label) {
+  const files = archiveFiles(gzipped, label);
+  const without = (path, fields) => {
+    const contents = files.get(path);
+    if (!contents) return;
+    const parsed = JSON.parse(contents.toString("utf8"));
+    for (const field of fields) delete parsed[field];
+    files.set(path, Buffer.from(JSON.stringify(parsed)));
+  };
+  without("package/package.json", ["version", "gitHead"]);
+  without(`package/${USAGE_PATH}`, ["package"]);
+  return files;
+}
+
+/** Whether two packed packages hold the same files, apart from their version and source commit. */
+export function samePackage(packed, released) {
+  const left = installedFiles(packed, "the packed package");
+  const right = installedFiles(released, "the released package");
+  return left.size === right.size && [...left].every(([path, contents]) => right.get(path)?.equals(contents));
+}
+
+/**
+ * Whether every package packed in `directory` holds the same files as its
+ * release at `version` (see samePackage). When all do, each is replaced by
+ * the released package itself, so the build keeps that release; a package
+ * with no release at `version`, or one whose files changed, leaves every
+ * package as packed.
+ */
+export async function keepRelease({ directory, version, lookup, download }) {
+  const releases = [];
+  for (const file of (await readdir(directory)).filter((name) => name.endsWith(".tgz")).sort()) {
+    const path = join(directory, file);
+    const { name } = readTarballManifest(path);
+    const released = (await lookup(name)).versions[version];
+    if (!released?.dist?.tarball) return false;
+    const contents = await download(released.dist);
+    if (!samePackage(await readFile(path), contents)) return false;
+    releases.push({ path, contents });
+  }
+  if (!releases.length) return false;
+  for (const { path, contents } of releases) await writeFile(path, contents);
+  return true;
+}
+
+/**
  * Record in every packed `.tgz` of `directory` the repository it is built from
  * and its source commit, as npm records them: `repository` and `gitHead`. A
  * `directory` the package declares for this repository is kept; a repository
@@ -352,6 +401,7 @@ export function bumpProblem(bump) {
   if (!LEVELS.includes(bump.level)) return `level ${bump.level}`;
   if (!Number.isInteger(bump.total) || !Array.isArray(bump.changes) || !Array.isArray(bump.warnings)) return "changes";
   if (bump.required !== undefined && !LEVELS.includes(bump.required)) return `required level ${bump.required}`;
+  if (bump.unchanged !== undefined && (bump.unchanged !== true || !bump.from || bump.level !== "none")) return "unchanged";
 }
 
 export function dependencyTarget(name, spec) {
