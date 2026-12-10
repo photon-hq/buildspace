@@ -6,7 +6,7 @@ import ts from "typescript";
 import { closure, isGeneratedFile, isMemberName, memberKey, memberNameOf, nameText, ownerOf } from "./members.mjs";
 import { installed, packageOf, posix } from "./projects.mjs";
 import { FORMAT, keyOf, MANIFEST_PATH } from "./report.mjs";
-import { asBindingOrigin, restateEntry } from "./trace.mjs";
+import { asBindingOrigin, passesUndefined, restateEntry } from "./trace.mjs";
 
 export const INFRA = /^(@connectrpc|@bufbuild|@restatedev|@types)\/|^typescript$/;
 export const RESTATE = /\/@restatedev\//;
@@ -141,7 +141,9 @@ export function createWrappers(ctx) {
       if (text !== undefined) {
         try {
           const parsed = JSON.parse(text);
-          manifest = parsed?.format !== FORMAT ? { unsupported: parsed?.format ?? null } : validManifest(parsed) ? parsed : { invalid: true };
+          // A list stamped for another version (one left in a build output) is not this version's.
+          manifest = parsed?.format !== FORMAT ? { unsupported: parsed?.format ?? null }
+            : validManifest(parsed) && parsed.package === `${pkg.name}@${pkg.version}` ? parsed : { invalid: true };
         } catch {
           manifest = { invalid: true };
         }
@@ -169,7 +171,7 @@ export function createWrappers(ctx) {
       const returned = checker.getTypeAtLocation(call);
       const awaited = checker.getAwaitedType(returned) ?? returned;
       const declared = (awaited.getSymbol() ?? awaited.aliasSymbol)?.declarations?.[0];
-      return !!declared && !!(awaited.flags & ts.TypeFlags.Object) && !declared.getSourceFile().fileName.startsWith(pkg.dir + "/");
+      return !!declared && !!(awaited.flags & ts.TypeFlags.Object) && !real(declared.getSourceFile().fileName).startsWith(pkg.dir + "/");
     }
     return isValueUse(id) && !ts.isFunctionDeclaration(decl);
   }
@@ -214,7 +216,7 @@ export function createWrappers(ctx) {
 
   const deferredParam = (entry) => entry.origin?.param ?? entry.serviceFrom?.param ?? null;
   function resolveDeferred(owner, entry, arg, { path, defaults }, at) {
-    const omitted = !arg && defaults;
+    const omitted = passesUndefined(arg) && defaults;
     if (entry.type === "binding") {
       const origins = omitted ? defaults : entry.origin.expect === "transport" ? transportOrigins(arg, path) : trace(arg, path);
       for (const origin of origins) record(origin.owner ?? owner, { ...entry, origin: asBindingOrigin(origin) }, at);

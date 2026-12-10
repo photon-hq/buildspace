@@ -39,6 +39,9 @@ export function walkUses(ctx, wrappers) {
         const tag = tagOf(decl);
         if (tag?.kind === "rpc") record(ownerOf(access), { type: "rpc", rpc: rpcPath(tag), sdk: sdkOf(decl) }, site(access));
         if (tag?.kind === "enum value") record(ownerOf(access), enumEntry(decl, tag), site(access));
+        // A wrapper's member: what its manifest says it uses, as `x.name` would.
+        const sf = decl.getSourceFile();
+        if (!tag && !isOwnDecl(decl) && !program.isSourceFileDefaultLibrary(sf) && !isGeneratedFile(sf)) foreignUse(access, decl);
       }
     }
   };

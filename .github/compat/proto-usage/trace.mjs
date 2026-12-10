@@ -48,6 +48,9 @@ export function indexValues({ checker, sources, calleeDecl }) {
   return { callers, writes: (symbol) => writes.get(propertyKey(symbol)) };
 }
 
+/** An argument left out or passed as undefined: the parameter's default takes its place. */
+export const passesUndefined = (arg) => !arg || (ts.isIdentifier(arg) && arg.text === "undefined") || ts.isVoidExpression(arg);
+
 export const templateText = (type) => type.texts.reduce((text, part, i) => text + part + (i < type.types.length ? "*" : ""), "");
 
 /**
@@ -229,8 +232,8 @@ export function createTracer(ctx) {
     // What a caller passes is that caller's: its member is where the value is chosen.
     // A missing argument is the parameter's default, or undefined; one a spread may supply is unknown.
     const fallback = () => parameter.initializer ? again(parameter.initializer, path) : [];
-    const argument = (call) => call.arguments?.[index] ? again(call.arguments[index], path)
-      : call.arguments?.some(ts.isSpreadElement) ? [{ unresolved: site(call) }] : fallback();
+    const argument = (call) => !passesUndefined(call.arguments?.[index]) ? again(call.arguments[index], path)
+      : !call.arguments?.[index] && call.arguments?.some(ts.isSpreadElement) ? [{ unresolved: site(call) }] : fallback();
     const here = calls.flatMap((call) => argument(call)
       .map((origin) => origin.owner ? origin : { ...origin, owner: ownerOf(call) }));
     // A member another package may call: its callers there fill the parameter too. `called` marks

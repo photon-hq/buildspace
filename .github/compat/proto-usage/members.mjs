@@ -36,6 +36,13 @@ export const isTopLevel = (node) => {
 };
 export const nameText = (name) => !name ? "default" : ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name) || ts.isPrivateIdentifier(name) ? name.text : "[computed]";
 
+/**
+ * tsc declares `export default <expression>` as `declare const _default: …;
+ * export default _default;`: in a consumer's view, that is the member `default`.
+ */
+const declaredDefault = (node) => ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.getSourceFile().isDeclarationFile &&
+  node.getSourceFile().statements.some((s) => ts.isExportAssignment(s) && !s.isExportEquals && ts.isIdentifier(s.expression) && s.expression.text === node.name.text);
+
 /** "createBillingClient.subscriptions.create" for the `create` member of what createBillingClient returns. */
 export function memberKey(decl) {
   const names = [];
@@ -44,7 +51,7 @@ export function memberKey(decl) {
     else if (NAMED.has(node.kind)) {
       // A local is named only when it is a unit of its own: a function inside a function.
       const local = (ts.isFunctionDeclaration(node) || ts.isVariableDeclaration(node)) && !isTopLevel(node);
-      if (!local || isHead(node)) names.push(nameText(node.name));
+      if (!local || isHead(node)) names.push(declaredDefault(node) ? "default" : nameText(node.name));
     }
   }
   return names.reverse().join(".") || "(module)";

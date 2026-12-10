@@ -254,7 +254,7 @@ import type { GetResponse } from "@acme/sdk";
 export interface Options { baseUrl: string }
 export declare function createAcme(options: Options): { get(id: string): Promise<GetResponse>; put(id: string): Promise<GetResponse> };
 `,
-    "node_modules/@acme/published/dist/proto-usage.json": JSON.stringify(manifest),
+    "node_modules/@acme/published/dist/proto-usage.json": JSON.stringify({ ...manifest, package: "@acme/published@2.0.0" }),
     ...service({ "main.ts": `import { createAcme } from "@acme/published"; export const run = () => createAcme({ baseUrl: process.env.PUBLISHED_URL! }).put("1");` }),
   });
   const usage = extractUsage(root);
@@ -433,9 +433,11 @@ export const either = createClient(AcmeService, createGrpcTransport(process.env.
 export const spread = createClient(AcmeService, createGrpcTransport({ baseUrl: "https://default.example", ...{ baseUrl: process.env.OVERRIDE_URL! } }));
 const make = (url = "https://fallback.example") => createClient(AcmeService, createGrpcTransport({ baseUrl: url }));
 export const defaulted = make();
+const unset = (url = "https://unset.example") => createClient(AcmeService, createGrpcTransport({ baseUrl: url }));
+export const passedUndefined = unset(undefined);
 `,
   })));
-  assert.deepEqual(usage.bindings.map(({ origin }) => origin), [{ env: "A_URL" }, { env: "B_URL" }, { env: "OVERRIDE_URL" }, { literal: "https://fallback.example" }]);
+  assert.deepEqual(usage.bindings.map(({ origin }) => origin), [{ env: "A_URL" }, { env: "B_URL" }, { env: "OVERRIDE_URL" }, { literal: "https://fallback.example" }, { literal: "https://unset.example" }]);
   assert.deepEqual(usage.gaps, []);
 });
 
@@ -508,6 +510,56 @@ export const factories = [connectAcme];
   const usage = extractUsage(root);
   assert.deepEqual(usage.bindings.map(({ origin }) => origin), [{ env: "ACME_URL" }]);
   assert.deepEqual(usage.gaps.map(({ gap, service, sites }) => [gap, service, sites.map((s) => s.line)]), [["binding-from-caller", "acme.v1.AcmeService", [4]]]);
+});
+
+test("a published wrapper's default export, a member picked at run time, an undefined argument, and a list stamped for another version", () => {
+  const manifest = packageManifests(checkout({
+    "packages/wrapper/package.json": pkg("@acme/wrapper", { types: "src/index.ts" }),
+    "packages/wrapper/tsconfig.json": TSCONFIG,
+    "packages/wrapper/src/index.ts": `${GRPC}
+export default () => createClient(AcmeService, createGrpcTransport({ baseUrl: process.env.ACME_URL! })).get({});
+export const createAcme = () => {
+  const client = createClient(AcmeService, createGrpcTransport({ baseUrl: process.env.ACME_URL! }));
+  return { put: () => client.put({}) };
+};
+export function make(baseUrl = "https://fallback.example") { return createClient(AcmeService, createGrpcTransport({ baseUrl })); }
+`,
+  })).get("@acme/wrapper");
+  // What tsc emits for that source.
+  const types = `
+import type { GetResponse } from "@acme/sdk";
+declare const _default: () => Promise<GetResponse>;
+export default _default;
+export declare const createAcme: () => { put(): Promise<GetResponse> };
+export declare function make(baseUrl?: string): unknown;
+`;
+  const published = (name, list) => ({
+    [`node_modules/${name}/package.json`]: JSON.stringify({ name, version: "2.0.0", types: "index.d.ts" }),
+    [`node_modules/${name}/index.d.ts`]: types,
+    [`node_modules/${name}/index.js`]: `import { createClient } from "@connectrpc/connect";`,
+    [`node_modules/${name}/dist/proto-usage.json`]: JSON.stringify(list),
+  });
+  const usage = extractUsage(checkout({
+    ...published("@acme/published", { ...manifest, package: "@acme/published@2.0.0" }),
+    // Left over from a build of another version: not this version's list.
+    ...published("@acme/stale", manifest),
+    ...service({
+      "main.ts": `
+import run, { createAcme, make } from "@acme/published";
+import stale from "@acme/stale";
+export const first = () => run();
+export const second = (key: "put") => { const acme = createAcme(); return acme[key](); };
+export const third = () => make(undefined);
+export const fourth = () => stale();
+`,
+    }),
+  }));
+  assert.deepEqual(usage.uses.rpcs.map(({ rpc, sites }) => [rpc, sites.map((s) => s.via)]), [
+    ["/acme.v1.AcmeService/Get", ["@acme/published@2.0.0#default"]],
+    ["/acme.v1.AcmeService/Put", ["@acme/published@2.0.0#createAcme.put"]],
+  ]);
+  assert.deepEqual(usage.bindings.map(({ origin }) => origin), [{ env: "ACME_URL" }, { literal: "https://fallback.example" }]);
+  assert.deepEqual(usage.gaps.map(({ gap, package: name }) => [gap, name]), [["manifest-invalid", "@acme/stale@2.0.0"]]);
 });
 
 test("one project that cannot be read costs only its own list, and a bad manifest or a member named toString is no crash", () => {
