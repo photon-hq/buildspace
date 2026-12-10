@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { github, readDeployments } from "../package-consumers/consumers.mjs";
 import { CHECKS } from "./checks/index.mjs";
 import { CONFIG_PATH, expired, exempts, parseConfig } from "./config.mjs";
-import { runningCommits } from "./running.mjs";
+import { MANIFEST, runningCommits } from "./running.mjs";
 
 const exec = promisify(execFile);
 export const MARKER = "<!-- compat -->";
@@ -57,13 +57,19 @@ export function git(cwd = process.cwd()) {
 const exemptionId = ({ check, key, location, app, reason, expires }) => JSON.stringify([check, key, location, app, reason, expires]);
 
 /**
- * Decide which checks apply. Never throws for what the repository or
- * application-manifest holds: those become `problems`, and no check runs.
+ * Decide which checks apply, and let each that has a `prepare(ctx)` say what
+ * its later jobs need: its answer is `context.prepared[<id>]`, read by those
+ * jobs and by the check as `ctx.prepared`. Never throws for what the
+ * repository or application-manifest holds: those become `problems`, and no
+ * check runs. On an application-manifest pull request `context.manifest` is
+ * { base, head }, and checks see `repo.manifest` in `applies`.
  */
 export async function plan({ api, git, repository, target, commit, head = commit, base, branch, pr, app, checks = CHECKS }) {
   const context = {
     version: 1, repository, target, commit, head, base: base || undefined, branch, pr: pr || undefined,
     apps: [], deployments: {}, config: parseConfig("", { apps: [], checks: [] }), problems: [], checks: [], skipped: [],
+    // A change to application-manifest is checked against the services it configures.
+    manifest: repository === MANIFEST && base ? { base, head: commit } : undefined,
   };
   try {
     context.deployments = await readDeployments(api);
@@ -99,13 +105,29 @@ export async function plan({ api, git, repository, target, commit, head = commit
   const paths = (await git("ls-tree", "-r", "--name-only", "-z", commit)).split("\0").filter(Boolean);
   for (const check of checks) {
     const entry = { id: check.id, title: check.title, required: check.mode === "required" };
-    (check.applies({ apps: context.apps, config: context.config, paths }) ? context.checks : context.skipped).push(entry);
+    (check.applies({ apps: context.apps, config: context.config, paths, manifest: context.manifest }) ? context.checks : context.skipped).push(entry);
+  }
+  for (const entry of context.checks) {
+    const check = checks.find((candidate) => candidate.id === entry.id);
+    if (!check.prepare) continue;
+    context.prepared ??= {};
+    try {
+      context.prepared[check.id] = await check.prepare(checkContext(context, check, { api, git }));
+    } catch (error) {
+      // The check reports it: a broken preparation is undecided, not a pass.
+      context.prepared[check.id] = { error: error.message.split("\n")[0] };
+    }
   }
   return context;
 }
 
-/** What a check sees: the plan, the running commits, and readers for other repositories and the local clone. */
-export function checkContext(context, check, { api, git }) {
+/**
+ * What a check sees: the plan, the running commits, and readers for other
+ * repositories and the local clone. `prepared` is its own `prepare` answer,
+ * `manifest` the application-manifest change, `collect` the directory where
+ * jobs that ran code for it left their results.
+ */
+export function checkContext(context, check, { api, git, collect }) {
   const running = new Map();
   const cache = new Map();
   const looked = [];
@@ -113,6 +135,7 @@ export function checkContext(context, check, { api, git }) {
     repository: context.repository, target: context.target, commit: context.commit, head: context.head,
     base: context.base, branch: context.branch, pr: context.pr, apps: context.apps,
     deployments: context.deployments, config: context.config,
+    manifest: context.manifest, prepared: context.prepared?.[check.id], collect,
     environments: check.environments?.[context.target] ?? [context.target],
     looked,
     /** { commits, confirmation } for a service, read once per job. */
@@ -151,8 +174,8 @@ export function checkContext(context, check, { api, git }) {
 }
 
 /** Run one check and decide what its result means for the target. */
-export async function runCheck(check, context, { api, git, today = new Date().toISOString().slice(0, 10) }) {
-  const ctx = checkContext(context, check, { api, git });
+export async function runCheck(check, context, { api, git, collect, today = new Date().toISOString().slice(0, 10) }) {
+  const ctx = checkContext(context, check, { api, git, collect });
   let outcome;
   try {
     outcome = await check.evaluate(ctx);
@@ -336,7 +359,7 @@ async function main([command, id]) {
     const check = CHECKS.find((entry) => entry.id === id);
     if (!check) throw new Error(`Unknown check ${id}`);
     const context = JSON.parse(await readFile(join(dir, "context.json"), "utf8"));
-    const result = await runCheck(check, context, { api, git: git() });
+    const result = await runCheck(check, context, { api, git: git(), collect: join(dir, "collect") });
     await writeFile(join(dir, `result-${id}.json`), `${JSON.stringify(result, null, 2)}\n`);
     for (const line of annotations(result)) console.log(line);
     await summary(renderComment(collect({ ...context, problems: [], checks: context.checks.filter((entry) => entry.id === id), skipped: [] }, [result], { target: context.target })));

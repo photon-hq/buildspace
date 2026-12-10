@@ -3,9 +3,10 @@
 // it uses. Its JSON Schema is compat.schema.json.
 import { matchesGlob } from "node:path";
 import { parseYaml } from "../blocks/check-production-dependencies/lockfiles.mjs";
+import { checkRule } from "./config-check/fakes.mjs";
 
 export const CONFIG_PATH = ".github/compat.yaml";
-const EMPTY = { version: 1, apps: {}, wrappers: [], exemptions: [] };
+const EMPTY = { version: 1, apps: {}, wrappers: [], fakes: {}, exemptions: [] };
 const DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 
 // A calendar date: 2027-02-31 is not one.
@@ -30,17 +31,17 @@ export function parseConfig(text, { apps, checks }) {
   const fail = (field, problem) => { throw new Error(`${CONFIG_PATH}: ${field} ${problem}`); };
   if (!object(config)) fail("the file", "must be a mapping");
   for (const key of Object.keys(config))
-    if (!["version", "apps", "wrappers", "exemptions"].includes(key)) fail(key, "is not a known field");
+    if (!["version", "apps", "wrappers", "fakes", "exemptions"].includes(key)) fail(key, "is not a known field");
   if (config.version !== 1) fail("version", "must be 1");
-  const parsed = { version: 1, apps: config.apps ?? {}, wrappers: config.wrappers ?? [], exemptions: config.exemptions ?? [] };
+  const parsed = { version: 1, apps: config.apps ?? {}, wrappers: config.wrappers ?? [], fakes: config.fakes ?? {}, exemptions: config.exemptions ?? [] };
   if (!object(parsed.apps)) fail("apps", "must be a mapping of app names");
   for (const [name, app] of Object.entries(parsed.apps)) {
     if (!apps.includes(name)) fail(`apps.${name}`, `is not an app this repository deploys (${apps.join(", ") || "none"})`);
     if (app === null) { parsed.apps[name] = {}; continue; }
     if (!object(app)) fail(`apps.${name}`, "must be a mapping");
     for (const key of Object.keys(app))
-      if (!["workloads", "roles"].includes(key)) fail(`apps.${name}.${key}`, "is not a known field");
-    for (const key of ["workloads", "roles"])
+      if (!["workloads", "roles", "images"].includes(key)) fail(`apps.${name}.${key}`, "is not a known field");
+    for (const key of ["workloads", "roles", "images"])
       if (app[key] !== undefined && !object(app[key])) fail(`apps.${name}.${key}`, "must be a mapping");
     for (const [workload, entry] of Object.entries(app.workloads ?? {}))
       if (!object(entry) || Object.keys(entry).some((key) => key !== "role") || (entry.role !== undefined && typeof entry.role !== "string"))
@@ -48,8 +49,18 @@ export function parseConfig(text, { apps, checks }) {
     for (const [role, entry] of Object.entries(app.roles ?? {}))
       if (!object(entry) || Object.keys(entry).some((key) => key !== "paths") || !strings(entry.paths))
         fail(`apps.${name}.roles.${role}.paths`, "must be a list of path globs");
+    for (const [image, dockerfile] of Object.entries(app.images ?? {}))
+      if (typeof dockerfile !== "string" || !dockerfile) fail(`apps.${name}.images.${image}`, "must be the path of the Dockerfile that builds it");
   }
   if (!strings(parsed.wrappers)) fail("wrappers", "must be a list of package names");
+  if (!object(parsed.fakes)) fail("fakes", "must be a mapping of variable names to fake-value rules");
+  for (const [name, rule] of Object.entries(parsed.fakes)) {
+    try {
+      checkRule(name, rule);
+    } catch (error) {
+      throw new Error(`${CONFIG_PATH}: ${error.message}`);
+    }
+  }
   if (!Array.isArray(parsed.exemptions)) fail("exemptions", "must be a list");
   parsed.exemptions.forEach((exemption, index) => {
     const at = `exemptions[${index}]`;

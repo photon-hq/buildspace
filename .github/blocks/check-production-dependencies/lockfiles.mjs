@@ -3,7 +3,7 @@
 import { parse as parseToml } from "smol-toml";
 import { parse as parseYaml, parseAllDocuments } from "yaml";
 
-export { parseToml, parseYaml };
+export { parseAllDocuments, parseToml, parseYaml };
 
 /**
  * Parse pnpm-lock.yaml. pnpm 12 prepends its package-manager/config dependency

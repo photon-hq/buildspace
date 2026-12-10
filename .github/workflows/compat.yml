@@ -7,12 +7,15 @@ name: Compat
 #
 # - Plan reads application-manifest and the repository's .github/compat.yaml,
 #   and lists the checks that apply.
+# - Config boot builds the commit's images and starts them with no network,
+#   for the config check (ENG-5027); it is the only job that runs the
+#   repository's code, and only inside containers.
 # - Each check runs in a job of its own, in parallel, so the pull request
 #   lists them one by one.
 # - Report writes one pull request comment, updated in place, and uploads
 #   compat-result: every check's result and its unmet conditions, for M4.
 #
-# No job runs the pull request's code: they read it with git only. A check is
+# Every other job reads the pull request's code with git only. A check is
 # a hint until its `mode` in .github/compat/checks is "required": a hint never
 # fails the workflow, and an undecided result fails only a promotion.
 on:
@@ -36,6 +39,9 @@ on:
       COMPAT_APP_PRIVATE_KEY:
         required: false
         description: Private key of the read-only Compat GitHub App; its client ID is the COMPAT_APP_CLIENT_ID variable
+      BUF_TOKEN:
+        required: false
+        description: Buf registry token the repository's image build reads, for the config check
     outputs:
       blocking:
         description: Whether a required check failed
@@ -114,7 +120,7 @@ jobs:
         id: plan
         if: env.READ == 'true'
         continue-on-error: true
-        timeout-minutes: 5
+        timeout-minutes: 8
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || env.COMMIT }}
@@ -139,12 +145,88 @@ jobs:
           retention-days: 7
           overwrite: true
 
+  config-boot:
+    name: Config boot
+    needs: plan
+    if: contains(needs.plan.outputs.checks, '"id":"config"')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    # The config check is undecided without its results; this job never fails the run.
+    continue-on-error: true
+    permissions:
+      contents: read
+      # The image builds read the organization's packages, as the repository's own builds do.
+      packages: read
+    steps:
+      - name: Fetch the tools of this workflow's commit
+        timeout-minutes: 2
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git init -q "$RUNNER_TEMP/buildspace"
+          git -C "$RUNNER_TEMP/buildspace" fetch -q --depth 1 "https://github.com/$WORKFLOW_REPOSITORY" "$WORKFLOW_SHA"
+          git -C "$RUNNER_TEMP/buildspace" checkout -q FETCH_HEAD
+          npm ci --prefix "$RUNNER_TEMP/buildspace/.github/blocks/check-production-dependencies" --ignore-scripts --no-audit --no-fund
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        timeout-minutes: 2
+        with:
+          node-version: 24
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 3
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        timeout-minutes: 2
+        with:
+          name: compat-context
+          path: ${{ runner.temp }}/compat
+      # Only a change to application-manifest boots other repositories' commits.
+      - name: Create a read-only token for the service repositories
+        id: token
+        if: github.repository == 'photon-hq/application-manifest'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ vars.COMPAT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.COMPAT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+          permission-deployments: read
+      # Builds run the Dockerfiles with the build secrets the repositories' own
+      # builds get; the images then run with --network none, no token and fake
+      # secrets. The token above only fetches sources, outside every container.
+      - name: Build and boot
+        timeout-minutes: 50
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          # The packages token reads every repository's packages (application-manifest's own job token cannot).
+          NPM_TOKEN: ${{ secrets.COMPAT_PACKAGES_READ_TOKEN || github.token }}
+          BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
+          SOURCE: ${{ github.workspace }}
+        run: OUT="$RUNNER_TEMP/compat" node "$RUNNER_TEMP/buildspace/.github/compat/config-check/boot.mjs"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: compat-collect-config-boot
+          path: ${{ runner.temp }}/compat/collect
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: ignore
+
   check:
     name: ${{ matrix.check.title }}
-    needs: plan
-    if: needs.plan.outputs.checks != '[]'
+    needs: [plan, config-boot]
+    # Runs after jobs that collect for a check, whether they ran, skipped or broke.
+    if: ${{ !cancelled() && needs.plan.outputs.checks != '[]' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 28
     # A hint never fails the workflow; a required check fails closed, also
     # when its job breaks before deciding.
     continue-on-error: ${{ !matrix.check.required }}
@@ -182,6 +264,14 @@ jobs:
         with:
           name: compat-context
           path: ${{ runner.temp }}/compat
+      # What the collecting jobs left; a check without its results is undecided.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          pattern: compat-collect-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/compat/collect
       # Without a token the check still runs, and what it cannot read is undecided.
       - name: Create a read-only token for application-manifest and the service repositories
         id: token

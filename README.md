@@ -905,8 +905,10 @@ An organization ruleset requires it on pull requests. A repository's
   - `contains`: `branch` of `repository` contains `commit`.
   - `running`: `service` runs a commit containing `contains` in `environment`.
   - `manifest`: application-manifest's `path` in `environment` contains `contains`.
-- Never runs the caller's code: it reads the checkout with git. A merge queue, a
-  public repository, a fork's pull request and a Dependabot run are not checked.
+- Reads the caller's code with git, except **Config boot**, which builds the
+  commit's images and starts them in containers with no network (see Config
+  check). A merge queue, a public repository, a fork's pull request and a
+  Dependabot run are not checked.
 - Reads other repositories with the read-only Compat GitHub App: its client ID in
   the organization variable `COMPAT_APP_CLIENT_ID`, its key in the organization
   secret `COMPAT_APP_PRIVATE_KEY`, and only Contents: read and Deployments: read.
@@ -927,7 +929,15 @@ apps:
       example-worker: { role: worker }
     roles:                         # the code each role runs
       worker: { paths: ["src/worker/**"] }
+    images:                        # only for an image no publish-image.yml job builds
+      example-api: docker/api.Dockerfile
 wrappers: ["@photon-hq/example-plugin"]   # packages that call other services
+fakes:                             # secrets whose format the service checks at startup
+  STRIPE_SECRET_KEY: { prefix: sk_test_ }
+  WEBHOOK_SIGNING_KEY: { random: 32, encoding: hex }
+  ANALYTICS_DB_URL: { url: clickhouse }
+  SIGNING_KEY_BASE64: { pem: rsa, encoding: base64 }
+  REGION_CODE: { value: usw2 }     # committed: never a real secret
 exemptions:
   - check: running-commit
     key: production/example@<sha>  # optional; so are location (a glob) and app
@@ -939,6 +949,40 @@ An exemption waives a failure, never a result the check could not decide. It is
 read from the checked commit, so it is reviewed with the pull request, and the
 comment lists the ones the pull request adds.
 
+#### Config check
+
+Starts each long-running workload of the repository's apps (Deployments and
+RestateDeployments; Jobs and retained Restate revisions, which run an older
+image, are not checked) with the variables its environment
+gives it, and reports the variable and the code location that stop it.
+
+- Values come from application-manifest's `main`, rendered with kustomize as
+  Argo CD does, including the Pod's labels, so each role gets its own. Secrets
+  get fake values in their format: by `fakes` in `.github/compat.yaml` (a
+  literal, a prefix, random bytes, a URL scheme or a PEM key), else by
+  name (`*_DATABASE_URL` a Postgres URL, `*_NKEY_SEED` an nkey seed, `*_JWT`, a
+  PEM for `*_PRIVATE_KEY`, otherwise random hex). Mounted ConfigMaps and Secrets
+  become files; other volumes empty directories.
+- The image is built from the checked commit with the Dockerfile its
+  `publish-image.yml` job names, and runs with `--network none`. A preload
+  (`NODE_OPTIONS=--import`) refuses every outbound connection at once and
+  records the ports that listen, the variables read and the error the process
+  dies of. Only Node.js images are booted.
+- Listening on every TCP port the container declares passes; a workload without
+  ports passes when it is still up after 15 seconds. A failure names the
+  variable from the error, or the unset variables it read last, and the first
+  stack frame in the repository's own source.
+- Undecided, never a failure: a fake value the service rejects, a start that
+  needs a connection, no listening within 90 seconds, or an image that does not
+  build.
+- On an application-manifest pull request it checks the other way round: every
+  workload whose variables, command or mounts the change touches is started at
+  each commit its environment may run, with the manifest before and after. It
+  fails only when the change stops a workload that started before, such as
+  deleting or renaming a variable a running release still needs.
+- The image builds get the organization's packages through the job token and
+  the `BUF_TOKEN` secret, as the repositories' own builds do.
+
 #### Adding a check
 
 Add `.github/compat/checks/<id>.mjs`, list it in `checks/index.mjs` and in the
@@ -947,7 +991,10 @@ schema's `check` enum. `checks/index.mjs` describes the interface, and
 the repository's apps must be in the checked commit, which catches a hotfix that
 never reached main. A check starts with `mode: "hint"`. It reads other
 repositories through `ctx.readFile` and `ctx.listFiles`, running commits through
-`ctx.runningCommits`, and computes per-commit results through `ctx.cached`.
+`ctx.runningCommits`, and computes per-commit results through `ctx.cached`. A check that needs the
+repository's code run declares `prepare(ctx)`, which runs in Plan; a job of its
+own (as Config boot) acts on `ctx.prepared` and uploads its results as a
+`compat-collect-*` artifact, which the check reads from `ctx.collect`.
 
 #### Release preflight
 
@@ -958,6 +1005,7 @@ jobs:
     uses: photon-hq/buildspace/.github/workflows/compat.yml@<reviewed-commit-sha>
     permissions:
       contents: read
+      packages: read                 # the config check builds the images
       pull-requests: write
     with:
       target: production
@@ -965,9 +1013,10 @@ jobs:
       app: ${{ inputs.app }}
     secrets:
       COMPAT_APP_PRIVATE_KEY: ${{ secrets.COMPAT_APP_PRIVATE_KEY }}
+      BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
 ```
 
-Local tests: `node --test .github/compat/*.test.mjs` (after
+Local tests: `node --test .github/compat/*.test.mjs .github/compat/config-check/*.test.mjs` (after
 `npm ci --prefix .github/blocks/check-production-dependencies`) and
 `python3 -m unittest test.test_compat_workflow`.
 

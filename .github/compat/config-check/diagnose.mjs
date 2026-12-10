@@ -1,0 +1,116 @@
+// Judge one boot from what the preload recorded and what the container
+// printed (ENG-5027). Pure, so the rules are tested without Docker.
+
+/** What the preload says in the message of every connection it refuses (preload.mjs). */
+export const REFUSED = "refused by the compat config check";
+
+/** How long a workload that declares no port must stay up to count as started. */
+export const WORKER_GRACE_MS = 15_000;
+/** How long a boot may take to listen. */
+export const BOOT_TIMEOUT_MS = 90_000;
+
+const flatten = (error) => error ? [error, ...flatten(error.cause), ...(error.errors ?? []).flatMap(flatten)] : [];
+const refusedIn = (error) => flatten(error).some((entry) => entry.refused || entry.message?.includes(REFUSED));
+const NAME = /\b[A-Z][A-Z0-9_]{2,}\b/g;
+const firstLine = (text) => String(text ?? "").split("\n").find((line) => line.trim())?.trim().slice(0, 300) ?? "";
+
+/**
+ * The last error block a process printed: its message and stack, from logs.
+ * Used when no exception reached the preload (tsx prints a module's error
+ * itself and exits).
+ */
+export function printedError(logs) {
+  const lines = String(logs ?? "").split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!/^\s+at /.test(lines[i])) continue;
+    let start = i;
+    while (start > 0 && /^\s+at /.test(lines[start - 1])) start--;
+    let head = start - 1;
+    while (head > 0 && !/\b\w*(Error|Exception)\b|^\w+:/.test(lines[head]) && start - head < 6) head--;
+    const message = lines.slice(Math.max(head, 0), start).join("\n").trim();
+    let end = i;
+    while (end + 1 < lines.length && /^\s+at /.test(lines[end + 1])) end++;
+    return { message, stack: `${message}\n${lines.slice(start, end + 1).join("\n")}` };
+  }
+  return undefined;
+}
+
+/**
+ * The variables an error is about. Names in its text that the process read
+ * or the workload sets come first; failing that, the variables read during
+ * the boot that were unset, latest first (`guessed`).
+ */
+export function variablesOf(text, { reads, env }) {
+  const read = new Map(reads.map((entry) => [entry.name, entry]));
+  const named = [...new Set(String(text).match(NAME) ?? [])].filter((name) => read.has(name) || name in env);
+  const state = (name) => ({ name, state: env[name] === undefined || env[name] === "" ? "missing" : "invalid" });
+  if (named.length) {
+    // An error that lists what a feature needs names the set ones too: the missing ones are the cause.
+    const variables = named.map(state);
+    const missing = variables.filter((entry) => entry.state === "missing");
+    return { variables: missing.length ? missing : variables, guessed: false };
+  }
+  const unset = reads.filter((entry) => !entry.set).map((entry) => entry.name).reverse().slice(0, 3);
+  return { variables: unset.map(state), guessed: true };
+}
+
+/**
+ * The boot's result: { status: "listening" | "running" | "failed" |
+ * "needs-connection" | "timeout", ... }. `ports` are the TCP ports the
+ * container declares; `exited` is the container's exit code, or undefined
+ * while it runs; `elapsed` is how long it has run.
+ */
+export function judge({ events, logs = "", env = {}, ports = [], exited, elapsed }) {
+  const listening = new Set(events.filter((event) => event.type === "listening").map((event) => event.port));
+  const connects = events.filter((event) => event.type === "connect");
+  const reads = events.filter((event) => event.type === "env");
+  if (ports.length && ports.every((port) => listening.has(port))) return { status: "listening", ports };
+  if (exited === undefined) {
+    if (!ports.length && elapsed >= WORKER_GRACE_MS) return { status: "running" };
+    if (elapsed < BOOT_TIMEOUT_MS) return undefined;
+    const waiting = connects.at(-1);
+    return {
+      status: "timeout", ports, listening: [...listening],
+      connection: waiting && { host: waiting.host, port: waiting.port },
+    };
+  }
+  const thrown = events.filter((event) => event.type === "error").at(-1)?.error;
+  const printed = thrown ? undefined : printedError(logs);
+  const error = thrown ?? (printed && { message: printed.message, stack: printed.stack, refused: printed.message.includes(REFUSED) });
+  const stack = error?.stack ?? events.find((event) => event.type === "exit-called")?.stack;
+  if (error && refusedIn(error)) {
+    const refused = flatten(error).find((entry) => entry.refused || entry.message?.includes(REFUSED));
+    const [, host, port] = /ECONNREFUSED (.+):(\d+)/.exec(refused.message) ?? [];
+    return { status: "needs-connection", connection: { host, port: Number(port) }, message: firstLine(refused.message) };
+  }
+  const text = error ? flatten(error).map((entry) => entry.message).join("\n") : String(logs).split("\n").slice(-80).join("\n");
+  return {
+    status: "failed", exitCode: exited,
+    message: firstLine(error?.message) || firstLine(String(logs).split("\n").filter((line) => line.trim()).at(-1)),
+    stack,
+    ...variablesOf(error ? `${text}\n${String(logs).split("\n").slice(-80).join("\n")}` : text, { reads, env }),
+  };
+}
+
+/** Parse events-<pid>.ndjson contents, skipping a torn last line. */
+export const parseEvents = (texts) => texts.flatMap((text) => text.split("\n").flatMap((line) => {
+  try {
+    return line ? [JSON.parse(line)] : [];
+  } catch {
+    return [];
+  }
+}));
+
+/**
+ * The first stack frame in the repository's own source, as "path:line":
+ * `files` is the repository's file list at the booted commit. Paths inside
+ * the image (/app/apps/service/src/env.ts) match the repository file they end with.
+ */
+export function locate(stack, files) {
+  for (const [, raw, line] of String(stack ?? "").matchAll(/(?:\(|at )(?:file:\/\/)?(\/[^():\s]+):(\d+)(?::\d+)?\)?/g)) {
+    if (raw.includes("/node_modules/") || raw.startsWith("/compat/")) continue;
+    const path = files.filter((file) => raw === `/${file}` || raw.endsWith(`/${file}`)).sort((a, b) => b.length - a.length)[0];
+    if (path) return `${path}:${line}`;
+  }
+  return undefined;
+}

@@ -16,6 +16,7 @@ class CompatWorkflowTests(unittest.TestCase):
         self.assertLessEqual({'pull_request', 'merge_group', 'workflow_call'}, set(WORKFLOW['on']))
         call = WORKFLOW['on']['workflow_call']
         self.assertEqual(set(call['inputs']), {'target', 'ref', 'app'})
+        self.assertEqual(call['secrets']['BUF_TOKEN']['required'], 'false')
         self.assertEqual(call['inputs']['target']['default'], 'staging')
         self.assertEqual(call['secrets']['COMPAT_APP_PRIVATE_KEY']['required'], 'false')
         self.assertEqual(call['outputs']['blocking']['value'], '${{ jobs.report.outputs.blocking }}')
@@ -41,12 +42,27 @@ class CompatWorkflowTests(unittest.TestCase):
         self.assertEqual(job['strategy']['matrix']['check'], '${{ fromJSON(needs.plan.outputs.checks) }}')
         self.assertEqual(job['strategy']['fail-fast'], 'false')
         self.assertEqual(job['continue-on-error'], '${{ !matrix.check.required }}')
-        # fromJSON('[]') is no matrix at all.
-        self.assertEqual(job['if'], "needs.plan.outputs.checks != '[]'")
+        # fromJSON('[]') is no matrix at all; a collecting job that skipped or broke does not stop it.
+        self.assertEqual(job['needs'], ['plan', 'config-boot'])
+        self.assertEqual(job['if'], "${{ !cancelled() && needs.plan.outputs.checks != '[]' }}")
+        collect = next(step for step in job['steps'] if step.get('with', {}).get('pattern') == 'compat-collect-*')
+        self.assertEqual(collect['with']['path'], '${{ runner.temp }}/compat/collect')
         self.assertLess(sum(int(step['timeout-minutes']) for step in job['steps']), int(job['timeout-minutes']))
         run = next(step for step in job['steps'] if step.get('name') == 'Run the check')
         self.assertIn('check "$CHECK"', run['run'])
         self.assertNotIn('continue-on-error', run)
+
+    def test_config_boot_runs_only_for_the_config_check_and_never_fails_the_run(self):
+        job = WORKFLOW['jobs']['config-boot']
+        self.assertEqual(job['needs'], 'plan')
+        self.assertEqual(job['if'], """contains(needs.plan.outputs.checks, '"id":"config"')""")
+        self.assertEqual(job['continue-on-error'], 'true')
+        self.assertEqual(job['permissions'], {'contents': 'read', 'packages': 'read'})
+        self.assertLess(sum(int(step['timeout-minutes']) for step in job['steps']), int(job['timeout-minutes']))
+        token = next(step for step in job['steps'] if step.get('id') == 'token')
+        self.assertEqual(token['if'], "github.repository == 'photon-hq/application-manifest'")
+        upload = job['steps'][-1]
+        self.assertEqual((upload['with']['name'], upload['with']['path']), ('compat-collect-config-boot', '${{ runner.temp }}/compat/collect'))
 
     def test_report_always_runs_and_fails_only_on_a_blocking_result(self):
         job = WORKFLOW['jobs']['report']

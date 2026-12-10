@@ -72,9 +72,10 @@ async function fixture(t) {
   return { dir, git, table, A, B, H, P };
 }
 
+// The framework's tests run the sample check alone; each check tests itself.
 const planFor = (f, overrides = {}) => plan({
   api: fakeApi(f.table), git: f.git, repository: REPO, target: "staging", commit: f.P, head: f.P,
-  base: f.B, branch: "main", pr: 7, ...overrides,
+  base: f.B, branch: "main", pr: 7, checks: [runningCommit], ...overrides,
 });
 
 test("Argo's status confirms a deployment only when every listed digest belongs to it", () => {
@@ -148,7 +149,7 @@ test("until a deployment is confirmed, every commit declared since the last conf
 
 test("the config is optional, and a wrong field is named", () => {
   const known = { apps: ["svc"], checks: ["running-commit"] };
-  assert.deepEqual(parseConfig("", known), { version: 1, apps: {}, wrappers: [], exemptions: [] });
+  assert.deepEqual(parseConfig("", known), { version: 1, apps: {}, wrappers: [], fakes: {}, exemptions: [] });
   const config = parseConfig(`
 version: 1
 apps:
