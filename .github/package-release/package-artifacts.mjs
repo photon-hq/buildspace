@@ -71,6 +71,19 @@ export function registryMetadata(registryUrl = GITHUB_PACKAGES, token = process.
   };
 }
 
+/** A registry's reader of a released tarball, checked against the integrity the registry records for it. */
+export function registryTarball(registryUrl = GITHUB_PACKAGES, token = process.env.NODE_AUTH_TOKEN) {
+  const npmjs = registryUrl === NPMJS;
+  return async ({ tarball, integrity: expected }) => {
+    if (!npmjs && !token) throw new Error("NODE_AUTH_TOKEN is required to read GitHub Packages");
+    const response = await fetch(tarball, { headers: npmjs ? {} : { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60_000) });
+    if (!response.ok) throw new Error(`${tarball}: registry returned HTTP ${response.status}`);
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (integrity(buffer) !== expected) throw new Error(`${tarball} does not match the integrity its registry records`);
+    return buffer;
+  };
+}
+
 export function cached(registry) {
   const entries = new Map();
   return (name) => {
@@ -146,12 +159,14 @@ function* tarEntries(archive) {
 const isRegular = (type) => type === "0" || type === "\0";
 
 /** The regular files of a gzipped tar archive, such as a `.crate`, by path. */
-export function readArchive(path) {
+export const readArchive = (path) => archiveFiles(readFileSync(path), path);
+
+function archiveFiles(gzipped, label) {
   const files = new Map();
-  for (const { name, type, body } of tarEntries(gunzipSync(readFileSync(path)))) {
+  for (const { name, type, body } of tarEntries(gunzipSync(gzipped))) {
     if (type === "5") continue;
-    if (!isRegular(type)) throw new Error(`${path}: ${name} is not a regular file`);
-    if (files.has(name)) throw new Error(`${path} holds ${name} more than once`);
+    if (!isRegular(type)) throw new Error(`${label}: ${name} is not a regular file`);
+    if (files.has(name)) throw new Error(`${label} holds ${name} more than once`);
     files.set(name, body);
   }
   return files;
@@ -170,14 +185,44 @@ export function replaceInArchive(gzipped, path, contents) {
   const [{ type, offset, next, header, sized }] = matches;
   if (!isRegular(type)) throw new Error(`${path} is not a regular file`);
   if (sized) throw new Error(`${path} has its size in an extended header, which is not supported`);
-  const replaced = Buffer.from(header);
-  replaced.write(`${contents.length.toString(8).padStart(11, "0")}\0`, 124, 12, "latin1");
-  replaced.fill(" ", 148, 156);
-  const checksum = replaced.reduce((sum, byte) => sum + byte, 0);
-  replaced.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "latin1");
-  const padded = Buffer.alloc(Math.ceil(contents.length / 512) * 512);
-  contents.copy(padded);
-  return gzipSync(Buffer.concat([archive.subarray(0, offset), replaced, padded, archive.subarray(next)]));
+  return gzipSync(Buffer.concat([archive.subarray(0, offset), sizedHeader(header, contents.length), padded(contents), archive.subarray(next)]));
+}
+
+/**
+ * Adds a file to a packed package, or replaces the one there. A new entry
+ * takes its mode, owner and time from package/package.json, so packing
+ * twice still gives the same bytes.
+ */
+export function writeInArchive(gzipped, path, contents) {
+  const archive = gunzipSync(gzipped);
+  const entries = [...tarEntries(archive)];
+  if (entries.some(({ name }) => name === path)) return replaceInArchive(gzipped, path, contents);
+  if (Buffer.byteLength(path) > 100) throw new Error(`${path} is too long to add`);
+  const template = entries.find(({ name }) => name === "package/package.json");
+  if (!template) throw new Error("The archive has no package/package.json");
+  const header = Buffer.from(template.header);
+  header.fill(0, 0, 100);
+  header.write(path, 0, 100, "utf8");
+  if (header.subarray(257, 263).toString("latin1") === "ustar\0") header.fill(0, 345, 500);
+  header.write("0", 156, 1, "latin1");
+  const end = entries.at(-1).next;
+  return gzipSync(Buffer.concat([archive.subarray(0, end), sizedHeader(header, contents.length), padded(contents), Buffer.alloc(1024)]));
+}
+
+/** A tar header for `size` bytes of contents, its checksum recomputed. */
+function sizedHeader(header, size) {
+  const sized = Buffer.from(header);
+  sized.write(`${size.toString(8).padStart(11, "0")}\0`, 124, 12, "latin1");
+  sized.fill(" ", 148, 156);
+  const checksum = sized.reduce((sum, byte) => sum + byte, 0);
+  sized.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "latin1");
+  return sized;
+}
+
+function padded(contents) {
+  const blocks = Buffer.alloc(Math.ceil(contents.length / 512) * 512);
+  contents.copy(blocks);
+  return blocks;
 }
 
 /** The owner/name of a GitHub repository URL, lowercased, or undefined for anything else. */
@@ -204,27 +249,62 @@ export async function releasedAsPacked({ bump, directory, lookup }) {
 }
 
 /**
+ * The usage lists of a build that releases no new version, for each package
+ * whose version is already released: the list it was released with, or null
+ * when it was released without one. Stamped with these, the build still packs
+ * the bytes of its release, whatever the analysis says today.
+ */
+export async function releasedUsage({ bump, directory, lookup, download }) {
+  const lists = new Map();
+  if (!bump.from || bump.level !== "none") return lists;
+  for (const file of (await readdir(directory)).filter((name) => name.endsWith(".tgz")).sort()) {
+    const { name, version } = readTarballManifest(join(directory, file));
+    const released = (await lookup(name)).versions[version];
+    if (!released?.dist?.tarball) continue;
+    const list = archiveFiles(await download(released.dist), released.dist.tarball).get(`package/${USAGE_PATH}`);
+    lists.set(name, list ? JSON.parse(list) : null);
+  }
+  return lists;
+}
+
+const USAGE_PATH = "dist/proto-usage.json";
+
+/**
  * Record in every packed `.tgz` of `directory` the repository it is built from
  * and its source commit, as npm records them: `repository` and `gitHead`. A
  * `directory` the package declares for this repository is kept; a repository
- * that names another source is replaced, with a warning. Packages named in
- * `kept` are left as packed.
+ * that names another source is replaced, with a warning. With `source` false
+ * (packages for npmjs) neither is written. Packages
+ * named in `kept` are left as packed. With `usage` (name → usage list, or null
+ * for none), each package also gets its list of other services' APIs at
+ * dist/proto-usage.json, where a consumer's compat check reads it; a package
+ * the map does not name is published without one, with a warning.
  */
-export async function stampSource({ directory, gitHead, repository, kept = new Set(), log = () => {} }) {
-  if (!SHA.test(gitHead)) throw new Error("An exact source commit is required");
+export async function stampSource({ directory, gitHead, repository, kept = new Set(), usage, source = true, log = () => {} }) {
+  if (source && !SHA.test(gitHead)) throw new Error("An exact source commit is required");
   const url = `git+https://github.com/${repository}.git`;
   for (const file of (await readdir(directory)).filter((name) => name.endsWith(".tgz")).sort()) {
     const path = join(directory, file);
     const manifest = readTarballManifest(path);
     if (kept.has(manifest.name)) continue;
-    const declared = typeof manifest.repository === "string" ? { url: manifest.repository } : manifest.repository;
-    const ours = githubRepository(declared?.url) === repository.toLowerCase();
-    if (declared && !ours)
-      log(`::warning::${manifest.name} declares repository ${declared.url ?? JSON.stringify(declared)}, but it is built from ${repository}; ${url} is recorded`);
-    manifest.repository = { type: "git", url, ...(ours && declared.directory && { directory: declared.directory }) };
-    manifest.gitHead = gitHead;
-    const contents = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
-    await writeFile(path, replaceInArchive(await readFile(path), "package/package.json", contents));
+    let packed = await readFile(path);
+    if (source) {
+      const declared = typeof manifest.repository === "string" ? { url: manifest.repository } : manifest.repository;
+      const ours = githubRepository(declared?.url) === repository.toLowerCase();
+      if (declared && !ours)
+        log(`::warning::${manifest.name} declares repository ${declared.url ?? JSON.stringify(declared)}, but it is built from ${repository}; ${url} is recorded`);
+      manifest.repository = { type: "git", url, ...(ours && declared.directory && { directory: declared.directory }) };
+      manifest.gitHead = gitHead;
+      packed = replaceInArchive(packed, "package/package.json", Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`));
+    }
+    if (usage && !usage.has(manifest.name))
+      log(`::warning::${manifest.name} is published without its usage list (${USAGE_PATH}): no TypeScript project of the checkout is this package; a consumer's compat check reports it as unknown`);
+    const uses = usage?.get(manifest.name);
+    if (uses) {
+      const list = Buffer.from(`${JSON.stringify({ ...uses, package: `${manifest.name}@${manifest.version}` })}\n`);
+      packed = writeInArchive(packed, `package/${USAGE_PATH}`, list);
+    }
+    await writeFile(path, packed);
   }
 }
 

@@ -696,7 +696,15 @@ source commit, and moves `latest`.
   byte-identical. A build that releases no new version leaves a package as
   packed when its files already are its release, such as one released before
   this. A `repository` naming another source is replaced, with a warning.
-  Packages for npmjs are left as packed.
+  Packages for npmjs get neither.
+- **Usage list.** Each package, on either registry, also ships
+  `dist/proto-usage.json`: the RPCs, message fields, enum values and Restate
+  handlers of other services it uses, per exported member, empty when it uses
+  none (`.github/compat/proto-usage`). A service's compat check merges the
+  members it imports, at the version it locked. A version already released
+  keeps the list it was released with. A package with no TypeScript project,
+  or whose analysis fails, is published without one, with a warning; its
+  consumers then report it as unknown, never as using nothing.
 - `downstream` repositories receive an `internal-package-published` dispatch after
   each publication, using the `APP_ID` and `APP_PRIVATE_KEY` GitHub App.
 

@@ -1,0 +1,11 @@
+{
+  "name": "photon-proto-usage",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "typescript": "6.0.3"
+  }
+}
