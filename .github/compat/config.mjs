@@ -4,6 +4,7 @@
 import { matchesGlob } from "node:path";
 import { parseYaml } from "../blocks/check-production-dependencies/lockfiles.mjs";
 import { checkRule } from "./config-check/fakes.mjs";
+import { repositoryPath } from "./config-check/images.mjs";
 
 export const CONFIG_PATH = ".github/compat.yaml";
 const EMPTY = { version: 1, apps: {}, wrappers: [], fakes: {}, exemptions: [] };
@@ -50,7 +51,11 @@ export function parseConfig(text, { apps, checks }) {
       if (!object(entry) || Object.keys(entry).some((key) => key !== "paths") || !strings(entry.paths))
         fail(`apps.${name}.roles.${role}.paths`, "must be a list of path globs");
     for (const [image, dockerfile] of Object.entries(app.images ?? {}))
-      if (typeof dockerfile !== "string" || !dockerfile) fail(`apps.${name}.images.${image}`, "must be the path of the Dockerfile that builds it");
+      try {
+        repositoryPath(dockerfile);
+      } catch {
+        fail(`apps.${name}.images.${image}`, "must be the path, inside the repository, of the Dockerfile that builds it");
+      }
   }
   if (!strings(parsed.wrappers)) fail("wrappers", "must be a list of package names");
   if (!object(parsed.fakes)) fail("fakes", "must be a mapping of variable names to fake-value rules");

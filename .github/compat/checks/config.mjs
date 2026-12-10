@@ -18,8 +18,8 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseYaml } from "../../blocks/check-production-dependencies/lockfiles.mjs";
 import { checkRule, fakeValue, fieldValue } from "../config-check/fakes.mjs";
-import { locate } from "../config-check/diagnose.mjs";
-import { imageDigest, imageName, publishedImages, runsNode } from "../config-check/images.mjs";
+import { BOOT_TIMEOUT_MS, locate } from "../config-check/diagnose.mjs";
+import { imageDigest, imageName, publishedImages, repositoryPath, runsNode } from "../config-check/images.mjs";
 import { checkoutManifest, renderEnvironment, secretKeys, workloads } from "../manifest.mjs";
 import { ROOTS } from "../running.mjs";
 
@@ -52,22 +52,41 @@ async function imagesAt(src, overrides = {}) {
   return images;
 }
 
-/** A running commit's own fake-value rules; one it gets wrong is left out. */
-async function fakesAt(src) {
+const valid = (check) => {
   try {
-    const fakes = parseYaml((await src.read(".github/compat.yaml")) ?? "")?.fakes ?? {};
-    return Object.fromEntries(Object.entries(fakes).filter(([name, rule]) => {
-      try {
-        checkRule(name, rule);
-        return true;
-      } catch {
-        return false;
-      }
-    }));
+    check();
+    return true;
   } catch {
-    return {};
+    return false;
   }
+};
+
+/** A running commit's own fake-value rules and the app's image overrides; an entry it gets wrong is left out. */
+async function configAt(src, app) {
+  let config;
+  try {
+    config = parseYaml((await src.read(".github/compat.yaml")) ?? "") ?? {};
+  } catch {
+    return { fakes: {}, images: {} };
+  }
+  const entries = (value) => Object.entries(value && typeof value === "object" ? value : {});
+  return {
+    fakes: Object.fromEntries(entries(config.fakes).filter(([name, rule]) => valid(() => checkRule(name, rule)))),
+    images: Object.fromEntries(entries(config.apps?.[app]?.images).filter(([, path]) => valid(() => repositoryPath(path)))),
+  };
 }
+
+/** The ConfigMap `name` in `namespace`; one without a namespace matches any. */
+const configMapIn = (objects, namespace, name) => objects.find((object) => object.kind === "ConfigMap" && object.metadata?.name === name
+  && (!object.metadata.namespace || !namespace || object.metadata.namespace === namespace));
+
+/**
+ * Kubernetes' $(VAR) references: to variables defined earlier, `$$` for a
+ * literal `$`, unknown ones left as written. ponytail: every value is
+ * expanded, also those from ConfigMaps, which Kubernetes leaves as they are.
+ */
+const expand = (value, env) => String(value).replace(/\$\$|\$\(([A-Za-z_][A-Za-z0-9_]*)\)/g, (whole, name) =>
+  whole === "$$" ? "$" : Object.hasOwn(env, name) ? env[name] : whole);
 
 /**
  * What one container gets: its variables (secrets and pod fields faked), the
@@ -77,14 +96,14 @@ async function fakesAt(src) {
 export function containerSpec({ objects, workload, container, fakes }) {
   const env = {};
   const faked = [];
-  const unknown = [...container.unknownEnvFrom];
+  const unknownVars = [];
   for (const [name, entry] of Object.entries(container.env)) {
-    if (entry.value !== undefined) env[name] = entry.value;
+    if (entry.value !== undefined) env[name] = expand(entry.value, env);
     else if (entry.secret) {
       env[name] = fakeValue(name, fakes[name]);
       faked.push(name);
     } else if (entry.field) env[name] = fieldValue(entry.field, workload.name);
-    else unknown.push(name);
+    else unknownVars.push(name);
   }
   const files = [];
   const dirs = [];
@@ -92,7 +111,7 @@ export function containerSpec({ objects, workload, container, fakes }) {
     const volume = workload.volumes.find((entry) => entry.name === mount.name) ?? {};
     let entries;
     if (volume.configMap) {
-      const data = objects.find((object) => object.kind === "ConfigMap" && object.metadata.name === volume.configMap.name)?.data ?? {};
+      const data = configMapIn(objects, workload.namespace, volume.configMap.name)?.data ?? {};
       entries = volume.configMap.items ? volume.configMap.items.map((item) => [item.path, data[item.key] ?? ""]) : Object.entries(data);
     } else if (volume.secret) {
       const keys = volume.secret.items ? volume.secret.items.map((item) => [item.path, item.key])
@@ -111,17 +130,23 @@ export function containerSpec({ objects, workload, container, fakes }) {
     }
   }
   return {
-    env, fakes: faked, unknown, files, dirs,
+    env, fakes: faked, unknownSources: [...container.unknownEnvFrom], unknownVars, files, dirs,
     ports: container.ports.map((port) => port.containerPort),
-    command: container.command, args: container.args, workingDir: container.workingDir,
+    command: container.command?.map((part) => expand(part, env)), args: container.args?.map((part) => expand(part, env)),
+    workingDir: container.workingDir,
   };
 }
 
-/** What a change to the manifest can change about a container's start. */
-const signature = (workload, container) => JSON.stringify({
-  env: container.env, unknownEnvFrom: container.unknownEnvFrom, command: container.command, args: container.args,
-  mounts: container.volumeMounts, volumes: workload.volumes.filter((volume) => container.volumeMounts.some((mount) => mount.name === volume.name)),
-});
+/** What a change to the manifest can change about a container's start, mounted files' contents included. */
+const signature = (objects, workload, container) => {
+  const volumes = workload.volumes.filter((volume) => container.volumeMounts.some((mount) => mount.name === volume.name));
+  return JSON.stringify({
+    env: container.env, unknownEnvFrom: container.unknownEnvFrom, command: container.command, args: container.args,
+    workingDir: container.workingDir, ports: container.ports, mounts: container.volumeMounts, volumes,
+    contents: volumes.map((volume) => volume.configMap ? configMapIn(objects, workload.namespace, volume.configMap.name)?.data
+      : volume.secret ? secretKeys(objects, workload.namespace, volume.secret.secretName) : undefined),
+  });
+};
 
 /**
  * The containers a manifest change touches: in a workload that keeps running
@@ -134,7 +159,7 @@ export function touchedContainers(previous, objects) {
     const was = old.get(`${workload.kind}/${workload.name}`);
     return was ? workload.containers.flatMap((container) => {
       const prior = was.containers.find((entry) => entry.name === container.name);
-      return prior && signature(was, prior) !== signature(workload, container) ? [{ workload, container, was, prior }] : [];
+      return prior && signature(previous, was, prior) !== signature(objects, workload, container) ? [{ workload, container, was, prior }] : [];
     }) : [];
   });
 }
@@ -167,7 +192,12 @@ function planner() {
         problems.push({ kind: "image-unknown", image, repository, sha, ...where });
         return undefined;
       }
-      if (!nodes.has(key)) nodes.set(key, runsNode((await src.read(found.dockerfile)) ?? ""));
+      if (!nodes.has(key)) {
+        const text = await src.read(found.dockerfile);
+        const node = text === undefined ? undefined : runsNode(text, found.buildArgs);
+        nodes.set(key, node);
+        if (node === undefined) problems.push({ kind: "base-unknown", image, dockerfile: found.dockerfile, missing: text === undefined, repository, sha, ...where });
+      }
       // Only a Node.js process takes the preload; others are not checked (README).
       if (!nodes.get(key)) return undefined;
       const id = `b${builds.size + 1}`;
@@ -221,8 +251,12 @@ async function prepareReverse(ctx, render) {
     for (const [app, objects] of after) {
       const previous = before.get(app);
       const deployment = ctx.deployments[environment]?.[app];
-      if (!deployment || !previous || previous.error || objects.error) continue;
+      if (!deployment || !previous || previous.error) continue;
       const location = `${ROOTS[environment]}/${app}`;
+      if (objects.error) {
+        plan.problems.push({ kind: "manifest-unbuildable", app, environment, location, message: objects.error });
+        continue;
+      }
       // Which commit a retained revision's digest was built from is not in the manifest.
       const all = touchedContainers(previous, objects);
       for (const { workload } of all.filter(({ workload }) => retained(workload)))
@@ -233,7 +267,8 @@ async function prepareReverse(ctx, render) {
       if (running.previousUnknown) plan.problems.push({ kind: "history-unavailable", app, environment, location, sha: running.commits[0] });
       for (const sha of running.commits) {
         const src = source(ctx, deployment.repository, sha);
-        const [images, fakes] = await Promise.all([imagesAt(src), fakesAt(src)]);
+        const { fakes, images: overrides } = await configAt(src, app);
+        const images = await imagesAt(src, overrides);
         for (const { workload, container, was, prior } of touched) {
           if (!deployment.digests.includes(imageDigest(container.image)) && !images.has(imageName(container.image))) continue;
           const where = { app, environment, workload: workload.name, container: container.name, location, repository: deployment.repository, sha };
@@ -306,12 +341,27 @@ export default {
         return true;
       }
       if (UNDECIDED[result.status]) {
-        inconclusive.push({ kind: UNDECIDED[result.status], app: boot.app, environment: boot.environment, workload: boot.workload, location: boot.location, ...result });
+        inconclusive.push({ kind: UNDECIDED[result.status], app: boot.app, environment: boot.environment, workload: boot.workload, location: boot.location, side: boot.side, ...result });
         return true;
       }
       return false;
     };
     const started = (result) => result && ["listening", "running"].includes(result.status);
+    /** A failure the check itself may cause: a variable from a source it cannot read, or a fake it made up. */
+    const excused = (boot, result, where, code) => {
+      const unknown = (result.variables ?? []).filter((entry) => entry.state === "missing"
+        && (boot.unknownSources.length || boot.unknownVars.includes(entry.name)));
+      if (unknown.length) {
+        inconclusive.push({ kind: "unknown-source", ...where, location: boot.location, sources: [...boot.unknownSources, ...unknown.map((entry) => entry.name).filter((name) => boot.unknownVars.includes(name))], variables: result.variables, message: result.message });
+        return true;
+      }
+      const names = (result.variables ?? []).map((entry) => entry.name);
+      if (names.length && !result.guessed && names.every((name) => boot.fakes.includes(name))) {
+        inconclusive.push({ kind: "fake-rejected", ...where, location: code ?? boot.location, key: `${boot.environment}/${boot.workload}:${names.join(",")}`, variables: result.variables, message: result.message });
+        return true;
+      }
+      return false;
+    };
 
     if (prepared.mode === "forward") {
       for (const boot of prepared.boots) {
@@ -320,16 +370,8 @@ export default {
         if (started(result)) continue;
         const names = (result.variables ?? []).map((entry) => entry.name);
         const where = { app: boot.app, environment: boot.environment, workload: boot.workload, container: boot.container };
-        // A variable the manifest sets from a source it cannot read may be set after all.
-        if (boot.unknown.length && result.variables?.some((entry) => entry.state === "missing")) {
-          inconclusive.push({ kind: "unknown-source", ...where, location: boot.location, sources: boot.unknown, variables: result.variables, message: result.message });
-          continue;
-        }
         const code = locate(result.stack, await filesAt(ctx.repository, ctx.commit));
-        if (names.length && !result.guessed && names.every((name) => boot.fakes.includes(name))) {
-          inconclusive.push({ kind: "fake-rejected", ...where, location: code ?? boot.location, key: `${boot.environment}/${boot.workload}:${names.join(",")}`, variables: result.variables, message: result.message });
-          continue;
-        }
+        if (excused(boot, result, where, code)) continue;
         findings.push({
           kind: "does-not-start", ...where, location: code ?? boot.location, manifest: boot.location,
           key: `${boot.environment}/${boot.workload}:${names.join(",") || "unknown"}`,
@@ -343,23 +385,28 @@ export default {
 
     const pairs = new Map();
     for (const boot of prepared.boots) {
-      const key = `${boot.environment}/${boot.app}/${boot.sha}/${boot.workload}/${boot.container}`;
+      const key = `${boot.environment}/${boot.app}/${boot.sha}/${boot.kind}/${boot.workload}/${boot.container}`;
       pairs.set(key, { ...pairs.get(key), [boot.side]: boot });
     }
+    // MAX_BOOTS is even and boots come in pairs, so a pair is never cut.
     for (const { base, head } of pairs.values()) {
       const before = results.boots?.[base.id];
       const after = results.boots?.[head.id];
       const build = results.builds?.[head.build] ?? { ok: false, error: "not built" };
+      // Without the boot before the change there is nothing to compare.
+      if (await undecided(base, before, build)) continue;
       // A workload that did not start before the change is not this change's doing.
       if (!started(before)) continue;
       if (await undecided(head, after, build) || started(after)) continue;
       const names = (after.variables ?? []).map((entry) => entry.name);
+      const where = { app: head.app, environment: head.environment, workload: head.workload, container: head.container };
+      const code = locate(after.stack, await filesAt(head.repository, head.sha));
+      if (excused(head, after, where, code)) continue;
       findings.push({
-        kind: "manifest-stops-start", app: head.app, environment: head.environment, workload: head.workload, container: head.container,
+        kind: "manifest-stops-start", ...where,
         location: head.location, sha: head.sha, repository: head.repository,
         key: `${head.environment}/${head.workload}:${names.join(",") || "unknown"}`,
-        code: locate(after.stack, await filesAt(head.repository, head.sha)),
-        variables: after.variables, guessed: after.guessed, message: after.message,
+        code, variables: after.variables, guessed: after.guessed, message: after.message,
       });
       unmet.push({ type: "running-commits", environment: head.environment, app: head.app, repository: head.repository });
     }
@@ -379,14 +426,14 @@ export default {
     }),
     "fake-rejected": (finding) => ({
       problem: `\`${finding.workload}\` rejected the check's fake value for ${list((finding.variables ?? []).map((entry) => entry.name))} (\`${finding.message}\`); the real one comes from a Secret`,
-      action: "Declare the value's format under `fakes` in .github/compat.yaml (value, prefix, random or url)",
+      action: "Declare the value's format under `fakes` in .github/compat.yaml (value, prefix, random, url or pem)",
     }),
     "needs-connection": (finding) => ({
       problem: `${finding.environment}'s \`${finding.workload}\` stops at startup because it cannot reach ${finding.connection?.host}:${finding.connection?.port}; the check refuses every connection, so its variables were not judged`,
       action: "Nothing to fix in the configuration: the check cannot judge a workload that connects before it listens. This never blocks a merge",
     }),
     "no-listen": (finding) => ({
-      problem: `${finding.environment}'s \`${finding.workload}\` did not listen on ${list((finding.ports ?? []).map(String))} within 90 seconds${finding.connection ? `; it last tried ${finding.connection.host}:${finding.connection.port}` : ""}`,
+      problem: `${finding.environment}'s \`${finding.workload}\` did not listen on ${list((finding.ports ?? []).map(String))} within ${BOOT_TIMEOUT_MS / 1000} seconds${finding.connection ? `; it last tried ${finding.connection.host}:${finding.connection.port}` : ""}`,
       action: "If it waits for a connection before it listens, the check cannot judge it; otherwise check its ports in application-manifest",
     }),
     "unknown-source": (finding) => ({
@@ -404,6 +451,12 @@ export default {
     "image-unknown": (finding) => ({
       problem: `No workflow of ${finding.repository ?? "this repository"} publishes the image \`${finding.image}\` through buildspace's publish-image.yml`,
       action: `Name its Dockerfile under \`apps.${finding.app}.images\` in .github/compat.yaml`,
+    }),
+    "base-unknown": (finding) => ({
+      problem: finding.missing
+        ? `\`${finding.dockerfile}\`, which builds \`${finding.image}\`, is not in ${finding.repository ?? "this repository"}`
+        : `Whether \`${finding.dockerfile}\` builds a Node.js image cannot be told from its last FROM, so \`${finding.image}\` was not started`,
+      action: `Name the Dockerfile that builds it under \`apps.${finding.app}.images\` in .github/compat.yaml, or check its variables by hand`,
     }),
     "manifest-unbuildable": (finding) => ({
       problem: `\`kustomize build\` of ${finding.location} fails: ${finding.message}`,

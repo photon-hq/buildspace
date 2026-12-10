@@ -6,27 +6,34 @@
 // repository's Dockerfile in BuildKit, `docker run --network none` the image.
 // The Compat App token (application-manifest pull requests only, to fetch
 // other repositories) never enters either.
-import { execFile, spawn } from "node:child_process";
-import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { RESULTS } from "../checks/config.mjs";
 import { authedGit } from "../manifest.mjs";
 import { judge, parseEvents } from "./diagnose.mjs";
+import { repositoryPath } from "./images.mjs";
 
-const exec = promisify(execFile);
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BUILD_TIMEOUT_MS = 20 * 60_000;
 const POLL_MS = 500;
 const PRELOAD = "/compat/preload.mjs";
 const EVENTS = "/compat-out";
 
+/** A path the manifest mounts: absolute, with nothing docker's -v or --tmpfs would read as a separator, clear of the check's own mounts. */
+function mountPath(path) {
+  if (typeof path !== "string" || !path.startsWith("/") || /[:,\n]/.test(path) || /^\/compat(-out)?(\/|$)/.test(path))
+    throw new Error(`cannot mount at ${JSON.stringify(path)}`);
+  return path;
+}
+
 /**
- * `docker run` arguments for a boot, and the environment that holds its
- * variables: values go through the docker CLI's own environment (`-e NAME`),
- * so multi-line values such as PEM keys survive. Kubernetes semantics:
- * `command` replaces the image's ENTRYPOINT, `args` its CMD.
+ * `docker run` arguments for a boot. Variables go in as `-e NAME=VALUE`
+ * arguments (spawn passes multi-line values such as PEM keys intact), never
+ * through the docker CLI's own environment, which the manifest must not set.
+ * Kubernetes semantics: `command` replaces the image's ENTRYPOINT, `args` its CMD.
  */
 export function runArgs(boot, { image, name, imageEnv = {}, preloadDir, outDir, filesDir }) {
   const env = { ...boot.env };
@@ -36,21 +43,25 @@ export function runArgs(boot, { image, name, imageEnv = {}, preloadDir, outDir, 
   env.COREPACK_ENABLE_NETWORK = "0";
   const args = ["run", "-d", "--name", name, "--network", "none", "--label", "compat-config=1",
     "-v", `${preloadDir}:/compat:ro`, "-v", `${outDir}:${EVENTS}`];
-  for (const key of Object.keys(env)) args.push("-e", key);
-  boot.files.forEach((file, index) => args.push("-v", `${join(filesDir, String(index))}:${file.path}:ro`));
-  for (const dir of boot.dirs) args.push("--tmpfs", `${dir}:mode=1777`);
+  for (const [key, value] of Object.entries(env)) args.push("-e", `${key}=${value}`);
+  boot.files.forEach((file, index) => args.push("-v", `${join(filesDir, String(index))}:${mountPath(file.path)}:ro`));
+  for (const dir of boot.dirs) args.push("--tmpfs", `${mountPath(dir)}:mode=1777`);
   if (boot.workingDir) args.push("-w", boot.workingDir);
   if (boot.command?.length) args.push("--entrypoint", boot.command[0]);
   args.push(image);
   if (boot.command?.length) args.push(...boot.command.slice(1), ...(boot.args ?? []));
   else if (boot.args?.length) args.push(...boot.args);
-  return { args, env };
+  return args;
 }
+
+/** What docker needs from the runner's environment; the tokens in it stay out. */
+const HOST_ENV = ["PATH", "HOME", "TMPDIR", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "XDG_RUNTIME_DIR"];
 
 /** Run docker; resolves { code, stdout, stderr } and never rejects. */
 function docker(args, { env, cwd, timeout } = {}) {
+  const base = Object.fromEntries(HOST_ENV.filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]));
   return new Promise((resolve) => {
-    const child = spawn("docker", args, { cwd, env: { ...process.env, ...env }, timeout });
+    const child = spawn("docker", args, { cwd, env: { ...base, ...env }, timeout });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout = (stdout + chunk).slice(-1_000_000); });
@@ -79,16 +90,25 @@ async function sourceDir(build, { workspace, repository, commit, token, temp }) 
   return dir;
 }
 
+/** `path` inside the checkout `dir`, also once symlinks resolve; throws otherwise. */
+async function inside(dir, path) {
+  repositoryPath(path);
+  const [root, full] = await Promise.all([realpath(dir), realpath(join(dir, path))]);
+  if (full !== root && !full.startsWith(root + sep)) throw new Error(`${path} leaves the repository`);
+  return path;
+}
+
 async function buildImage(build, options) {
   const started = Date.now();
+  let dir;
   try {
-    const dir = await sourceDir(build, options);
+    dir = await sourceDir(build, options);
     const tag = `compat-config/${build.id}:latest`;
-    const args = ["build", "-t", tag, "-f", build.dockerfile,
+    const args = ["build", "-t", tag, "-f", await inside(dir, build.dockerfile),
       "--secret", "id=npm_token,env=COMPAT_NPM_TOKEN", "--secret", "id=github_token,env=COMPAT_NPM_TOKEN",
       "--secret", "id=buf_token,env=COMPAT_BUF_TOKEN", "--build-arg", `GIT_SHA=${build.commit}`];
     for (const arg of build.buildArgs ?? []) args.push("--build-arg", arg);
-    args.push(build.context ?? ".");
+    args.push(await inside(dir, build.context ?? "."));
     const built = await docker(args, {
       cwd: dir, timeout: BUILD_TIMEOUT_MS,
       env: { DOCKER_BUILDKIT: "1", COMPAT_NPM_TOKEN: options.npmToken ?? "", COMPAT_BUF_TOKEN: options.bufToken ?? "" },
@@ -99,6 +119,8 @@ async function buildImage(build, options) {
     return { ok: true, tag, imageEnv, seconds: (Date.now() - started) / 1000 };
   } catch (error) {
     return { ok: false, error: error.message.split("\n")[0], seconds: (Date.now() - started) / 1000 };
+  } finally {
+    if (dir && dir !== options.workspace) await rm(dir, { recursive: true, force: true });
   }
 }
 
@@ -112,22 +134,28 @@ async function bootOne(boot, build, { temp, preloadDir }) {
   await mkdir(filesDir);
   await Promise.all(boot.files.map((file, index) => writeFile(join(filesDir, String(index)), file.content, { mode: 0o644 })));
   const name = `compat-${boot.id}-${process.pid}`;
-  const { args, env } = runArgs(boot, { image: build.tag, name, imageEnv: build.imageEnv, preloadDir, outDir, filesDir });
   const started = Date.now();
-  const run = await docker(args, { env });
-  if (run.code !== 0) return { status: "error", message: tail(run.stderr, 3).trim() };
   const events = async () => parseEvents(await Promise.all((await readdir(outDir)).filter((file) => file.endsWith(".ndjson")).map((file) => readFile(join(outDir, file), "utf8"))));
+  // What the process sees: the image's ENV, then the manifest's.
+  const env = { ...build.imageEnv, ...boot.env };
   try {
+    const run = await docker(runArgs(boot, { image: build.tag, name, imageEnv: build.imageEnv, preloadDir, outDir, filesDir }));
+    if (run.code !== 0) return { status: "error", message: tail(run.stderr, 3).trim() };
     for (;;) {
       await new Promise((resolve) => setTimeout(resolve, POLL_MS));
-      const state = (await docker(["inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}", name])).stdout.trim().split(" ");
+      const inspected = await docker(["inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}", name]);
+      const state = inspected.stdout.trim().split(" ");
+      if (inspected.code !== 0 || !["true", "false"].includes(state[0])) return { status: "error", message: tail(inspected.stderr, 3).trim() || "docker inspect failed" };
       const exited = state[0] === "true" ? undefined : Number(state[1]);
       const logs = exited === undefined ? "" : await containerLogs(name);
-      const verdict = judge({ events: await events(), logs, env: boot.env, ports: boot.ports, exited, elapsed: Date.now() - started });
+      const verdict = judge({ events: await events(), logs, env, ports: boot.ports, exited, elapsed: Date.now() - started });
       if (verdict) return { ...verdict, seconds: (Date.now() - started) / 1000, logs: tail(logs || await containerLogs(name), 60) };
     }
+  } catch (error) {
+    return { status: "error", message: error.message.split("\n")[0] };
   } finally {
     await docker(["rm", "-f", name]);
+    await rm(root, { recursive: true, force: true });
   }
 }
 
@@ -137,16 +165,17 @@ export async function bootAll(prepared, options) {
   await copyFile(join(HERE, "preload.mjs"), join(preloadDir, "preload.mjs"));
   await chmod(preloadDir, 0o755);
   const builds = {};
+  const boots = {};
+  // One image at a time, removed after its boots: a manifest change can need many.
   for (const build of prepared.builds) {
     builds[build.id] = await buildImage(build, options);
     console.log(`Build ${build.image} (${build.repository}@${build.commit.slice(0, 7)}): ${builds[build.id].ok ? "ok" : "failed"} in ${builds[build.id].seconds}s`);
-  }
-  const boots = {};
-  for (const boot of prepared.boots) {
-    const build = builds[boot.build];
-    if (!build?.ok) continue;
-    boots[boot.id] = await bootOne(boot, build, { temp: options.temp, preloadDir });
-    console.log(`Boot ${boot.environment} ${boot.workload}/${boot.container}${boot.side ? ` (${boot.side})` : ""}: ${boots[boot.id].status} in ${boots[boot.id].seconds ?? 0}s`);
+    if (!builds[build.id].ok) continue;
+    for (const boot of prepared.boots.filter((entry) => entry.build === build.id)) {
+      boots[boot.id] = await bootOne(boot, builds[build.id], { temp: options.temp, preloadDir });
+      console.log(`Boot ${boot.environment} ${boot.workload}/${boot.container}${boot.side ? ` (${boot.side})` : ""}: ${boots[boot.id].status} in ${boots[boot.id].seconds ?? 0}s`);
+    }
+    await docker(["rmi", "-f", builds[build.id].tag]);
   }
   // The image tag and env are this job's business only.
   return { builds: Object.fromEntries(Object.entries(builds).map(([id, { ok, error, seconds }]) => [id, { ok, error, seconds }])), boots };
@@ -160,7 +189,7 @@ async function main() {
     workspace: env.SOURCE ?? process.cwd(), repository: context.repository, commit: context.commit,
     token: env.GH_TOKEN, npmToken: env.NPM_TOKEN, bufToken: env.BUF_TOKEN, temp: env.RUNNER_TEMP ?? tmpdir(),
   }) : { builds: {}, boots: {} };
-  const file = join(env.OUT, "collect", "config", "results.json");
+  const file = join(env.OUT, "collect", RESULTS);
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, `${JSON.stringify(results, null, 2)}\n`);
 }

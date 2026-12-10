@@ -972,16 +972,19 @@ gives it, and reports the variable and the code location that stop it.
   ports passes when it is still up after 15 seconds. A failure names the
   variable from the error, or the unset variables it read last, and the first
   stack frame in the repository's own source.
-- Undecided, never a failure: a fake value the service rejects, a start that
-  needs a connection, no listening within 90 seconds, or an image that does not
-  build.
+- Undecided, never a failure: a fake value the service rejects, a variable that
+  may come from a Secret whose keys the manifest does not list, a start that
+  needs a connection, no listening within 90 seconds, an image that does not
+  build, or a Dockerfile whose base image cannot be told.
 - On an application-manifest pull request it checks the other way round: every
   workload whose variables, command or mounts the change touches is started at
   each commit its environment may run, with the manifest before and after. It
   fails only when the change stops a workload that started before, such as
   deleting or renaming a variable a running release still needs.
-- The image builds get the organization's packages through the job token and
-  the `BUF_TOKEN` secret, as the repositories' own builds do.
+- The image builds get packages through the job token and the `BUF_TOKEN`
+  secret, as the repositories' own builds do. On application-manifest, which
+  builds other repositories' running commits, the `COMPAT_PACKAGES_READ_TOKEN`
+  secret reads their packages instead.
 
 #### Adding a check
 

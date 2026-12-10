@@ -11,14 +11,42 @@ import { parseYaml } from "../../blocks/check-production-dependencies/lockfiles.
 const PUBLISH = /^photon-hq\/buildspace\/\.github\/workflows\/publish-image\.yml@/;
 const EXPRESSION = /\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}/g;
 
-/** The rows a job's matrix expands to: `include` rows, or the product of its lists. */
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * The rows a job's matrix expands to, as GitHub expands them: the product of
+ * its lists less `exclude`, then each `include` entry added to every row
+ * whose original values it keeps, or as a row of its own when it fits none.
+ */
 function rows(matrix) {
   if (!matrix || typeof matrix !== "object") return [{}];
   const lists = Object.entries(matrix).filter(([key, value]) => key !== "include" && key !== "exclude" && Array.isArray(value));
+  const include = Array.isArray(matrix.include) ? matrix.include.filter((entry) => entry && typeof entry === "object") : [];
+  if (!lists.length) return include.length ? include : [{}];
   let product = [{}];
   for (const [key, values] of lists) product = product.flatMap((row) => values.map((value) => ({ ...row, [key]: value })));
-  const include = Array.isArray(matrix.include) ? matrix.include : [];
-  return lists.length ? [...product, ...include] : include.length ? include : [{}];
+  const exclude = Array.isArray(matrix.exclude) ? matrix.exclude : [];
+  product = product.filter((row) => !exclude.some((entry) => Object.entries(entry ?? {}).every(([key, value]) => same(row[key], value))));
+  const original = new Set(lists.map(([key]) => key));
+  const out = product.map((row) => ({ ...row }));
+  for (const entry of include) {
+    let added = false;
+    product.forEach((row, i) => {
+      if (Object.entries(entry).every(([key, value]) => !original.has(key) || same(row[key], value))) {
+        Object.assign(out[i], entry);
+        added = true;
+      }
+    });
+    if (!added) out.push({ ...entry });
+  }
+  return out;
+}
+
+/** A path in the repository: relative, not leaving it, not read as a flag; throws otherwise. */
+export function repositoryPath(path) {
+  if (typeof path !== "string" || !path || path.startsWith("/") || path.startsWith("-") || path.split(/[/\\]/).includes(".."))
+    throw new Error(`${JSON.stringify(path)} is not a path inside the repository`);
+  return path;
 }
 
 /** A value with its matrix expressions filled in; undefined when one is left. */
@@ -46,10 +74,17 @@ export function publishedImages(workflows) {
       for (const row of rows(job.strategy?.matrix)) {
         const image = fill(job.with?.image, row);
         const dockerfile = fill(job.with?.dockerfile, row);
+        const context = fill(job.with?.context, row) ?? ".";
         if (!image || !dockerfile || images.has(image)) continue;
+        try {
+          repositoryPath(dockerfile);
+          repositoryPath(context);
+        } catch {
+          continue;
+        }
         const buildArgs = String(job.with?.["build-args"] ?? "").split("\n").map((line) => fill(line.trim(), row))
           .filter((line) => line && /^[A-Za-z_][A-Za-z0-9_]*=/.test(line));
-        images.set(image, { dockerfile, context: fill(job.with?.context, row) ?? ".", buildArgs });
+        images.set(image, { dockerfile, context, buildArgs });
       }
     }
   }
@@ -62,14 +97,33 @@ export const imageName = (reference) => String(reference).split("@")[0].replace(
 /** The image's sha256 digest, when the reference pins one. */
 export const imageDigest = (reference) => /@sha256:([0-9a-f]{64})$/.exec(String(reference))?.[1];
 
-/** Whether a Dockerfile's final stage runs on a Node.js base image. */
-export function runsNode(dockerfile) {
-  const from = [...String(dockerfile).matchAll(/^\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?/gim)];
-  if (!from.length) return false;
+/**
+ * Whether a Dockerfile's final stage runs on a Node.js base image: true,
+ * false, or undefined when its base cannot be told (no FROM, or an ARG
+ * neither a default nor `buildArgs` fills).
+ */
+export function runsNode(dockerfile, buildArgs = []) {
+  const text = String(dockerfile);
+  const first = text.search(/^\s*FROM\s/im);
+  if (first < 0) return undefined;
+  // FROM lines see the ARGs declared before the first FROM.
+  const args = new Map();
+  for (const [, name, value] of text.slice(0, first).matchAll(/^\s*ARG\s+([A-Za-z_]\w*)(?:=(\S*))?/gm))
+    args.set(name, value?.replace(/^(["'])(.*)\1$/, "$2"));
+  for (const arg of buildArgs) {
+    const name = arg.slice(0, arg.indexOf("="));
+    if (args.has(name)) args.set(name, arg.slice(arg.indexOf("=") + 1));
+  }
+  const expand = (base) => base.replace(/\$\{(\w+)(?::?-([^}]*))?\}|\$(\w+)/g, (whole, braced, fallback, bare) => {
+    const value = args.get(braced ?? bare);
+    return value ? value : fallback ?? whole;
+  });
+  const from = [...text.matchAll(/^\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?/gim)].map(([, base, alias]) => [, expand(base), alias]);
   // A final stage FROM an earlier stage inherits that stage's base.
   const stages = new Map();
   for (const [, base, alias] of from) stages.set(alias?.toLowerCase(), stages.get(base.toLowerCase()) ?? base);
   const last = from.at(-1);
   const base = stages.get(last[2]?.toLowerCase()) ?? stages.get(last[1].toLowerCase()) ?? last[1];
+  if (base.includes("$")) return undefined;
   return /(^|\/)node(js)?[\w.-]*(:|@|$)/i.test(base);
 }

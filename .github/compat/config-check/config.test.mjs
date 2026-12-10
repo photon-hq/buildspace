@@ -13,7 +13,7 @@ import { workloads } from "../manifest.mjs";
 import { runArgs } from "./boot.mjs";
 import { judge, locate, parseEvents, printedError, REFUSED } from "./diagnose.mjs";
 import { checkRule, fakeValue, nkeySeed } from "./fakes.mjs";
-import { imageName, publishedImages, runsNode } from "./images.mjs";
+import { imageName, publishedImages, repositoryPath, runsNode } from "./images.mjs";
 
 const exec = promisify(execFile);
 const PRELOAD = fileURLToPath(new URL("./preload.mjs", import.meta.url));
@@ -91,6 +91,16 @@ test("the judge reads an error the process printed itself, and guesses from unse
   assert.equal(locate("Error\n    at x (/app/node_modules/zod/index.js:1:1)\n    at y (/compat/preload.mjs:2:2)", ["index.js"]), undefined);
   const refused = judge({ events: [], logs: `Error: connect ECONNREFUSED nats:4222 (${REFUSED})\n    at a (/app/x.js:1:1)`, exited: 1, ports: [1], elapsed: 1 });
   assert.equal(refused.status, "needs-connection");
+  // A process that caught the refusal and printed only its message.
+  const caught = judge({ events: [{ type: "connect", host: "pg", port: 5432 }], logs: `db: connect ECONNREFUSED (${REFUSED})\nexiting`, exited: 1, ports: [1], elapsed: 1 });
+  assert.deepEqual([caught.status, caught.connection], ["needs-connection", { host: "pg", port: 5432 }]);
+  // Listening, then exiting before the next look, fails.
+  assert.equal(judge({ events: [{ type: "listening", port: 1 }], logs: "Error: late\n    at a (/app/x.js:1:1)", exited: 1, ports: [1], elapsed: 1 }).status, "failed");
+  // The error's own names come before names the log mentions around it.
+  const named = judge({ events: [{ type: "env", name: "API_KEY", set: true }, { type: "env", name: "REGION", set: false }], logs: "loaded API_KEY\nError: REGION is required\n    at a (/app/x.js:1:1)", env: { API_KEY: "fake" }, exited: 1, ports: [1], elapsed: 1 });
+  assert.deepEqual(named.variables, [{ name: "REGION", state: "missing" }]);
+  // Events of several processes are read in time order.
+  assert.deepEqual(parseEvents(['{"type":"a","at":2}\n', '{"type":"b","at":1}\n{"torn"']).map((event) => event.type), ["b", "a"]);
 });
 
 test("fake values: rules are checked, and defaults follow the name", () => {
@@ -106,6 +116,7 @@ test("fake values: rules are checked, and defaults follow the name", () => {
   assert.match(nkeySeed(), /^SU[A-Z2-7]{56}$/);
   assert.match(Buffer.from(fakeValue("DOMAIN_KEY_BASE64", { pem: "rsa", encoding: "base64" }), "base64").toString(), /^-----BEGIN PRIVATE KEY-----\n/);
   assert.throws(() => checkRule("X", { pem: "dsa" }), /pem must be rsa or ec/);
+  assert.throws(() => checkRule("X", { url: true }), /URL scheme/);
 });
 
 test("published images: matrix rows are expanded, and the final stage decides Node.js", () => {
@@ -126,6 +137,25 @@ jobs:
   assert.equal(runsNode("FROM node:24-alpine AS build\nRUN x\nFROM build AS run\nCMD [\"pnpm\",\"start\"]"), true);
   assert.equal(runsNode("FROM node:24 AS build\nFROM gcr.io/distroless/cc\n"), false);
   assert.equal(runsNode("FROM nginx:1.27\n"), false);
+  // An ARG base resolves from its default or a build argument; one that stays unknown is not "not Node.js".
+  assert.equal(runsNode("ARG BASE=node:24-alpine\nFROM ${BASE}\n"), true);
+  assert.equal(runsNode("ARG BASE\nFROM $BASE\n", ["BASE=node:24"]), true);
+  assert.equal(runsNode("ARG BASE\nFROM ${BASE}\n"), undefined);
+  assert.equal(runsNode(""), undefined);
+  // GitHub's matrix: include extends the rows whose original values it keeps; exclude drops rows.
+  const merged = publishedImages({
+    "w.yml": `
+jobs:
+  p:
+    strategy: { matrix: { image: [svc, web, cli], exclude: [{ image: cli }], include: [{ dockerfile: Dockerfile }, { image: web, dockerfile: web.Dockerfile }, { image: extra, dockerfile: extra.Dockerfile }] } }
+    uses: photon-hq/buildspace/.github/workflows/publish-image.yml@${"b".repeat(40)}
+    with: { image: "\${{ matrix.image }}", dockerfile: "\${{ matrix.dockerfile }}" }
+`,
+  });
+  assert.deepEqual([...merged].map(([image, { dockerfile }]) => [image, dockerfile]), [["svc", "Dockerfile"], ["web", "web.Dockerfile"], ["extra", "extra.Dockerfile"]]);
+  // Paths stay inside the repository.
+  for (const path of ["/etc", "../x", "a/../../b", "-f", ""]) assert.throws(() => repositoryPath(path), /not a path inside/);
+  assert.equal(repositoryPath("apps/service/Dockerfile"), "apps/service/Dockerfile");
 });
 
 /** One app as application-manifest renders it. */
@@ -170,20 +200,31 @@ test("a container gets the manifest's values, fake secrets, pod fields and its v
   assert.deepEqual(spec.ports, [4010]);
   assert.deepEqual(spec.files.map((file) => file.path), ["/etc/account/app.json", "/tls/DATABASE_URL", "/tls/tls.key"]);
   assert.deepEqual(spec.dirs, ["/tmp"]);
+  // $(VAR) refers to variables defined before it; $$ is a literal $.
+  const [refs] = workloads(manifest({ env: [{ name: "PORT", value: "4010" }, { name: "ADDRESS", value: "0.0.0.0:$(PORT)" }, { name: "LITERAL", value: "$$(PORT) $(LATER)" }, { name: "LATER", value: "x" }] }));
+  const expanded = containerSpec({ objects, workload: refs, container: refs.containers[0], fakes: {} }).env;
+  assert.deepEqual([expanded.ADDRESS, expanded.LITERAL], ["0.0.0.0:4010", "$(PORT) $(LATER)"]);
+  // A variable from an unreadable key is unknown by itself; a Secret with unlisted keys could set any.
+  const [partial] = workloads(manifest({ env: [{ name: "FLAG", valueFrom: { configMapKeyRef: { name: "account-config", key: "absent" } } }] }));
+  const unknown = containerSpec({ objects, workload: partial, container: partial.containers[0], fakes: {} });
+  assert.deepEqual([unknown.unknownVars, unknown.unknownSources], [["FLAG"], []]);
 });
 
 test("docker run: no network, the preload in NODE_OPTIONS, Kubernetes command semantics", () => {
   const boot = { env: { A: "1", NODE_OPTIONS: "--max-old-space-size=512" }, files: [{ path: "/etc/a.json" }], dirs: ["/tmp"], command: ["node", "dist/main.js"], args: ["--role", "direct"] };
-  const { args, env } = runArgs(boot, { image: "img", name: "n", preloadDir: "/p", outDir: "/o", filesDir: "/f" });
+  const args = runArgs(boot, { image: "img", name: "n", preloadDir: "/p", outDir: "/o", filesDir: "/f" });
   assert.deepEqual(args.slice(args.indexOf("--network"), args.indexOf("--network") + 2), ["--network", "none"]);
-  assert.equal(env.NODE_OPTIONS, "--max-old-space-size=512 --import=/compat/preload.mjs --enable-source-maps");
+  assert.ok(args.includes("NODE_OPTIONS=--max-old-space-size=512 --import=/compat/preload.mjs --enable-source-maps"));
   assert.ok(args.includes("/f/0:/etc/a.json:ro") && args.includes("/tmp:mode=1777"));
   assert.deepEqual(args.slice(args.indexOf("img") - 2), ["--entrypoint", "node", "img", "dist/main.js", "--role", "direct"]);
-  // Values reach docker through its environment, never its arguments.
-  assert.ok(!args.some((arg) => arg.includes("A=1")));
+  // Values are arguments of the container, never the docker CLI's own environment; multi-line ones stay whole.
+  assert.ok(runArgs({ ...boot, env: { KEY: "a\nb" } }, { image: "img", name: "n", preloadDir: "/p", outDir: "/o", filesDir: "/f" }).includes("KEY=a\nb"));
   const plain = runArgs({ env: {}, files: [], dirs: [], args: ["start"] }, { image: "img", name: "n", imageEnv: { NODE_OPTIONS: "--x" }, preloadDir: "/p", outDir: "/o", filesDir: "/f" });
-  assert.deepEqual(plain.args.slice(-2), ["img", "start"]);
-  assert.match(plain.env.NODE_OPTIONS, /^--x --import/);
+  assert.deepEqual(plain.slice(-2), ["img", "start"]);
+  assert.ok(plain.some((arg) => /^NODE_OPTIONS=--x --import/.test(arg)));
+  // A mount path docker would split, or one over the check's own mounts, is refused.
+  for (const path of ["/a:/b", "/a,b", "relative", "/compat/x", "/compat-out"])
+    assert.throws(() => runArgs({ env: {}, files: [{ path }], dirs: [] }, { image: "img", name: "n", preloadDir: "/p", outDir: "/o", filesDir: "/f" }), /cannot mount/);
 });
 
 /** A context the plan would give the check, reading this repository from a fixture. */
@@ -259,6 +300,10 @@ test("reverse: only touched containers, booted before and after at each running 
   const before = manifest({ env: [{ name: "CONNECTIONS_SERVICE_URL", value: "http://connections" }] });
   const after = manifest();
   assert.equal(touchedContainers(before, before).length, 0);
+  // A mounted ConfigMap whose contents alone change touches the container.
+  const edited = structuredClone(before);
+  edited[0].data["app.json"] = '{"changed":true}';
+  assert.equal(touchedContainers(before, edited).length, 1);
   assert.deepEqual(touchedContainers(before, after).map(({ workload, container }) => [workload.name, container.name]), [["account-service-direct", "service"]]);
 
   const OLD = "d".repeat(40);
@@ -286,4 +331,32 @@ test("reverse: only touched containers, booted before and after at each running 
   }, ctx);
   assert.deepEqual(result.findings.map(({ kind, sha, location }) => [kind, sha, location]), [["manifest-stops-start", SHA, "clusters/photon-production/account"]]);
   assert.match(config.guidance["manifest-stops-start"](result.findings[0]).action, /Keep the variable until a release of account that no longer needs it runs in production/);
+});
+
+test("reverse: a comparison the check cannot make is undecided, never a pass", async (t) => {
+  const before = manifest({ env: [{ name: "CONNECTIONS_SERVICE_URL", value: "http://connections" }] });
+  const ctx = context({
+    repository: "photon-hq/application-manifest", apps: [], manifest: { base: "base", head: "head" },
+    deployments: { production: { account: { repository: REPO, ref: SHA, digests: [DIGEST] } }, staging: {} },
+    runningCommits: async () => ({ commits: [SHA] }),
+  });
+  ctx.listFiles = async () => (await ctx.git("ls-tree")).split("\0").filter(Boolean);
+  ctx.readFile = async (repository, sha, path) => ctx.git("show", `${sha}:${path}`);
+  const prepare = (after) => config.prepare(ctx, { render: async (ref, environment) => environment === "production" ? new Map([["account", ref === "base" ? before : after]]) : new Map() });
+
+  // The change breaks the app's kustomize build.
+  const unbuildable = await prepare({ error: "accumulating resources" });
+  assert.deepEqual(unbuildable.problems.map((problem) => problem.kind), ["manifest-unbuildable"]);
+
+  const prepared = await prepare(manifest({ env: [{ name: "STRIPE_KEY", valueFrom: { secretKeyRef: { name: "s", key: "k" } } }] }));
+  const kinds = async (results) => {
+    const result = await evaluated(t, prepared, results, ctx);
+    return [result.findings.map((entry) => entry.kind), result.inconclusive.map((entry) => entry.kind)];
+  };
+  // The image did not build, or the boot before the change could not be judged.
+  assert.deepEqual(await kinds({ builds: { b1: { ok: false, error: "x" } }, boots: {} }), [[], ["build-failed"]]);
+  assert.deepEqual(await kinds({ builds: { b1: { ok: true } }, boots: { w1: { status: "needs-connection" }, w2: { status: "failed" } } }), [[], ["needs-connection"]]);
+  // The head rejects only the fake made up for the variable the change adds.
+  const rejected = { status: "failed", message: "STRIPE_KEY must start with sk_", variables: [{ name: "STRIPE_KEY", state: "invalid" }], guessed: false };
+  assert.deepEqual(await kinds({ builds: { b1: { ok: true } }, boots: { w1: { status: "listening" }, w2: rejected } }), [[], ["fake-rejected"]]);
 });

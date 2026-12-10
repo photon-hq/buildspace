@@ -355,6 +355,8 @@ async function main([command, id]) {
     console.log(`Checks: ${context.checks.map((check) => check.id).join(", ") || "none"}; skipped: ${context.skipped.map((check) => check.id).join(", ") || "none"}`);
     for (const problem of context.problems) console.log(`::warning::${escapeData(problem.message ?? problem.kind)}`);
     await output("checks", JSON.stringify(context.checks));
+    // Config boot runs only when the config check listed something to boot.
+    await output("config-boots", String(context.prepared?.config?.boots?.length ?? 0));
   } else if (command === "check") {
     const check = CHECKS.find((entry) => entry.id === id);
     if (!check) throw new Error(`Unknown check ${id}`);

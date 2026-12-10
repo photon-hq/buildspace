@@ -62,7 +62,7 @@ export function checkRule(name, rule) {
   if (rule.pem !== undefined && !["rsa", "ec"].includes(rule.pem)) fail(".pem must be rsa or ec");
   if (rule.value !== undefined && typeof rule.value !== "string") fail(".value must be a string");
   if (rule.prefix !== undefined && typeof rule.prefix !== "string") fail(".prefix must be a string");
-  if (rule.url !== undefined && !/^[a-z][a-z0-9+.-]*$/.test(rule.url)) fail(".url must be a URL scheme, such as postgres");
+  if (rule.url !== undefined && (typeof rule.url !== "string" || !/^[a-z][a-z0-9+.-]*$/.test(rule.url))) fail(".url must be a URL scheme, such as postgres");
   if (rule.random !== undefined && !(Number.isInteger(rule.random) && rule.random > 0 && rule.random <= 1024)) fail(".random must be a byte count from 1 to 1024");
   if (rule.encoding !== undefined && ((rule.random === undefined && rule.pem === undefined) || !ENCODINGS.includes(rule.encoding))) fail(`.encoding goes with random or pem and is one of ${ENCODINGS.join(", ")}`);
   if (rule.length !== undefined && (rule.prefix === undefined || !(Number.isInteger(rule.length) && rule.length > 0 && rule.length <= 1024))) fail(".length goes with prefix and is a character count");

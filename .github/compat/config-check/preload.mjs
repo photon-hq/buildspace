@@ -6,6 +6,7 @@
 // look like a broken service.
 import dns from "node:dns";
 import { appendFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import { join } from "node:path";
 
@@ -50,6 +51,8 @@ const lookup = (hostname, options, callback) => {
 };
 dns.lookup = lookup;
 dns.promises.lookup = async (hostname, options) => (options?.all ? [{ address: "127.0.0.1", family: 4 }] : { address: "127.0.0.1", family: 4 });
+// Named ESM imports (`import { lookup } from "node:dns"`) see the patch only after this.
+syncBuiltinESMExports();
 
 const listen = net.Server.prototype.listen;
 net.Server.prototype.listen = function (...args) {

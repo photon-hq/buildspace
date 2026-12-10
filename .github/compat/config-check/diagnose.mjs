@@ -42,7 +42,7 @@ export function printedError(logs) {
  */
 export function variablesOf(text, { reads, env }) {
   const read = new Map(reads.map((entry) => [entry.name, entry]));
-  const named = [...new Set(String(text).match(NAME) ?? [])].filter((name) => read.has(name) || name in env);
+  const named = [...new Set(String(text).match(NAME) ?? [])].filter((name) => read.has(name) || Object.hasOwn(env, name));
   const state = (name) => ({ name, state: env[name] === undefined || env[name] === "" ? "missing" : "invalid" });
   if (named.length) {
     // An error that lists what a feature needs names the set ones too: the missing ones are the cause.
@@ -64,8 +64,9 @@ export function judge({ events, logs = "", env = {}, ports = [], exited, elapsed
   const listening = new Set(events.filter((event) => event.type === "listening").map((event) => event.port));
   const connects = events.filter((event) => event.type === "connect");
   const reads = events.filter((event) => event.type === "env");
-  if (ports.length && ports.every((port) => listening.has(port))) return { status: "listening", ports };
   if (exited === undefined) {
+    // A process that has exited fails, whatever it listened on before.
+    if (ports.length && ports.every((port) => listening.has(port))) return { status: "listening", ports };
     if (!ports.length && elapsed >= WORKER_GRACE_MS) return { status: "running" };
     if (elapsed < BOOT_TIMEOUT_MS) return undefined;
     const waiting = connects.at(-1);
@@ -78,28 +79,38 @@ export function judge({ events, logs = "", env = {}, ports = [], exited, elapsed
   const printed = thrown ? undefined : printedError(logs);
   const error = thrown ?? (printed && { message: printed.message, stack: printed.stack, refused: printed.message.includes(REFUSED) });
   const stack = error?.stack ?? events.find((event) => event.type === "exit-called")?.stack;
-  if (error && refusedIn(error)) {
-    const refused = flatten(error).find((entry) => entry.refused || entry.message?.includes(REFUSED));
-    const [, host, port] = /ECONNREFUSED (.+):(\d+)/.exec(refused.message) ?? [];
-    return { status: "needs-connection", connection: { host, port: Number(port) }, message: firstLine(refused.message) };
-  }
-  const text = error ? flatten(error).map((entry) => entry.message).join("\n") : String(logs).split("\n").slice(-80).join("\n");
+  const lastConnect = connects.at(-1);
+  const needsConnection = (message) => {
+    const [, host, port] = /ECONNREFUSED (.+):(\d+)/.exec(message) ?? [];
+    return {
+      status: "needs-connection", message: firstLine(message),
+      connection: host ? { host, port: Number(port) } : lastConnect && { host: lastConnect.host, port: lastConnect.port },
+    };
+  };
+  if (error && refusedIn(error)) return needsConnection(flatten(error).find((entry) => entry.refused || entry.message?.includes(REFUSED)).message);
+  const tailText = String(logs).split("\n").slice(-80).join("\n");
+  // A process that caught the refusal and printed only its message.
+  if (!error && tailText.includes(REFUSED)) return needsConnection(tailText.split("\n").reverse().find((line) => line.includes(REFUSED)));
+  const text = error ? flatten(error).map((entry) => entry.message).join("\n") : tailText;
+  // Names in the error itself first; the log around it only when the error names none.
+  let variables = variablesOf(text, { reads, env });
+  if (error && variables.guessed) variables = variablesOf(`${text}\n${tailText}`, { reads, env });
   return {
     status: "failed", exitCode: exited,
     message: firstLine(error?.message) || firstLine(String(logs).split("\n").filter((line) => line.trim()).at(-1)),
     stack,
-    ...variablesOf(error ? `${text}\n${String(logs).split("\n").slice(-80).join("\n")}` : text, { reads, env }),
+    ...variables,
   };
 }
 
-/** Parse events-<pid>.ndjson contents, skipping a torn last line. */
+/** Parse events-<pid>.ndjson contents in time order across processes, skipping a torn last line. */
 export const parseEvents = (texts) => texts.flatMap((text) => text.split("\n").flatMap((line) => {
   try {
     return line ? [JSON.parse(line)] : [];
   } catch {
     return [];
   }
-}));
+})).sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
 
 /**
  * The first stack frame in the repository's own source, as "path:line":
