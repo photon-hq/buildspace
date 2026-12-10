@@ -650,7 +650,8 @@ source commit, and moves `latest`.
     API types, where most merges change the service and not the package. A
     package with no release at that version, or any changed file, releases
     every package as usual; so does a pack that writes the version, or
-    anything else that differs per build, into another file. Of a file's mode
+    anything else that differs per build, into another file, and a release
+    whose promotion stopped before it moved `latest`. Of a file's mode
     only the executable bit counts. A `Release-As` above what the changes ask
     for releases even when no file changed, so a line can reach 1.0.0 that way.
     It cannot be combined with `crates` or `level-check`; the build checks

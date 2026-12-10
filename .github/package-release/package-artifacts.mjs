@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
+import semver from "semver";
 import { parse as parseToml } from "smol-toml";
 
 export const GITHUB_PACKAGES = "https://npm.pkg.github.com";
@@ -312,15 +313,19 @@ export function samePackage(packed, released) {
  * release at `version` (see samePackage). When all do, each is replaced by
  * the released package itself, so the build keeps that release; a package
  * with no release at `version`, or one whose files changed, leaves every
- * package as packed.
+ * package as packed. So does a release whose promotion stopped before it
+ * moved `latest`: its tag may name another commit, so this build could never
+ * finish it.
  */
 export async function keepRelease({ directory, version, lookup, download }) {
   const releases = [];
   for (const file of (await readdir(directory)).filter((name) => name.endsWith(".tgz")).sort()) {
     const path = join(directory, file);
     const { name } = readTarballManifest(path);
-    const released = (await lookup(name)).versions[version];
-    if (!released?.dist?.tarball) return false;
+    const metadata = await lookup(name);
+    const released = metadata.versions[version];
+    const latest = metadata["dist-tags"]?.latest;
+    if (!released?.dist?.tarball || !semver.valid(latest) || semver.lt(latest, version)) return false;
     const contents = await download(released.dist);
     if (!samePackage(await readFile(path), contents)) return false;
     releases.push({ path, contents });

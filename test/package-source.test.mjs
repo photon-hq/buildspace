@@ -163,9 +163,9 @@ test("a build keeps the latest release only when every package holds its files",
     "@photon-hq/adapter-api": readFileSync(pack(join(root, "released"), manifest("@photon-hq/adapter-api", "1.1.0"))),
     "@photon-hq/adapter-query-api": readFileSync(pack(join(root, "released"), manifest("@photon-hq/adapter-query-api", "1.1.0"))),
   };
-  const registry = (names) => Object.fromEntries(names.map((name) => [
+  const registry = (names, latest = "1.1.0") => Object.fromEntries(names.map((name) => [
     name,
-    { versions: { "1.1.0": { dist: { tarball: `https://registry.test/${encodeURIComponent(name)}`, integrity: integrity(released[name]) } } } },
+    { versions: { "1.1.0": { dist: { tarball: `https://registry.test/${encodeURIComponent(name)}`, integrity: integrity(released[name]) } } }, "dist-tags": { latest } },
   ]));
   const download = async ({ tarball }) => released[decodeURIComponent(tarball.slice("https://registry.test/".length))];
   const build = (extra = {}) => {
@@ -192,6 +192,15 @@ test("a build keeps the latest release only when every package holds its files",
   const partial = async (name) => registry(["@photon-hq/adapter-api"])[name] ?? { versions: {}, "dist-tags": {} };
   assert.equal(await keepRelease({ directory, version: "1.1.0", lookup: partial, download }), false);
   assert.equal(readTarballManifest(join(directory, "photon-hq-adapter-api-1.2.0.tgz")).version, "1.2.0");
+
+  // A release whose promotion stopped before it moved `latest` is not kept:
+  // its tag may name another commit, so this build could never finish it.
+  build();
+  const unfinished = async (name) => ({ ...registry(Object.keys(released))[name], ...(name === "@photon-hq/adapter-query-api" && { "dist-tags": { latest: "1.0.0" } }) });
+  assert.equal(await keepRelease({ directory, version: "1.1.0", lookup: unfinished, download }), false);
+  assert.equal(readTarballManifest(join(directory, "photon-hq-adapter-api-1.2.0.tgz")).version, "1.2.0");
+  const untagged = async (name) => ({ ...registry(Object.keys(released))[name], "dist-tags": {} });
+  assert.equal(await keepRelease({ directory, version: "1.1.0", lookup: untagged, download }), false);
 });
 
 test("writing a file the pack already holds replaces it", () => {
