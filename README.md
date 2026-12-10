@@ -825,7 +825,7 @@ jobs:
   npm package that is not `private`, a library crate, or a buf module named
   `buf.build/photon-hq/<module>`, whose SDKs are `@buf/photon-hq_<module>.*`.
 - Services and the commits they run come from application-manifest
-  (`clusters/photon-production` and `clusters/photon-staging-usw2`); main is each
+  (`clusters/photon-production-usw2` and `clusters/photon-staging-usw2`); main is each
   service repository's default branch. Uses are read from every
   `pnpm-lock.yaml` and `Cargo.lock` in that commit, transitive ones and npm
   aliases included, and an indirect use names the direct dependency it comes

@@ -205,15 +205,15 @@ test("renders one table per package; buf SDK versions show the module commit and
 test("reads deployment refs, main heads and each commit's lockfiles once", async () => {
   const sha = (n) => String(n).repeat(40);
   const files = {
-    "repos/photon-hq/application-manifest/contents/clusters/photon-production?ref=main": [{ type: "dir", name: "aerial" }, { type: "dir", name: "hidden" }, { type: "dir", name: "manifest" }, { type: "file", name: "README.md" }],
+    "repos/photon-hq/application-manifest/contents/clusters/photon-production-usw2?ref=main": [{ type: "dir", name: "aerial" }, { type: "dir", name: "hidden" }, { type: "dir", name: "manifest" }, { type: "file", name: "README.md" }],
     "repos/photon-hq/application-manifest/contents/clusters/photon-staging-usw2?ref=main": [{ type: "dir", name: "aerial" }, { type: "dir", name: "voice" }],
-    "repos/photon-hq/application-manifest/contents/clusters/photon-production/aerial/deployment-ref.yaml?ref=main": stringify({ deployment: { repoURL: "https://github.com/photon-hq/aerial", ref: sha(1) } }),
+    "repos/photon-hq/application-manifest/contents/clusters/photon-production-usw2/aerial/deployment-ref.yaml?ref=main": stringify({ deployment: { repoURL: "https://github.com/photon-hq/aerial", ref: sha(1) } }),
     "repos/photon-hq/application-manifest/contents/clusters/photon-staging-usw2/aerial/deployment-ref.yaml?ref=main": stringify({ deployment: { repoURL: "https://github.com/photon-hq/aerial", ref: sha(2) } }),
     "repos/photon-hq/application-manifest/contents/clusters/photon-staging-usw2/voice/deployment-ref.yaml?ref=main": stringify({ deployment: { repoURL: "https://github.com/photon-hq/voice", ref: sha(3) } }),
     "repos/photon-hq/aerial/commits/HEAD": sha(2),
     "repos/photon-hq/voice/commits/HEAD": sha(4),
-    "repos/photon-hq/application-manifest/contents/clusters/photon-production/hidden/deployment-ref.yaml?ref=main": stringify({ deployment: { repoURL: "https://github.com/photon-hq/hidden", ref: sha(5) } }),
-    "repos/photon-hq/application-manifest/contents/clusters/photon-production/manifest/deployment-ref.yaml?ref=main": stringify({ deployment: { repoURL: "https://github.com/photon-hq/manifest", ref: sha(6) } }),
+    "repos/photon-hq/application-manifest/contents/clusters/photon-production-usw2/hidden/deployment-ref.yaml?ref=main": stringify({ deployment: { repoURL: "https://github.com/photon-hq/hidden", ref: sha(5) } }),
+    "repos/photon-hq/application-manifest/contents/clusters/photon-production-usw2/manifest/deployment-ref.yaml?ref=main": stringify({ deployment: { repoURL: "https://github.com/photon-hq/manifest", ref: sha(6) } }),
     "repos/photon-hq/manifest/commits/HEAD": sha(6),
     ...Object.fromEntries([[1, "pnpm-lock.yaml"], [2, "pnpm-lock.yaml"], [3, "pnpm-lock.yaml"], [4, "server/pnpm-lock.yaml"], [6, "package-lock.json"]].map(([n, path]) =>
       [`repos/photon-hq/${n === 6 ? "manifest" : n >= 3 ? "voice" : "aerial"}/git/trees/${sha(n)}?recursive=1`,
