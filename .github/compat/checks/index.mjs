@@ -15,6 +15,7 @@
 // emits needs an entry. `inconclusive` holds findings of the same shape for
 // what the check could not decide. `unmet` holds machine-readable conditions
 // that would change the result, { type, ...fields }, for M4 to re-run on.
+import callAllowlist from "./call-allowlist.mjs";
 import runningCommit from "./running-commit.mjs";
 
-export const CHECKS = [runningCommit];
+export const CHECKS = [runningCommit, callAllowlist];

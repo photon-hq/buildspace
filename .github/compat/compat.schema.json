@@ -49,7 +49,7 @@
         "additionalProperties": false,
         "required": ["check", "reason"],
         "properties": {
-          "check": { "enum": ["running-commit"] },
+          "check": { "enum": ["running-commit", "call-allowlist"] },
           "key": { "type": "string" },
           "location": { "type": "string", "description": "A path glob" },
           "app": { "type": "string" },

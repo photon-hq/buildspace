@@ -905,13 +905,62 @@ An organization ruleset requires it on pull requests. A repository's
   - `contains`: `branch` of `repository` contains `commit`.
   - `running`: `service` runs a commit containing `contains` in `environment`.
   - `manifest`: application-manifest's `path` in `environment` contains `contains`.
-- Never runs the caller's code: it reads the checkout with git. A merge queue, a
-  public repository, a fork's pull request and a Dependabot run are not checked.
+  - `allowed`: `environment` lets `principal` call `rpc` on `service`.
+  - `not-called`: no commit `environment` runs of `service` calls `rpc`.
+- Never runs the caller's code: it reads the checkout with git, and **Usage**
+  installs its dependencies with scripts and pnpmfiles off and parses it. A merge
+  queue, a public repository, a fork's pull request and a Dependabot run are not
+  checked.
 - Reads other repositories with the read-only Compat GitHub App: its client ID in
   the organization variable `COMPAT_APP_CLIENT_ID`, its key in the organization
   secret `COMPAT_APP_PRIVATE_KEY`, and only Contents: read and Deployments: read.
   Without them every check is undecided, which only reports until a check is
   required.
+- Installs packages with `COMPAT_PACKAGES_READ_TOKEN` (GitHub Packages of every
+  repository; without it, the job's token) and `BUF_TOKEN` (Buf's generated npm
+  packages).
+
+#### Call allowlist
+
+Every RPC the code calls must be allowed, in the target environment, by the
+AuthorizationPolicies of the Service its URL variable names, and that Service
+must exist. **Usage** lists what the checked commit calls (`.github/compat/proto-usage`,
+wrapper packages included). The check renders application-manifest with
+`kustomize build`, follows each workload's env var (`value`, ConfigMap, field
+reference) to the Service, and decides the call as Istio ambient does: the
+waypoint's policies for the Service (paths, methods, ports, DENY first, `*`
+wildcards), then the pod's ztunnel policies for the caller (or the waypoint).
+Retained Restate revisions run older commits and are not the checked one's; one
+pinned by hand (`photon.codes/callback-revision`) names no commit, so a change
+that touches its app leaves it undecided.
+
+- A call is reported when a policy denies it (`not-allowed`) or its URL names no
+  Service (`url-no-service`); the finding names the policy to add the path to.
+  A variable no workload sets is the config check's to report.
+- Undecided: a URL from a Secret or built at run time, a client whose base URL
+  is not an env var or literal, `ipBlocks` and `when` conditions, an app that did
+  not render, and gaps in the usage list.
+- On an application-manifest pull request it checks the other way: for each app
+  whose workloads or callee Services the change touches, every commit the
+  environment runs (and every retained Restate revision) is checked before and
+  after; a call the change breaks is reported (`still-called`, `url-broken`).
+- When one image runs as several workloads, or a repository builds several apps
+  or publishes a package it does not run, map the code to workloads with `roles`
+  in `.github/compat.yaml`. Code no role claims runs everywhere.
+
+#### Cache
+
+`ctx.cached` keeps a result per `kind` (tool and version), repository and commit,
+in memory and in the S3 bucket `COMPAT_CACHE_BUCKET`, under
+`compat/v1/<kind>/<owner>/<repo>/<sha>.json`. An entry is written once and never
+changes. Every run of `compat.yml` may read it (role
+`COMPAT_CACHE_READ_ROLE_ARN`); only `compat.yml` on main may write it (role
+`COMPAT_CACHE_WRITE_ROLE_ARN`, pinned by `job_workflow_ref`), and never the
+checked commit's own result. application-manifest's `compat-cache.yml` runs
+`compat.yml` with `mode: produce` after every deploy, so the usage list of every
+running commit is already there; run it by hand to backfill. Without the
+variables a job computes what it needs. The bucket and roles are in infra-tf
+(`aws/photon-production-usw2/compat-cache.tf`).
 
 #### Per-repository config
 
@@ -927,6 +976,7 @@ apps:
       example-worker: { role: worker }
     roles:                         # the code each role runs
       worker: { paths: ["src/worker/**"] }
+      plugin: { paths: ["packages/plugin/**"] }   # published, run by no workload
 wrappers: ["@photon-hq/example-plugin"]   # packages that call other services
 exemptions:
   - check: running-commit
@@ -948,6 +998,8 @@ the repository's apps must be in the checked commit, which catches a hotfix that
 never reached main. A check starts with `mode: "hint"`. It reads other
 repositories through `ctx.readFile` and `ctx.listFiles`, running commits through
 `ctx.runningCommits`, and computes per-commit results through `ctx.cached`.
+`checks/call-allowlist.mjs` replays five real fixes from
+`fixtures/call-allowlist/` (staging as rendered, and the caller's usage list).
 
 #### Release preflight
 
@@ -959,16 +1011,21 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+      packages: read
+      id-token: write    # the compat cache's roles
     with:
       target: production
       ref: ${{ inputs.request-sha }}
       app: ${{ inputs.app }}
     secrets:
       COMPAT_APP_PRIVATE_KEY: ${{ secrets.COMPAT_APP_PRIVATE_KEY }}
+      COMPAT_PACKAGES_READ_TOKEN: ${{ secrets.COMPAT_PACKAGES_READ_TOKEN }}
+      BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
 ```
 
 Local tests: `node --test .github/compat/*.test.mjs` (after
-`npm ci --prefix .github/blocks/check-production-dependencies`) and
+`npm ci --prefix .github/blocks/check-production-dependencies` and
+`npm ci --prefix .github/compat/proto-usage`) and
 `python3 -m unittest test.test_compat_workflow`.
 
 ---

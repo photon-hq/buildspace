@@ -4,7 +4,8 @@
 // applicable check in parallel jobs, then `report`.
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { appendFile, readdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -104,8 +105,55 @@ export async function plan({ api, git, repository, target, commit, head = commit
   return context;
 }
 
+/** compat/v1/<kind>@<tool version>/<owner>/<repo>/<sha>.json; entries never change once written. */
+export const cacheKey = (kind, repository, sha) =>
+  `compat/v1/${encodeURIComponent(kind)}/${repository.split("/").map(encodeURIComponent).join("/")}/${sha}.json`;
+
+/**
+ * The S3 cache through the AWS CLI. Reads use the job's credentials (the
+ * read role); writes use COMPAT_CACHE_WRITE_* (the write role, which only
+ * compat.yml on buildspace's main can assume) and never replace an entry.
+ * Without a bucket there is no store; a failed read or write only logs.
+ */
+export function s3Store({ bucket = process.env.COMPAT_CACHE_BUCKET, env = process.env, run = exec, dir = env.RUNNER_TEMP ?? tmpdir(), log = console.log } = {}) {
+  if (!bucket) return undefined;
+  const write = env.COMPAT_CACHE_WRITE_ACCESS_KEY_ID && {
+    ...env, AWS_ACCESS_KEY_ID: env.COMPAT_CACHE_WRITE_ACCESS_KEY_ID,
+    AWS_SECRET_ACCESS_KEY: env.COMPAT_CACHE_WRITE_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN: env.COMPAT_CACHE_WRITE_SESSION_TOKEN,
+  };
+  const file = () => join(dir, `cache-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
+  return {
+    async get(key) {
+      const path = file();
+      try {
+        await run("aws", ["s3api", "get-object", "--bucket", bucket, "--key", key, path], { env });
+        return JSON.parse(await readFile(path, "utf8"));
+      } catch (error) {
+        if (!/NoSuchKey|Not Found|\(404\)/.test(`${error.stderr ?? ""}${error.message}`)) log(`::warning::Compat cache read of ${key} failed: ${String(error.stderr || error.message).trim().split("\n")[0]}`);
+        return undefined;
+      } finally {
+        await rm(path, { force: true });
+      }
+    },
+    async put(key, value) {
+      if (!write) return;
+      const path = file();
+      try {
+        await writeFile(path, JSON.stringify(value));
+        await run("aws", ["s3api", "put-object", "--bucket", bucket, "--key", key, "--body", path, "--content-type", "application/json", "--if-none-match", "*"], { env: write });
+      } catch (error) {
+        // Already there: an entry for a commit never changes, so the first write stands.
+        if (!/PreconditionFailed|ConditionalRequestConflict|\(412\)|\(409\)/.test(`${error.stderr ?? ""}${error.message}`))
+          log(`::warning::Compat cache write of ${key} failed: ${String(error.stderr || error.message).trim().split("\n")[0]}`);
+      } finally {
+        await rm(path, { force: true });
+      }
+    },
+  };
+}
+
 /** What a check sees: the plan, the running commits, and readers for other repositories and the local clone. */
-export function checkContext(context, check, { api, git }) {
+export function checkContext(context, check, { api, git, store = s3Store() }) {
   const running = new Map();
   const cache = new Map();
   const looked = [];
@@ -113,6 +161,8 @@ export function checkContext(context, check, { api, git }) {
     repository: context.repository, target: context.target, commit: context.commit, head: context.head,
     base: context.base, branch: context.branch, pr: context.pr, apps: context.apps,
     deployments: context.deployments, config: context.config,
+    // An application-manifest pull request's { base, head } (the plan's, ENG-5027).
+    manifest: context.manifest,
     environments: check.environments?.[context.target] ?? [context.target],
     looked,
     /** { commits, confirmation } for a service, read once per job. */
@@ -128,11 +178,24 @@ export function checkContext(context, check, { api, git }) {
       }
       return running.get(key);
     },
-    // ponytail: kept for this job only; the S3 backend (decided 2026-12-09) shares it across jobs and repositories.
-    /** Compute once per repository commit; `kind` names the tool and its version. */
+    /**
+     * Compute once per repository commit; `kind` names the tool and its
+     * version. Kept in memory for the job and, with a store, in S3 for every
+     * job. The checked commit's own result is never stored: it is the
+     * caller's code, and only commits an environment runs are.
+     */
     cached(kind, { repository, sha }, compute) {
-      const key = `${kind}/${repository}/${sha}`;
-      if (!cache.has(key)) cache.set(key, Promise.resolve().then(compute).catch((error) => { cache.delete(key); throw error; }));
+      const key = cacheKey(kind, repository, sha);
+      if (!cache.has(key)) {
+        const own = sha === context.commit || sha === context.head;
+        cache.set(key, (async () => {
+          const hit = await store?.get(key);
+          if (hit !== undefined) return hit;
+          const value = await compute();
+          if (!own) await store?.put(key, value);
+          return value;
+        })().catch((error) => { cache.delete(key); throw error; }));
+      }
       return cache.get(key);
     },
     readFile: (repository, sha, path) =>
@@ -151,8 +214,8 @@ export function checkContext(context, check, { api, git }) {
 }
 
 /** Run one check and decide what its result means for the target. */
-export async function runCheck(check, context, { api, git, today = new Date().toISOString().slice(0, 10) }) {
-  const ctx = checkContext(context, check, { api, git });
+export async function runCheck(check, context, { api, git, store, today = new Date().toISOString().slice(0, 10) }) {
+  const ctx = checkContext(context, check, { api, git, ...(store !== undefined && { store }) });
   let outcome;
   try {
     outcome = await check.evaluate(ctx);
@@ -359,8 +422,12 @@ async function main([command, id]) {
       console.log(`Comment: ${await publishComment({ api, write: githubWriter(env.GH_TOKEN), repository: env.GITHUB_REPOSITORY, pr, body, create })}`);
     }
     console.log(body);
+  } else if (command === "produce") {
+    const { produce } = await import("./produce.mjs");
+    const { commits, failed } = await produce({ api, git: git() });
+    console.log(`Running commits: ${commits}; not cached: ${failed}`);
   } else {
-    throw new Error("Usage: compat.mjs plan | check <id> | report");
+    throw new Error("Usage: compat.mjs plan | check <id> | report | produce");
   }
 }
 

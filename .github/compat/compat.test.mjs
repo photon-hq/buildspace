@@ -74,7 +74,7 @@ async function fixture(t) {
 
 const planFor = (f, overrides = {}) => plan({
   api: fakeApi(f.table), git: f.git, repository: REPO, target: "staging", commit: f.P, head: f.P,
-  base: f.B, branch: "main", pr: 7, ...overrides,
+  base: f.B, branch: "main", pr: 7, checks: [runningCommit], ...overrides,
 });
 
 test("Argo's status confirms a deployment only when every listed digest belongs to it", () => {

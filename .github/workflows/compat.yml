@@ -9,10 +9,21 @@ name: Compat
 #   and lists the checks that apply.
 # - Each check runs in a job of its own, in parallel, so the pull request
 #   lists them one by one.
+# - Usage installs the commit's dependencies without running any of their
+#   scripts and lists what its code calls (proto-usage), for the call
+#   allowlist check.
 # - Report writes one pull request comment, updated in place, and uploads
 #   compat-result: every check's result and its unmet conditions, for M4.
 #
-# No job runs the pull request's code: they read it with git only. A check is
+# With `mode: produce` (application-manifest, after each deploy) it instead
+# computes the usage list of every commit staging and production run and
+# stores it in the S3 cache, so checks read it instead of computing it.
+#
+# No job runs the pull request's code: they read it with git, and Usage only
+# installs packages with scripts off and parses the code. Only Check and
+# Produce may write the cache, and only from this workflow on main (the IAM
+# role's trust policy pins it); the checked commit's own list is never
+# stored. A check is
 # a hint until its `mode` in .github/compat/checks is "required": a hint never
 # fails the workflow, and an undecided result fails only a promotion.
 on:
@@ -32,10 +43,20 @@ on:
         description: Check this application-manifest app only, as release-preflight does
         type: string
         default: ''
+      mode:
+        description: check, or produce (fill the S3 cache with the usage lists of every running commit)
+        type: string
+        default: check
     secrets:
       COMPAT_APP_PRIVATE_KEY:
         required: false
         description: Private key of the read-only Compat GitHub App; its client ID is the COMPAT_APP_CLIENT_ID variable
+      COMPAT_PACKAGES_READ_TOKEN:
+        required: false
+        description: Reads GitHub Packages of every repository, to install a commit's dependencies; without it the job's own token reads this repository's
+      BUF_TOKEN:
+        required: false
+        description: Reads Buf's generated npm packages (buf.build/gen/npm/v1)
     outputs:
       blocking:
         description: Whether a required check failed
@@ -56,10 +77,15 @@ env:
     github.event.pull_request.head.repo.full_name == github.repository &&
     github.actor != 'dependabot[bot]')) }}
   COMMIT: ${{ inputs.ref || github.sha }}
+  # The S3 cache (ENG-5853); unset, every job computes for itself.
+  COMPAT_CACHE_BUCKET: ${{ vars.COMPAT_CACHE_BUCKET }}
+  KUSTOMIZE_VERSION: v5.8.1
+  KUSTOMIZE_SHA256: 029a7f0f4e1932c52a0476cf02a0fd855c0bb85694b82c338fc648dcb53a819d
 
 jobs:
   plan:
     name: Plan
+    if: inputs.mode != 'produce'
     runs-on: ubuntu-24.04
     # The step timeouts add up to less, so a hung step fails alone.
     timeout-minutes: 20
@@ -139,17 +165,78 @@ jobs:
           retention-days: 7
           overwrite: true
 
+  usage:
+    name: Usage
+    needs: plan
+    # What the candidate commit calls. An application-manifest pull request
+    # checks the commits that run instead, in Check.
+    if: contains(needs.plan.outputs.checks, '"id":"call-allowlist"') && github.repository != 'photon-hq/application-manifest'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # A failure leaves no usage list, and the check says so.
+    continue-on-error: true
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Fetch the tools of this workflow's commit
+        timeout-minutes: 2
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git init -q "$RUNNER_TEMP/buildspace"
+          git -C "$RUNNER_TEMP/buildspace" fetch -q --depth 1 "https://github.com/$WORKFLOW_REPOSITORY" "$WORKFLOW_SHA"
+          git -C "$RUNNER_TEMP/buildspace" checkout -q FETCH_HEAD
+          npm ci --prefix "$RUNNER_TEMP/buildspace/.github/blocks/check-production-dependencies" --ignore-scripts --no-audit --no-fund
+          npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/proto-usage" --ignore-scripts --no-audit --no-fund
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        timeout-minutes: 2
+        with:
+          node-version: 24
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 3
+        with:
+          ref: ${{ env.COMMIT }}
+          path: candidate
+          persist-credentials: false
+      # Install without lifecycle scripts or a pnpmfile, then parse: none of the commit's code runs.
+      - name: List what the commit calls
+        timeout-minutes: 20
+        env:
+          PACKAGES_READ_TOKEN: ${{ secrets.COMPAT_PACKAGES_READ_TOKEN || github.token }}
+          BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/compat/collect"
+          node "$RUNNER_TEMP/buildspace/.github/compat/usage.mjs" checkout "$GITHUB_WORKSPACE/candidate" "$RUNNER_TEMP/compat/collect/usage.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: compat-collect-usage
+          path: ${{ runner.temp }}/compat/collect/usage.json
+          retention-days: 7
+          overwrite: true
+
   check:
     name: ${{ matrix.check.title }}
-    needs: plan
-    if: needs.plan.outputs.checks != '[]'
+    needs: [plan, usage]
+    # After Usage, whether it ran, failed or was skipped.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.checks != '[]' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # An application-manifest pull request may analyze running commits the cache lacks.
+    timeout-minutes: 50
     # A hint never fails the workflow; a required check fails closed, also
     # when its job breaks before deciding.
     continue-on-error: ${{ !matrix.check.required }}
     permissions:
       contents: read
+      packages: read
+      # For the S3 cache's roles only.
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -167,6 +254,7 @@ jobs:
           git -C "$RUNNER_TEMP/buildspace" fetch -q --depth 1 "https://github.com/$WORKFLOW_REPOSITORY" "$WORKFLOW_SHA"
           git -C "$RUNNER_TEMP/buildspace" checkout -q FETCH_HEAD
           npm ci --prefix "$RUNNER_TEMP/buildspace/.github/blocks/check-production-dependencies" --ignore-scripts --no-audit --no-fund
+          npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/proto-usage" --ignore-scripts --no-audit --no-fund
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         timeout-minutes: 2
         with:
@@ -182,6 +270,43 @@ jobs:
         with:
           name: compat-context
           path: ${{ runner.temp }}/compat
+      # What the jobs before collected: Usage's usage.json, and others'.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          pattern: compat-collect-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/compat/collect
+      - name: Install checksum-pinned Kustomize
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          curl -fsSL --retry 3 "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F$KUSTOMIZE_VERSION/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" -o kustomize.tar.gz
+          echo "$KUSTOMIZE_SHA256  kustomize.tar.gz" | sha256sum --check
+          tar -xzf kustomize.tar.gz kustomize
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      # Writes need the write role, which only this workflow on main can
+      # assume; its credentials stay in a step output. Reads use the read role.
+      - name: Assume the cache's write role
+        id: cache-write
+        if: env.COMPAT_CACHE_BUCKET != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: aws-actions/configure-aws-credentials@633526dcc9c26211a4282d6d8de3d8b5cb7ad07b
+        with:
+          role-to-assume: ${{ vars.COMPAT_CACHE_WRITE_ROLE_ARN }}
+          aws-region: us-west-2
+          output-credentials: true
+      - name: Assume the cache's read role
+        if: env.COMPAT_CACHE_BUCKET != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: aws-actions/configure-aws-credentials@633526dcc9c26211a4282d6d8de3d8b5cb7ad07b
+        with:
+          role-to-assume: ${{ vars.COMPAT_CACHE_READ_ROLE_ARN }}
+          aws-region: us-west-2
       # Without a token the check still runs, and what it cannot read is undecided.
       - name: Create a read-only token for application-manifest and the service repositories
         id: token
@@ -195,10 +320,15 @@ jobs:
           permission-contents: read
           permission-deployments: read
       - name: Run the check
-        timeout-minutes: 12
+        timeout-minutes: 30
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           CHECK: ${{ matrix.check.id }}
+          PACKAGES_READ_TOKEN: ${{ secrets.COMPAT_PACKAGES_READ_TOKEN || github.token }}
+          BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
+          COMPAT_CACHE_WRITE_ACCESS_KEY_ID: ${{ steps.cache-write.outputs.aws-access-key-id }}
+          COMPAT_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ steps.cache-write.outputs.aws-secret-access-key }}
+          COMPAT_CACHE_WRITE_SESSION_TOKEN: ${{ steps.cache-write.outputs.aws-session-token }}
         run: OUT="$RUNNER_TEMP/compat" node "$RUNNER_TEMP/buildspace/.github/compat/compat.mjs" check "$CHECK"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -215,7 +345,7 @@ jobs:
     name: Report
     needs: [plan, check]
     # Runs whatever happened before, so a broken plan or check is reported.
-    if: always()
+    if: always() && inputs.mode != 'produce'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -299,3 +429,73 @@ jobs:
           fi
           echo "blocking=true" >> "$GITHUB_OUTPUT"
           exit 1
+
+  produce:
+    name: Produce
+    if: inputs.mode == 'produce'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    # One at a time: a later run finds what an earlier one stored.
+    concurrency:
+      group: compat-produce
+      queue: max
+    steps:
+      - name: Fetch the tools of this workflow's commit
+        timeout-minutes: 2
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git init -q "$RUNNER_TEMP/buildspace"
+          git -C "$RUNNER_TEMP/buildspace" fetch -q --depth 1 "https://github.com/$WORKFLOW_REPOSITORY" "$WORKFLOW_SHA"
+          git -C "$RUNNER_TEMP/buildspace" checkout -q FETCH_HEAD
+          npm ci --prefix "$RUNNER_TEMP/buildspace/.github/blocks/check-production-dependencies" --ignore-scripts --no-audit --no-fund
+          npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/proto-usage" --ignore-scripts --no-audit --no-fund
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        timeout-minutes: 2
+        with:
+          node-version: 24
+      - name: Install checksum-pinned Kustomize
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          curl -fsSL --retry 3 "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F$KUSTOMIZE_VERSION/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" -o kustomize.tar.gz
+          echo "$KUSTOMIZE_SHA256  kustomize.tar.gz" | sha256sum --check
+          tar -xzf kustomize.tar.gz kustomize
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: Create a read-only token for application-manifest and the service repositories
+        id: token
+        timeout-minutes: 1
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ vars.COMPAT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.COMPAT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+          permission-deployments: read
+      - name: Assume the cache's write role
+        id: cache-write
+        timeout-minutes: 1
+        uses: aws-actions/configure-aws-credentials@633526dcc9c26211a4282d6d8de3d8b5cb7ad07b
+        with:
+          role-to-assume: ${{ vars.COMPAT_CACHE_WRITE_ROLE_ARN }}
+          aws-region: us-west-2
+          role-duration-seconds: 7200
+          output-credentials: true
+      - name: Store the usage list of every running commit
+        timeout-minutes: 110
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          PACKAGES_READ_TOKEN: ${{ secrets.COMPAT_PACKAGES_READ_TOKEN || github.token }}
+          BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
+          COMPAT_CACHE_WRITE_ACCESS_KEY_ID: ${{ steps.cache-write.outputs.aws-access-key-id }}
+          COMPAT_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ steps.cache-write.outputs.aws-secret-access-key }}
+          COMPAT_CACHE_WRITE_SESSION_TOKEN: ${{ steps.cache-write.outputs.aws-session-token }}
+        run: OUT="$RUNNER_TEMP/compat" node "$RUNNER_TEMP/buildspace/.github/compat/compat.mjs" produce

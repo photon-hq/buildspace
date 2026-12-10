@@ -1,0 +1,330 @@
+// Call allowlist (ENG-5853): every RPC the code calls must be allowed by the
+// callee's AuthorizationPolicy in the target environment, through the
+// Service its URL variable names, and that Service must exist.
+//
+// On a service repository it checks the candidate commit's usage list (the
+// `usage` job's artifact) against application-manifest's main. On an
+// application-manifest pull request it checks the other way: what every
+// running commit calls, before and after the change; only calls the change
+// breaks are reported.
+import { existsSync, readFileSync } from "node:fs";
+import { join, matchesGlob } from "node:path";
+import { ENVIRONMENTS } from "../../package-consumers/consumers.mjs";
+import { parseYaml } from "../../blocks/check-production-dependencies/lockfiles.mjs";
+import { CONFIG_PATH } from "../config.mjs";
+import { checkoutManifest, renderEnvironment, workloads } from "../manifest.mjs";
+import { authorize, meshIndex, resolveUrl, serviceFacts } from "../policy.mjs";
+import { ROOTS } from "../running.mjs";
+import { usageOf } from "../usage.mjs";
+
+const short = (sha) => (sha ?? "").slice(0, 7);
+const at = (site) => site ? `${site.file}:${site.line}` : undefined;
+const serviceOf = (rpc) => rpc.split("/")[1];
+
+/** Whether a workload with `role` runs code in `file`: its role's paths, or code no role claims. */
+export function runs(file, role, roles = {}) {
+  if (!role) return true;
+  const claimed = Object.entries(roles).filter(([, entry]) => entry.paths.some((glob) => matchesGlob(file, glob)));
+  return !claimed.length || claimed.some(([name]) => name === role);
+}
+
+/** The RPCs a workload's code calls, by proto service: Map<service, Map<rpc, sites>>. */
+export function callsOf(usage, role, roles) {
+  const calls = new Map();
+  for (const { rpc, sites } of usage.uses?.rpcs ?? []) {
+    const mine = sites.filter((site) => runs(site.file, role, roles));
+    if (!mine.length) continue;
+    const service = serviceOf(rpc);
+    if (!calls.has(service)) calls.set(service, new Map());
+    calls.get(service).set(rpc, mine);
+  }
+  return calls;
+}
+
+/** The URLs a workload's client for `service` may use: [{ variable?, holds, site }], or { untraced }. */
+function targetsOf(usage, service, workload) {
+  const bindings = (usage.bindings ?? []).filter((binding) => binding.service === service);
+  if (!bindings.length) return { untraced: true };
+  const targets = [];
+  const seen = new Set();
+  for (const binding of bindings) {
+    const variable = binding.origin?.env;
+    if (!variable) continue;
+    for (const container of workload.containers) {
+      const holds = container.env[variable];
+      const id = `${variable}=${JSON.stringify(holds)}`;
+      if (!holds || seen.has(id)) continue;
+      seen.add(id);
+      targets.push({ variable, holds, site: binding.sites?.[0] });
+    }
+  }
+  // A literal is the URL only when no variable in front of it is set.
+  if (!targets.length) {
+    for (const binding of bindings) {
+      if (binding.origin?.literal !== undefined) targets.push({ holds: { value: binding.origin.literal }, site: binding.sites?.[0] });
+      else if (binding.origin?.pattern !== undefined) targets.push({ holds: { pattern: binding.origin.pattern }, site: binding.sites?.[0] });
+    }
+  }
+  return { targets };
+}
+
+/**
+ * The findings for one app's workloads in one environment, given what its
+ * commit calls. Each finding's `key` identifies the call, so a reverse check
+ * can tell which ones a change introduced.
+ */
+export function evaluateApp({ index, environment, app, workloads: list, usage, appConfig = {} }) {
+  const findings = new Map();
+  const inconclusive = new Map();
+  const add = (map, finding) => { if (!map.has(finding.key)) map.set(finding.key, finding); };
+  for (const workload of list) {
+    const principal = `cluster.local/ns/${workload.namespace}/sa/${workload.serviceAccount}`;
+    const role = appConfig.workloads?.[workload.name]?.role;
+    const base = { app, environment, workload: workload.name, principal };
+    for (const [service, rpcs] of callsOf(usage, role, appConfig.roles)) {
+      const { untraced, targets } = targetsOf(usage, service, workload);
+      if (untraced) {
+        const [rpc, sites] = rpcs.entries().next().value;
+        add(inconclusive, { kind: "url-untraced", key: `${environment}/${app}/${service}`, ...base, service, rpc, location: at(sites[0]) });
+        continue;
+      }
+      for (const { variable, holds, site } of targets) {
+        const where = { ...base, variable, location: at(site) };
+        if (holds.value === undefined) {
+          add(inconclusive, { kind: "url-unreadable", key: `${environment}/${app}/${workload.name}/${variable ?? holds.pattern}`, ...where, holds });
+          continue;
+        }
+        const resolved = resolveUrl(index, holds.value, workload.namespace);
+        if (resolved.external) continue;
+        if (resolved.missing) {
+          const namespace = resolved.key?.split("/")[0];
+          // A callee whose app did not render may well have the Service.
+          const unseen = index.failed.length && namespace && !index.namespaces.has(namespace);
+          add(unseen ? inconclusive : findings, {
+            kind: unseen ? "callee-unrendered" : "url-no-service",
+            key: `${environment}/${app}/${workload.name}/${variable}`, ...where, url: holds.value, reason: resolved.missing, failed: index.failed,
+          });
+          continue;
+        }
+        for (const [rpc, sites] of rpcs) {
+          const result = authorize(index, resolved, { principal, path: rpc });
+          if (result.decision === "allow") continue;
+          const finding = {
+            ...base, variable, service: resolved.key, rpc, hop: result.hop, policy: result.policy, allows: result.allows,
+            reason: result.reason, location: at(sites[0]), sites: sites.length,
+            key: `${environment}/${principal}->${resolved.key}${rpc}`,
+          };
+          add(result.decision === "deny" ? findings : inconclusive, { kind: result.decision === "deny" ? "not-allowed" : "policy-undecided", ...finding });
+        }
+      }
+    }
+  }
+  return { findings: [...findings.values()], inconclusive: [...inconclusive.values()] };
+}
+
+/**
+ * A retained Restate revision runs an older commit than the deployment-ref:
+ * the operator's (app.kubernetes.io/version, the commit) or one pinned by hand
+ * (photon.codes/callback-revision, an image digest only).
+ */
+export const retained = (workload) => Boolean(workload.version || workload.labels?.["photon.codes/callback-revision"]);
+
+/** Gaps in a usage list that leave calls unknown. Restate's are not this check's. */
+export const usageGaps = (usage) => (usage.gaps ?? []).filter((gap) => !gap.gap.startsWith("restate-"));
+
+/** The candidate commit's usage list, as the `usage` job left it. */
+export function collectedUsage(dir = join(process.env.OUT ?? ".", "collect")) {
+  const path = join(dir, "usage.json");
+  return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
+}
+
+async function forward(ctx, deps) {
+  const findings = [];
+  const inconclusive = [];
+  const unmet = [];
+  const usage = deps.loadUsage(ctx);
+  if (!usage) return { inconclusive: [{ kind: "usage-unavailable", repository: ctx.repository, sha: ctx.commit }] };
+  for (const gap of usageGaps(usage)) inconclusive.push({ kind: "usage-gap", key: `${gap.gap}/${gap.package ?? gap.service ?? ""}`, ...gap, location: at(gap.sites?.[0]) });
+  const dir = await deps.checkout(ctx, "main");
+  for (const environment of ctx.environments) {
+    const rendered = await deps.render(dir, environment);
+    const index = meshIndex(rendered);
+    for (const app of ctx.apps) {
+      if (!ctx.deployments[environment]?.[app]) continue;
+      const objects = rendered.get(app);
+      if (!Array.isArray(objects)) {
+        inconclusive.push({ kind: "app-unrendered", key: `${environment}/${app}`, app, environment, reason: objects?.error ?? "not in application-manifest" });
+        continue;
+      }
+      // Retained Restate revisions run older commits, not this one.
+      const result = evaluateApp({ index, environment, app, workloads: workloads(objects).filter((workload) => !retained(workload)), usage, appConfig: ctx.config.apps?.[app] });
+      findings.push(...result.findings);
+      inconclusive.push(...result.inconclusive);
+      for (const finding of result.findings)
+        if (finding.kind === "not-allowed") unmet.push({ type: "allowed", environment, principal: finding.principal, service: finding.service, rpc: finding.rpc });
+    }
+  }
+  return { findings, inconclusive, unmet };
+}
+
+/** The objects that decide an app's calls in one environment; equal before and after means unaffected. */
+function appFacts(index, objects) {
+  const list = workloads(objects);
+  const keys = new Set();
+  for (const workload of list) for (const container of workload.containers)
+    for (const holds of Object.values(container.env)) {
+      if (holds.value === undefined || !/^[a-z]+:\/\//.test(holds.value)) continue;
+      const resolved = resolveUrl(index, holds.value, workload.namespace);
+      if (resolved.key) keys.add(resolved.key);
+    }
+  return { list, keys };
+}
+
+async function reverse(ctx, deps) {
+  const findings = [];
+  const inconclusive = [];
+  const unmet = [];
+  const { base, head } = ctx.manifest;
+  const [before, after] = [await deps.checkout(ctx, base), await deps.checkout(ctx, head)];
+  const changed = (await ctx.git("diff", "--name-only", base, head)).split("\n").filter(Boolean);
+  for (const [environment] of ENVIRONMENTS) {
+    const [renderedBefore, renderedAfter] = [await deps.render(before, environment), await deps.render(after, environment)];
+    const [indexBefore, indexAfter] = [meshIndex(renderedBefore), meshIndex(renderedAfter)];
+    for (const [app, objects] of renderedAfter) {
+      const deployment = ctx.deployments[environment]?.[app];
+      const old = renderedBefore.get(app);
+      if (!deployment || !Array.isArray(objects) || !Array.isArray(old)) continue;
+      const factsBefore = appFacts(indexBefore, old);
+      const factsAfter = appFacts(indexAfter, objects);
+      const keys = [...new Set([...factsBefore.keys, ...factsAfter.keys])].sort();
+      const fingerprint = (index, facts) => JSON.stringify([facts.list.map(({ name, serviceAccount, version, containers }) =>
+        [name, serviceAccount, version, containers.map((container) => container.env)]), keys.map((key) => serviceFacts(index, key))]);
+      if (fingerprint(indexBefore, factsBefore) === fingerprint(indexAfter, factsAfter)) continue;
+      // Every commit that may run: the declared ones, and retained Restate revisions.
+      const running = await ctx.runningCommits(environment, app);
+      if (running.previousUnknown)
+        inconclusive.push({ kind: "running-unknown", key: `${environment}/${app}`, app, environment, sha: running.commits[0] });
+      const commits = [...running.commits.map((sha) => ({ sha })),
+        ...factsAfter.list.filter((workload) => workload.version).map((workload) => ({ sha: workload.version, revision: workload.name }))];
+      // A revision pinned by hand names no commit, so what it calls is unknown.
+      for (const workload of factsAfter.list.filter((entry) => !entry.version && retained(entry)))
+        inconclusive.push({ kind: "revision-unknown", key: `${environment}/${app}/${workload.name}`, app, environment, revision: workload.name });
+      for (const { sha, revision } of commits) {
+        let usage;
+        try {
+          usage = await deps.usageOf(ctx, deployment.repository, sha);
+        } catch (error) {
+          inconclusive.push({ kind: "usage-unavailable", key: `${deployment.repository}@${sha}`, repository: deployment.repository, sha, app, environment, reason: error.message.split("\n")[0] });
+          continue;
+        }
+        // The caller's roles, as that commit declares them; its exemptions are for its own pull requests.
+        const appConfig = await ctx.readFile(deployment.repository, sha, CONFIG_PATH)
+          .then((text) => parseYaml(text ?? "")?.apps?.[app] ?? {}, () => ({}));
+        for (const gap of usageGaps(usage))
+          inconclusive.push({ kind: "usage-gap", key: `${deployment.repository}@${sha}/${gap.gap}/${gap.package ?? gap.service ?? ""}`, ...gap, app, environment, sha, location: undefined });
+        const pick = (list) => list.filter((workload) => revision ? workload.name === revision : !retained(workload));
+        const was = evaluateApp({ index: indexBefore, environment, app, workloads: pick(factsBefore.list), usage, appConfig });
+        const now = evaluateApp({ index: indexAfter, environment, app, workloads: pick(factsAfter.list), usage, appConfig });
+        const known = new Set([...was.findings, ...was.inconclusive].map((finding) => finding.key));
+        for (const finding of now.findings) {
+          if (known.has(finding.key)) continue;
+          const namespace = (finding.service ?? finding.url ?? "").split(/[/.]/)[0];
+          const location = changed.find((path) => namespace && path.split("/").includes(namespace)) ?? changed[0];
+          findings.push({ ...finding, kind: finding.kind === "not-allowed" ? "still-called" : "url-broken", key: `${finding.key}@${sha}`, sha, revision, repository: deployment.repository, callerLocation: finding.location, location });
+          if (finding.kind === "not-allowed") unmet.push({ type: "not-called", environment, service: app, rpc: finding.rpc });
+        }
+        for (const finding of now.inconclusive) if (!known.has(finding.key)) inconclusive.push({ ...finding, sha, location: undefined });
+      }
+    }
+  }
+  return { findings, inconclusive, unmet };
+}
+
+const DEFAULTS = {
+  loadUsage: () => collectedUsage(),
+  checkout: (ctx, ref) => checkoutManifest(ctx, ref),
+  render: (dir, environment) => renderEnvironment(dir, environment),
+  usageOf: (ctx, repository, sha) => usageOf(ctx, repository, sha),
+};
+
+/** The check, with what it reads replaceable for tests. */
+export function callAllowlist(overrides = {}) {
+  const deps = { ...DEFAULTS, ...overrides };
+  return {
+    id: "call-allowlist",
+    title: "Call allowlist",
+    mode: "hint",
+    applies: (repo) => Boolean(repo.manifest) || repo.apps.length > 0,
+    evaluate(ctx) {
+      // Rendered once per run.
+      const renders = new Map();
+      const render = (dir, environment) => {
+        const key = `${dir}\0${environment}`;
+        if (!renders.has(key)) renders.set(key, deps.render(dir, environment));
+        return renders.get(key);
+      };
+      return (ctx.manifest ? reverse : forward)(ctx, { ...deps, render });
+    },
+    guidance: GUIDANCE,
+  };
+}
+
+const policyFile = (finding) => `${ROOTS[finding.environment]}/${finding.service?.split("/")[0]}/`;
+const named = (finding) => finding.allows?.length ? ` (\`${finding.allows.join("`, `")}\`)` : "";
+
+export const GUIDANCE = {
+  "not-allowed": (finding) => ({
+    problem: `${finding.environment} ${finding.service} does not allow ${finding.app}'s \`${finding.workload}\` (\`${finding.principal}\`) to call \`${finding.rpc}\`${finding.policy ? `: denied by \`${finding.policy}\`` : ""}`,
+    action: `Merge an application-manifest pull request first that adds \`${finding.rpc}\` for this principal to the policy for Service \`${finding.service}\`${named(finding)} under ${policyFile(finding)}; if another role runs this code, map roles in ${CONFIG_PATH}`,
+  }),
+  "url-no-service": (finding) => ({
+    problem: `\`${finding.variable}\` of ${finding.environment} \`${finding.workload}\` is \`${finding.url}\`: ${finding.reason}`,
+    action: `Point \`${finding.variable}\` at the callee's Service in application-manifest, or create that Service first`,
+  }),
+  "still-called": (finding) => ({
+    problem: `${finding.environment} runs ${finding.app} at \`${short(finding.sha)}\`${finding.revision ? ` (Restate revision \`${finding.revision}\`)` : ""}, which calls \`${finding.rpc}\` (${finding.repository} ${finding.callerLocation ?? ""}); after this change ${finding.service} no longer allows \`${finding.principal}\``,
+    action: `Keep the path until ${finding.app} stops calling it and that version runs in ${finding.environment}`,
+  }),
+  "url-broken": (finding) => ({
+    problem: `After this change \`${finding.variable}\` of ${finding.environment} \`${finding.workload}\` (${finding.app} at \`${short(finding.sha)}\`) is \`${finding.url}\`: ${finding.reason}`,
+    action: `Keep the Service, or point \`${finding.variable}\` at the new one in the same change`,
+  }),
+  "url-untraced": (finding) => ({
+    problem: `Cannot tell which URL ${finding.app}'s client for \`${finding.service}\` uses (it calls \`${finding.rpc}\`)`,
+    action: "Build the client's baseUrl from an env var (e.g. process.env.X_SERVICE_URL) so the check can follow it",
+  }),
+  "url-unreadable": (finding) => ({
+    problem: `\`${finding.variable ?? finding.holds?.pattern}\` of ${finding.environment} \`${finding.workload}\` is not a plain value in the manifest (${finding.holds?.secret ? `from Secret \`${finding.holds.from}\`` : finding.holds?.pattern ? "a computed URL" : "unknown"})`,
+    action: "Set service URLs as plain env values in application-manifest",
+  }),
+  "callee-unrendered": (finding) => ({
+    problem: `\`${finding.variable}\` names ${(finding.reason ?? "").replace(/^no Service /, "")}, and ${(finding.failed ?? []).join(", ")} did not render in ${finding.environment}`,
+    action: "Fix the kustomize build of those apps, or exempt this finding",
+  }),
+  "policy-undecided": (finding) => ({
+    problem: `Whether ${finding.service} lets \`${finding.principal}\` call \`${finding.rpc}\` depends on what the manifest cannot tell${finding.policy ? ` (\`${finding.policy}\`)` : ""}${finding.reason ? `: ${finding.reason}` : ""}`,
+    action: "Check the policy by hand; ipBlocks, JWT and `when` conditions are not evaluated",
+  }),
+  "usage-unavailable": (finding) => ({
+    problem: `No usage list for ${finding.repository}@\`${short(finding.sha)}\`${finding.reason ? `: ${finding.reason}` : ""}`,
+    action: "Open the usage job's log (or this job's, for a running commit); re-run if it was a network error",
+  }),
+  "usage-gap": (finding) => ({
+    problem: `The usage list cannot see some calls: ${finding.gap}${finding.package ? ` in \`${finding.package}\`` : ""}${finding.sha ? ` (${finding.app} at \`${short(finding.sha)}\`)` : ""}`,
+    action: finding.gap === "manifest-missing" ? "Release the wrapper again with Buildspace so it ships dist/proto-usage.json, and upgrade to it" : "See .github/compat/proto-usage for what the gap means",
+  }),
+  "revision-unknown": (finding) => ({
+    problem: `${finding.environment} ${finding.app} keeps \`${finding.revision}\`, pinned by image digest, whose commit and so whose calls are unknown`,
+    action: "Check by hand that it does not call what this change removes, or remove the revision once Restate no longer needs it",
+  }),
+  "app-unrendered": (finding) => ({
+    problem: `${finding.environment} ${finding.app} did not render: ${finding.reason}`,
+    action: "Fix its kustomize build in application-manifest",
+  }),
+  "running-unknown": (finding) => ({
+    problem: `${finding.environment} may still run ${finding.app} at a commit before \`${short(finding.sha)}\` that could not be read`,
+    action: "Re-run; if it persists, check that the Compat App can read application-manifest",
+  }),
+};
+
+export default callAllowlist();
