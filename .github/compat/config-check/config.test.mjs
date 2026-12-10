@@ -13,7 +13,7 @@ import { workloads } from "../manifest.mjs";
 import { runArgs } from "./boot.mjs";
 import { judge, locate, parseEvents, printedError, REFUSED } from "./diagnose.mjs";
 import { checkRule, fakeValue, nkeySeed } from "./fakes.mjs";
-import { imageName, publishedImages, repositoryPath, runsNode } from "./images.mjs";
+import { imageName, mountedSecrets, publishedImages, repositoryPath, runsNode } from "./images.mjs";
 
 const exec = promisify(execFile);
 const PRELOAD = fileURLToPath(new URL("./preload.mjs", import.meta.url));
@@ -132,7 +132,23 @@ jobs:
 `,
   });
   assert.deepEqual([...images.keys()], ["account-service", "account-web"]);
-  assert.deepEqual(images.get("account-service"), { dockerfile: "apps/service/Dockerfile", context: ".", buildArgs: ["APP=x"] });
+  assert.deepEqual(images.get("account-service"), { dockerfile: "apps/service/Dockerfile", context: ".", buildArgs: ["APP=x"], secrets: {} });
+  // BuildKit secret ids come from the caller's build-secrets, each with the kind of token it holds.
+  const withSecrets = publishedImages({
+    "w.yml": `
+jobs:
+  p:
+    uses: photon-hq/buildspace/.github/workflows/publish-image.yml@${"b".repeat(40)}
+    with: { image: svc, dockerfile: Dockerfile, app-token-repositories: "photon-hq/x", app-token-secret: repo_token }
+    secrets:
+      build-secrets: |
+        NODE_AUTH_TOKEN=\${{ secrets.GITHUB_TOKEN }}
+        BUF_TOKEN=\${{ secrets.BUF_TOKEN }}
+        SENTRY_AUTH_TOKEN=\${{ secrets.SENTRY }}
+`,
+  });
+  assert.deepEqual(withSecrets.get("svc").secrets, { NODE_AUTH_TOKEN: "packages", BUF_TOKEN: "buf", SENTRY_AUTH_TOKEN: "fake", repo_token: "packages" });
+  assert.deepEqual(mountedSecrets("RUN --mount=type=secret,id=NODE_AUTH_TOKEN,env=NODE_AUTH_TOKEN pnpm i\nRUN --mount=type=cache,target=/x --mount=id=buf,type=secret x"), ["NODE_AUTH_TOKEN", "buf"]);
   assert.equal(imageName(`1.dkr.ecr.us-west-2.amazonaws.com/photon/account-service:v1@sha256:${DIGEST}`), "account-service");
   assert.equal(runsNode("FROM node:24-alpine AS build\nRUN x\nFROM build AS run\nCMD [\"pnpm\",\"start\"]"), true);
   assert.equal(runsNode("FROM node:24 AS build\nFROM gcr.io/distroless/cc\n"), false);

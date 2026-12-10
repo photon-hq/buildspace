@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { RESULTS } from "../checks/config.mjs";
 import { authedGit } from "../manifest.mjs";
 import { judge, parseEvents } from "./diagnose.mjs";
-import { repositoryPath } from "./images.mjs";
+import { mountedSecrets, repositoryPath, secretKind } from "./images.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BUILD_TIMEOUT_MS = 20 * 60_000;
@@ -90,6 +90,9 @@ async function sourceDir(build, { workspace, repository, commit, token, temp }) 
   return dir;
 }
 
+/** The build-time variable that holds each kind of BuildKit secret (images.mjs secretKind). */
+const SECRET_ENV = { packages: "COMPAT_NPM_TOKEN", buf: "COMPAT_BUF_TOKEN", fake: "COMPAT_FAKE_SECRET" };
+
 /** `path` inside the checkout `dir`, also once symlinks resolve; throws otherwise. */
 async function inside(dir, path) {
   repositoryPath(path);
@@ -104,14 +107,18 @@ async function buildImage(build, options) {
   try {
     dir = await sourceDir(build, options);
     const tag = `compat-config/${build.id}:latest`;
-    const args = ["build", "-t", tag, "-f", await inside(dir, build.dockerfile),
-      "--secret", "id=npm_token,env=COMPAT_NPM_TOKEN", "--secret", "id=github_token,env=COMPAT_NPM_TOKEN",
-      "--secret", "id=buf_token,env=COMPAT_BUF_TOKEN", "--build-arg", `GIT_SHA=${build.commit}`];
+    const dockerfile = await inside(dir, build.dockerfile);
+    // The ids the publish job passes, else the ones the Dockerfile mounts, by what they hold.
+    const secrets = { npm_token: "packages", github_token: "packages", buf_token: "buf" };
+    for (const id of mountedSecrets(await readFile(join(dir, dockerfile), "utf8"))) secrets[id] ??= secretKind(id);
+    Object.assign(secrets, build.secrets);
+    const args = ["build", "-t", tag, "-f", dockerfile, "--build-arg", `GIT_SHA=${build.commit}`];
+    for (const [id, kind] of Object.entries(secrets)) args.push("--secret", `id=${id},env=${SECRET_ENV[kind]}`);
     for (const arg of build.buildArgs ?? []) args.push("--build-arg", arg);
     args.push(await inside(dir, build.context ?? "."));
     const built = await docker(args, {
       cwd: dir, timeout: BUILD_TIMEOUT_MS,
-      env: { DOCKER_BUILDKIT: "1", COMPAT_NPM_TOKEN: options.npmToken ?? "", COMPAT_BUF_TOKEN: options.bufToken ?? "" },
+      env: { DOCKER_BUILDKIT: "1", COMPAT_NPM_TOKEN: options.npmToken ?? "", COMPAT_BUF_TOKEN: options.bufToken ?? "", COMPAT_FAKE_SECRET: "compat-fake" },
     });
     if (built.code !== 0) return { ok: false, error: tail(built.stderr, 20), seconds: (Date.now() - started) / 1000 };
     const inspected = await docker(["image", "inspect", "--format", "{{json .Config.Env}}", tag]);

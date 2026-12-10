@@ -57,8 +57,32 @@ const fill = (value, row) => {
 };
 
 /**
- * Map image name -> { dockerfile, context, buildArgs } from workflow files,
- * `{ path: text }`. Build arguments that are expressions are left out.
+ * Which token a BuildKit secret gets, from its id or the expression a caller
+ * passes it: "buf" (BUF_TOKEN), "packages" (a token that reads GitHub
+ * Packages or repositories), or "fake" for anything else, so no token
+ * reaches a service it was not meant for.
+ */
+export const secretKind = (text) => /buf/i.test(text) ? "buf"
+  : /npm|node_auth|github|gh_|packages|read_token|github\.token/i.test(text) ? "packages" : "fake";
+
+/** BuildKit secret ids a Dockerfile mounts. */
+export const mountedSecrets = (dockerfile) =>
+  [...String(dockerfile).matchAll(/--mount=\S*type=secret\S*/g)].map(([mount]) => /[=,]id=([^,\s]+)/.exec(mount)?.[1]).filter(Boolean);
+
+/** A publish job's BuildKit secrets, id -> kind: its `build-secrets` lines, and the minted App token's id. */
+function jobSecrets(job) {
+  const secrets = {};
+  for (const line of String(job.secrets?.["build-secrets"] ?? "").split("\n")) {
+    const match = /^\s*([A-Za-z0-9_.-]+)=(.*)$/.exec(line);
+    if (match) secrets[match[1]] = secretKind(`${match[1]} ${match[2]}`);
+  }
+  if (String(job.with?.["app-token-repositories"] ?? "").trim()) secrets[job.with?.["app-token-secret"] ?? "github_token"] = "packages";
+  return secrets;
+}
+
+/**
+ * Map image name -> { dockerfile, context, buildArgs, secrets } from workflow
+ * files, `{ path: text }`. Build arguments that are expressions are left out.
  */
 export function publishedImages(workflows) {
   const images = new Map();
@@ -84,7 +108,7 @@ export function publishedImages(workflows) {
         }
         const buildArgs = String(job.with?.["build-args"] ?? "").split("\n").map((line) => fill(line.trim(), row))
           .filter((line) => line && /^[A-Za-z_][A-Za-z0-9_]*=/.test(line));
-        images.set(image, { dockerfile, context, buildArgs });
+        images.set(image, { dockerfile, context, buildArgs, secrets: jobSecrets(job) });
       }
     }
   }

@@ -951,8 +951,8 @@ comment lists the ones the pull request adds.
 
 #### Config check
 
-Starts each long-running workload of the repository's apps (Deployments and
-RestateDeployments; Jobs and retained Restate revisions, which run an older
+Starts each long-running workload of the repository's apps (Deployments,
+StatefulSets, DaemonSets and RestateDeployments; Jobs and retained Restate revisions, which run an older
 image, are not checked) with the variables its environment
 gives it, and reports the variable and the code location that stop it.
 
@@ -982,7 +982,9 @@ gives it, and reports the variable and the code location that stop it.
   fails only when the change stops a workload that started before, such as
   deleting or renaming a variable a running release still needs.
 - The image builds get packages through the job token and the `BUF_TOKEN`
-  secret, as the repositories' own builds do. On application-manifest, which
+  secret, as the repositories' own builds do, under the BuildKit secret ids the
+  publish job's `build-secrets` names (or the Dockerfile mounts). A secret that
+  is neither a packages token nor `BUF_TOKEN` gets a fake value. On application-manifest, which
   builds other repositories' running commits, the `COMPAT_PACKAGES_READ_TOKEN`
   secret reads their packages instead.
 
