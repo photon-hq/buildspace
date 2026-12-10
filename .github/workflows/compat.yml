@@ -178,6 +178,8 @@ jobs:
     permissions:
       contents: read
       packages: read
+      # For the S3 cache's read role only: wrappers' package lists.
+      id-token: write
     steps:
       - name: Fetch the tools of this workflow's commit
         timeout-minutes: 2
@@ -202,9 +204,19 @@ jobs:
           ref: ${{ env.COMMIT }}
           path: candidate
           persist-credentials: false
-      # Install without lifecycle scripts or a pnpmfile, then parse: none of the commit's code runs.
+      - name: Assume the cache's read role
+        if: env.COMPAT_CACHE_BUCKET != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: aws-actions/configure-aws-credentials@633526dcc9c26211a4282d6d8de3d8b5cb7ad07b
+        with:
+          role-to-assume: ${{ vars.COMPAT_CACHE_READ_ROLE_ARN }}
+          aws-region: us-west-2
+      # Install without lifecycle scripts or a pnpmfile, then parse: none of the
+      # commit's code runs, and what reads the checkout gets no token, credential
+      # or Corepack setting of the checkout's.
       - name: List what the commit calls
-        timeout-minutes: 20
+        timeout-minutes: 19
         env:
           PACKAGES_READ_TOKEN: ${{ secrets.COMPAT_PACKAGES_READ_TOKEN || github.token }}
           BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
@@ -235,7 +247,7 @@ jobs:
     permissions:
       contents: read
       packages: read
-      # For the S3 cache's roles only.
+      # For the S3 cache's read role only.
       id-token: write
     strategy:
       fail-fast: false
@@ -247,6 +259,7 @@ jobs:
         env:
           WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
           WORKFLOW_SHA: ${{ job.workflow_sha }}
+          CHECK: ${{ matrix.check.id }}
         run: |
           set -euo pipefail
           [[ "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ ]]
@@ -254,7 +267,10 @@ jobs:
           git -C "$RUNNER_TEMP/buildspace" fetch -q --depth 1 "https://github.com/$WORKFLOW_REPOSITORY" "$WORKFLOW_SHA"
           git -C "$RUNNER_TEMP/buildspace" checkout -q FETCH_HEAD
           npm ci --prefix "$RUNNER_TEMP/buildspace/.github/blocks/check-production-dependencies" --ignore-scripts --no-audit --no-fund
-          npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/proto-usage" --ignore-scripts --no-audit --no-fund
+          # Only the call allowlist analyzes commits.
+          if [[ "$CHECK" == call-allowlist ]]; then
+            npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/proto-usage" --ignore-scripts --no-audit --no-fund
+          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         timeout-minutes: 2
         with:
@@ -279,6 +295,7 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/compat/collect
       - name: Install checksum-pinned Kustomize
+        if: matrix.check.id == 'call-allowlist'
         timeout-minutes: 2
         run: |
           set -euo pipefail
@@ -287,20 +304,9 @@ jobs:
           echo "$KUSTOMIZE_SHA256  kustomize.tar.gz" | sha256sum --check
           tar -xzf kustomize.tar.gz kustomize
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
-      # Writes need the write role, which only this workflow on main can
-      # assume; its credentials stay in a step output. Reads use the read role.
-      - name: Assume the cache's write role
-        id: cache-write
-        if: env.COMPAT_CACHE_BUCKET != ''
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: aws-actions/configure-aws-credentials@633526dcc9c26211a4282d6d8de3d8b5cb7ad07b
-        with:
-          role-to-assume: ${{ vars.COMPAT_CACHE_WRITE_ROLE_ARN }}
-          aws-region: us-west-2
-          output-credentials: true
+      # Checks only read the cache; Produce, after a deploy, writes it.
       - name: Assume the cache's read role
-        if: env.COMPAT_CACHE_BUCKET != ''
+        if: env.COMPAT_CACHE_BUCKET != '' && matrix.check.id == 'call-allowlist'
         continue-on-error: true
         timeout-minutes: 1
         uses: aws-actions/configure-aws-credentials@633526dcc9c26211a4282d6d8de3d8b5cb7ad07b
@@ -326,9 +332,6 @@ jobs:
           CHECK: ${{ matrix.check.id }}
           PACKAGES_READ_TOKEN: ${{ secrets.COMPAT_PACKAGES_READ_TOKEN || github.token }}
           BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
-          COMPAT_CACHE_WRITE_ACCESS_KEY_ID: ${{ steps.cache-write.outputs.aws-access-key-id }}
-          COMPAT_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ steps.cache-write.outputs.aws-secret-access-key }}
-          COMPAT_CACHE_WRITE_SESSION_TOKEN: ${{ steps.cache-write.outputs.aws-session-token }}
         run: OUT="$RUNNER_TEMP/compat" node "$RUNNER_TEMP/buildspace/.github/compat/compat.mjs" check "$CHECK"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -434,7 +437,8 @@ jobs:
     name: Produce
     if: inputs.mode == 'produce'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # The Compat App token lasts an hour; what is left, the next run does.
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: read
@@ -487,10 +491,10 @@ jobs:
         with:
           role-to-assume: ${{ vars.COMPAT_CACHE_WRITE_ROLE_ARN }}
           aws-region: us-west-2
-          role-duration-seconds: 7200
+          role-duration-seconds: 3600
           output-credentials: true
       - name: Store the usage list of every running commit
-        timeout-minutes: 110
+        timeout-minutes: 50
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           PACKAGES_READ_TOKEN: ${{ secrets.COMPAT_PACKAGES_READ_TOKEN || github.token }}

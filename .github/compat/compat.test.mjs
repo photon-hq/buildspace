@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { CHECKS } from "./checks/index.mjs";
+import { callAllowlist } from "./checks/call-allowlist.mjs";
 import runningCommit from "./checks/running-commit.mjs";
 import {
   annotations, checkContext, collect, isBlocking, MARKER, plan, publishComment, renderComment, runCheck,
@@ -195,6 +196,9 @@ test("the plan finds the repository's apps and the checks that apply", async (t)
   // A repository no service deploys from skips the check.
   const library = await planFor(f, { repository: "photon-hq/library" });
   assert.deepEqual([library.checks, library.skipped.map((check) => check.id)], [[], ["running-commit"]]);
+  // An application-manifest pull request checks the call allowlist the other way.
+  const manifest = await planFor(f, { repository: "photon-hq/application-manifest", checks: [runningCommit, callAllowlist()] });
+  assert.deepEqual([manifest.manifest, manifest.checks.map((check) => check.id)], [{ base: f.B, head: f.P }, ["call-allowlist"]]);
   // release-preflight checks one app, and says so when the target does not run it from this repository.
   assert.deepEqual((await planFor(f, { app: "svc", target: "production" })).apps, ["svc"]);
   for (const [app, owner, message] of [["ghost", undefined, /production runs no service named ghost/], ["other", "photon-hq/other", /other runs in production from photon-hq\/other/]]) {
@@ -299,14 +303,15 @@ test("a required check that fails blocks; a thrown error is undecided; exemption
 
 test("ctx.cached computes once per repository commit and kind", async () => {
   const ctx = checkContext({ config: { exemptions: [] }, deployments: {}, target: "staging" }, runningCommit, { api: fakeApi({}), git: async () => "" });
+  const sha = "5".repeat(40);
   let runs = 0;
   const compute = async () => ++runs;
-  await assert.rejects(ctx.cached("flaky@1", { repository: "r", sha: "s" }, async () => { throw new Error("502"); }));
-  assert.equal(await ctx.cached("flaky@1", { repository: "r", sha: "s" }, async () => "retried"), "retried");
+  await assert.rejects(ctx.cached("flaky@1", { repository: "r", sha }, async () => { throw new Error("502"); }));
+  assert.equal(await ctx.cached("flaky@1", { repository: "r", sha }, async () => "retried"), "retried");
   assert.deepEqual(await Promise.all([
-    ctx.cached("proto-usage@1", { repository: "r", sha: "s" }, compute),
-    ctx.cached("proto-usage@1", { repository: "r", sha: "s" }, compute),
-    ctx.cached("proto-usage@2", { repository: "r", sha: "s" }, compute),
+    ctx.cached("proto-usage@1", { repository: "r", sha }, compute),
+    ctx.cached("proto-usage@1", { repository: "r", sha }, compute),
+    ctx.cached("proto-usage@2", { repository: "r", sha }, compute),
   ]), [1, 1, 2]);
 });
 

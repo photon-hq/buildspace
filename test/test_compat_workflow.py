@@ -73,15 +73,18 @@ class CompatWorkflowTests(unittest.TestCase):
     def test_usage_lists_the_candidates_calls_without_running_its_code(self):
         job = WORKFLOW['jobs']['usage']
         self.assertEqual(job['continue-on-error'], 'true')
-        self.assertEqual(job['permissions'], {'contents': 'read', 'packages': 'read'})
+        self.assertEqual(job['permissions'], {'contents': 'read', 'packages': 'read', 'id-token': 'write'})
         self.assertIn('"id":"call-allowlist"', job['if'])
         run = next(step for step in job['steps'] if step.get('name') == 'List what the commit calls')
         self.assertIn('usage.mjs" checkout', run['run'])
         self.assertLess(sum(int(step['timeout-minutes']) for step in job['steps']), int(job['timeout-minutes']))
 
-    def test_only_check_and_produce_get_the_cache_roles(self):
+    def test_checks_read_the_cache_and_only_produce_writes_it(self):
         for name, job in WORKFLOW['jobs'].items():
-            self.assertEqual(job['permissions'].get('id-token') == 'write', name in {'check', 'produce'}, name)
+            self.assertEqual(job['permissions'].get('id-token') == 'write', name in {'usage', 'check', 'produce'}, name)
+            roles = [step['with']['role-to-assume'] for step in job['steps'] if step.get('uses', '').startswith('aws-actions/')]
+            expected = ['${{ vars.COMPAT_CACHE_WRITE_ROLE_ARN }}'] if name == 'produce' else ['${{ vars.COMPAT_CACHE_READ_ROLE_ARN }}'] if name in {'usage', 'check'} else []
+            self.assertEqual(roles, expected, name)
         produce = WORKFLOW['jobs']['produce']
         self.assertEqual(produce['if'], "inputs.mode == 'produce'")
         self.assertIn('compat.mjs" produce', produce['steps'][-1]['run'])
@@ -89,7 +92,7 @@ class CompatWorkflowTests(unittest.TestCase):
     def test_no_job_runs_the_pull_requests_code_or_holds_more_than_it_needs(self):
         for name, job in WORKFLOW['jobs'].items():
             granted = {key for key, value in job['permissions'].items() if value == 'write'}
-            self.assertLessEqual(granted, {'report': {'pull-requests'}, 'check': {'id-token'}, 'produce': {'id-token'}}.get(name, set()), name)
+            self.assertLessEqual(granted, {'report': {'pull-requests'}, 'usage': {'id-token'}, 'check': {'id-token'}, 'produce': {'id-token'}}.get(name, set()), name)
             for step in job['steps']:
                 if 'uses' in step:
                     self.assertRegex(step['uses'], PINNED)

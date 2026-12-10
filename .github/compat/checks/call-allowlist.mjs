@@ -15,7 +15,6 @@ import { CONFIG_PATH } from "../config.mjs";
 import { checkoutManifest, renderEnvironment, workloads } from "../manifest.mjs";
 import { authorize, meshIndex, resolveUrl, serviceFacts } from "../policy.mjs";
 import { ROOTS } from "../running.mjs";
-import { usageOf } from "../usage.mjs";
 
 const short = (sha) => (sha ?? "").slice(0, 7);
 const at = (site) => site ? `${site.file}:${site.line}` : undefined;
@@ -23,13 +22,12 @@ const serviceOf = (rpc) => rpc.split("/")[1];
 
 /** Whether a workload with `role` runs code in `file`: its role's paths, or code no role claims. */
 export function runs(file, role, roles = {}) {
-  if (!role) return true;
   const claimed = Object.entries(roles).filter(([, entry]) => entry.paths.some((glob) => matchesGlob(file, glob)));
-  return !claimed.length || claimed.some(([name]) => name === role);
+  return !claimed.length || (Boolean(role) && claimed.some(([name]) => name === role));
 }
 
 /** The RPCs a workload's code calls, by proto service: Map<service, Map<rpc, sites>>. */
-export function callsOf(usage, role, roles) {
+function callsOf(usage, role, roles) {
   const calls = new Map();
   for (const { rpc, sites } of usage.uses?.rpcs ?? []) {
     const mine = sites.filter((site) => runs(site.file, role, roles));
@@ -51,7 +49,9 @@ function targetsOf(usage, service, workload) {
     const variable = binding.origin?.env;
     if (!variable) continue;
     for (const container of workload.containers) {
-      const holds = container.env[variable];
+      // Not set here, but a source of unknown keys may set it.
+      const holds = Object.hasOwn(container.env, variable) ? container.env[variable]
+        : container.unknownEnvFrom?.length ? { unknown: true, from: container.unknownEnvFrom.join("`, `") } : undefined;
       const id = `${variable}=${JSON.stringify(holds)}`;
       if (!holds || seen.has(id)) continue;
       seen.add(id);
@@ -65,6 +65,8 @@ function targetsOf(usage, service, workload) {
       else if (binding.origin?.pattern !== undefined) targets.push({ holds: { pattern: binding.origin.pattern }, site: binding.sites?.[0] });
     }
   }
+  // A client whose URL comes from no variable, literal or pattern the analysis knows.
+  if (!bindings.some((binding) => binding.origin?.env || binding.origin?.literal !== undefined || binding.origin?.pattern !== undefined)) return { untraced: true };
   return { targets };
 }
 
@@ -102,7 +104,7 @@ export function evaluateApp({ index, environment, app, workloads: list, usage, a
           const unseen = index.failed.length && namespace && !index.namespaces.has(namespace);
           add(unseen ? inconclusive : findings, {
             kind: unseen ? "callee-unrendered" : "url-no-service",
-            key: `${environment}/${app}/${workload.name}/${variable}`, ...where, url: holds.value, reason: resolved.missing, failed: index.failed,
+            key: `${environment}/${app}/${workload.name}/${variable ?? holds.value}`, ...where, service: resolved.key, url: holds.value, reason: resolved.missing, failed: index.failed,
           });
           continue;
         }
@@ -122,18 +124,22 @@ export function evaluateApp({ index, environment, app, workloads: list, usage, a
   return { findings: [...findings.values()], inconclusive: [...inconclusive.values()] };
 }
 
+/** The commit a retained Restate revision runs, when its version label is one (not a release like v1.51.0). */
+export const revisionCommit = (workload) => /^[0-9a-f]{40}$/.test(workload.version ?? "") ? workload.version : undefined;
+
 /**
  * A retained Restate revision runs an older commit than the deployment-ref:
  * the operator's (app.kubernetes.io/version, the commit) or one pinned by hand
- * (photon.codes/callback-revision, an image digest only).
+ * (photon.codes/callback-revision or photon.codes/restate-revision, an image only).
  */
-export const retained = (workload) => Boolean(workload.version || workload.labels?.["photon.codes/callback-revision"]);
+export const retained = (workload) => Boolean(revisionCommit(workload)
+  || workload.labels?.["photon.codes/callback-revision"] || workload.labels?.["photon.codes/restate-revision"]);
 
 /** Gaps in a usage list that leave calls unknown. Restate's are not this check's. */
-export const usageGaps = (usage) => (usage.gaps ?? []).filter((gap) => !gap.gap.startsWith("restate-"));
+const usageGaps = (usage) => (usage.gaps ?? []).filter((gap) => !gap.gap.startsWith("restate-"));
 
 /** The candidate commit's usage list, as the `usage` job left it. */
-export function collectedUsage(dir = join(process.env.OUT ?? ".", "collect")) {
+function collectedUsage(dir = join(process.env.OUT ?? ".", "collect")) {
   const path = join(dir, "usage.json");
   return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
 }
@@ -193,21 +199,27 @@ async function reverse(ctx, deps) {
     for (const [app, objects] of renderedAfter) {
       const deployment = ctx.deployments[environment]?.[app];
       const old = renderedBefore.get(app);
-      if (!deployment || !Array.isArray(objects) || !Array.isArray(old)) continue;
+      if (!deployment) continue;
+      // After the change it does not build: what it calls cannot be checked.
+      if (!Array.isArray(objects)) {
+        inconclusive.push({ kind: "app-unrendered", key: `${environment}/${app}`, app, environment, reason: objects?.error ?? "not in application-manifest" });
+        continue;
+      }
+      if (!Array.isArray(old)) continue;
       const factsBefore = appFacts(indexBefore, old);
       const factsAfter = appFacts(indexAfter, objects);
       const keys = [...new Set([...factsBefore.keys, ...factsAfter.keys])].sort();
-      const fingerprint = (index, facts) => JSON.stringify([facts.list.map(({ name, serviceAccount, version, containers }) =>
-        [name, serviceAccount, version, containers.map((container) => container.env)]), keys.map((key) => serviceFacts(index, key))]);
+      const fingerprint = (index, facts) => JSON.stringify([facts.list.map(({ name, namespace, serviceAccount, version, labels, containers }) =>
+        [name, namespace, serviceAccount, version, labels, containers.map((container) => [container.env, container.unknownEnvFrom])]), keys.map((key) => serviceFacts(index, key))]);
       if (fingerprint(indexBefore, factsBefore) === fingerprint(indexAfter, factsAfter)) continue;
       // Every commit that may run: the declared ones, and retained Restate revisions.
       const running = await ctx.runningCommits(environment, app);
       if (running.previousUnknown)
         inconclusive.push({ kind: "running-unknown", key: `${environment}/${app}`, app, environment, sha: running.commits[0] });
       const commits = [...running.commits.map((sha) => ({ sha })),
-        ...factsAfter.list.filter((workload) => workload.version).map((workload) => ({ sha: workload.version, revision: workload.name }))];
+        ...factsAfter.list.filter(revisionCommit).map((workload) => ({ sha: revisionCommit(workload), revision: workload.name }))];
       // A revision pinned by hand names no commit, so what it calls is unknown.
-      for (const workload of factsAfter.list.filter((entry) => !entry.version && retained(entry)))
+      for (const workload of factsAfter.list.filter((entry) => !revisionCommit(entry) && retained(entry)))
         inconclusive.push({ kind: "revision-unknown", key: `${environment}/${app}/${workload.name}`, app, environment, revision: workload.name });
       for (const { sha, revision } of commits) {
         let usage;
@@ -244,7 +256,8 @@ const DEFAULTS = {
   loadUsage: () => collectedUsage(),
   checkout: (ctx, ref) => checkoutManifest(ctx, ref),
   render: (dir, environment) => renderEnvironment(dir, environment),
-  usageOf: (ctx, repository, sha) => usageOf(ctx, repository, sha),
+  // Loaded when used: the analysis needs TypeScript, which only the check job installs.
+  usageOf: async (ctx, repository, sha) => (await import("../usage.mjs")).usageOf(ctx, repository, sha),
 };
 
 /** The check, with what it reads replaceable for tests. */
@@ -272,14 +285,15 @@ export function callAllowlist(overrides = {}) {
 const policyFile = (finding) => `${ROOTS[finding.environment]}/${finding.service?.split("/")[0]}/`;
 const named = (finding) => finding.allows?.length ? ` (\`${finding.allows.join("`, `")}\`)` : "";
 
-export const GUIDANCE = {
+const GUIDANCE = {
   "not-allowed": (finding) => ({
     problem: `${finding.environment} ${finding.service} does not allow ${finding.app}'s \`${finding.workload}\` (\`${finding.principal}\`) to call \`${finding.rpc}\`${finding.policy ? `: denied by \`${finding.policy}\`` : ""}`,
     action: `Merge an application-manifest pull request first that adds \`${finding.rpc}\` for this principal to the policy for Service \`${finding.service}\`${named(finding)} under ${policyFile(finding)}; if another role runs this code, map roles in ${CONFIG_PATH}`,
   }),
   "url-no-service": (finding) => ({
-    problem: `\`${finding.variable}\` of ${finding.environment} \`${finding.workload}\` is \`${finding.url}\`: ${finding.reason}`,
-    action: `Point \`${finding.variable}\` at the callee's Service in application-manifest, or create that Service first`,
+    problem: `${finding.variable ? `\`${finding.variable}\`` : "The URL in the code"} of ${finding.environment} \`${finding.workload}\` is \`${finding.url}\`: ${finding.reason}`,
+    action: finding.variable ? `Point \`${finding.variable}\` at the callee's Service in application-manifest, or create that Service first`
+      : `Create that Service first, or set the client's URL variable in application-manifest`,
   }),
   "still-called": (finding) => ({
     problem: `${finding.environment} runs ${finding.app} at \`${short(finding.sha)}\`${finding.revision ? ` (Restate revision \`${finding.revision}\`)` : ""}, which calls \`${finding.rpc}\` (${finding.repository} ${finding.callerLocation ?? ""}); after this change ${finding.service} no longer allows \`${finding.principal}\``,
@@ -294,7 +308,7 @@ export const GUIDANCE = {
     action: "Build the client's baseUrl from an env var (e.g. process.env.X_SERVICE_URL) so the check can follow it",
   }),
   "url-unreadable": (finding) => ({
-    problem: `\`${finding.variable ?? finding.holds?.pattern}\` of ${finding.environment} \`${finding.workload}\` is not a plain value in the manifest (${finding.holds?.secret ? `from Secret \`${finding.holds.from}\`` : finding.holds?.pattern ? "a computed URL" : "unknown"})`,
+    problem: `\`${finding.variable ?? finding.holds?.pattern}\` of ${finding.environment} \`${finding.workload}\` is not a plain value in the manifest (${finding.holds?.secret ? `from Secret \`${finding.holds.from}\`` : finding.holds?.pattern ? "a computed URL" : finding.holds?.from ? `may come from \`${finding.holds.from}\`, whose keys are unknown` : "unknown"})`,
     action: "Set service URLs as plain env values in application-manifest",
   }),
   "callee-unrendered": (finding) => ({

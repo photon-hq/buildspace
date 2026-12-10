@@ -77,6 +77,10 @@ export function decide(policies, request, { l4 = false, allowAlways = false } = 
     if (match === true) return { decision: "deny", policy: policy.metadata.name };
     if (match === null) denyUnknown ??= policy.metadata.name;
   }
+  // An external authorizer decides what a matching CUSTOM policy covers.
+  const custom = policies.find((policy) => policy.spec?.action === "CUSTOM"
+    && or((policy.spec.rules ?? []).map((rule) => matchRule(rule, request, { l4, action: "CUSTOM" }))) !== false);
+  if (custom) return { decision: "unknown", policy: custom.metadata.name };
   const allows = policies.filter((entry) => (entry.spec?.action ?? "ALLOW") === "ALLOW");
   let allowed = !allows.length && !allowAlways ? { decision: "allow" } : undefined;
   let allowUnknown;
@@ -141,15 +145,12 @@ export function resolveUrl(index, url, namespace) {
   return { service, key, port };
 }
 
-/** The numbers a Service port reaches on its pods: the port itself, and its targetPort. */
-function portCandidates(service, port, pods) {
-  const ports = new Set([String(port.port)]);
-  if (typeof port.targetPort === "number") ports.add(String(port.targetPort));
-  else if (port.targetPort) {
-    for (const pod of pods) for (const container of pod.containers)
-      for (const entry of container.ports ?? []) if (entry.name === port.targetPort) ports.add(String(entry.containerPort));
-  } else ports.add(String(port.port));
-  return [...ports];
+/** The port a Service port reaches on one pod: its targetPort, by number or by that pod's port name; undefined if the pod has none. */
+function podPort(port, pod) {
+  if (port.targetPort === undefined) return String(port.port);
+  if (/^\d+$/.test(String(port.targetPort))) return String(port.targetPort);
+  const entry = pod.containers.flatMap((container) => container.ports ?? []).find((candidate) => candidate.name === port.targetPort);
+  return entry && String(entry.containerPort);
 }
 
 /** The waypoint a Service's traffic goes through, from its labels or its namespace's: { namespace, name } or undefined. */
@@ -165,6 +166,11 @@ function waypointOf(index, service) {
 const targets = (policy, kind, name) => (policy.spec?.targetRefs ?? (policy.spec?.targetRef ? [policy.spec.targetRef] : []))
   .some((ref) => ref.kind === kind && ref.name === name);
 
+/** The policies a waypoint applies to a Service: the Service's own, and its waypoint's, wherever that waypoint lives. */
+const waypointPolicies = (index, service, waypoint) => index.policies.filter((policy) =>
+  (policy.metadata.namespace === service.metadata.namespace && targets(policy, "Service", service.metadata.name))
+  || (policy.metadata.namespace === waypoint.namespace && targets(policy, "Gateway", waypoint.name)));
+
 /**
  * Whether `principal` may call `path` on the Service `resolved` points at:
  * { decision, hop, policy? }. The hop says where it was decided: "waypoint"
@@ -174,23 +180,25 @@ export function authorize(index, resolved, { principal, path, method = "POST" })
   const { service, port } = resolved;
   const namespace = service.metadata.namespace;
   const pods = index.pods.filter((pod) => pod.namespace === namespace && service.spec?.selector && labelsMatch(service.spec.selector, pod.labels));
-  const ports = portCandidates(service, port, pods);
+  // The port each pod is reached on; a pod without the named port is no endpoint.
+  const endpoints = pods.map((pod) => ({ pod, port: podPort(port, pod) })).filter((endpoint) => endpoint.port);
   const waypoint = waypointOf(index, service);
   let caller = principal;
   if (waypoint) {
-    const policies = index.policies.filter((policy) => policy.metadata.namespace === namespace
-      && (targets(policy, "Service", service.metadata.name) || (waypoint.namespace === namespace && targets(policy, "Gateway", waypoint.name))));
+    const policies = waypointPolicies(index, service, waypoint);
+    // Which of the Service's port and the pod's a waypoint policy names is not settled here: either matches.
+    const ports = [...new Set([String(port.port), ...endpoints.map((endpoint) => endpoint.port)])];
     const result = decide(policies, { principal, path, method, ports });
     // The ALLOW policies that would have to list the call: where a fix goes.
     const allows = policies.filter((policy) => (policy.spec?.action ?? "ALLOW") === "ALLOW").map((policy) => policy.metadata.name);
     if (result.decision !== "allow") return { ...result, hop: "waypoint", allows };
     caller = `cluster.local/ns/${waypoint.namespace}/sa/${waypoint.name}`;
   }
-  if (!pods.length) return { decision: "unknown", hop: "pod", reason: `no workload in the manifest backs Service ${namespace}/${service.metadata.name}` };
-  // Every pod behind the Service must let the call in.
-  const results = pods.map((pod) => decide(index.policies.filter((policy) => policy.metadata.namespace === namespace
+  if (!endpoints.length) return { decision: "unknown", hop: "pod", reason: `no workload in the manifest backs Service ${namespace}/${service.metadata.name}` };
+  // Every pod behind the Service must let the call in, on the port it is reached on.
+  const results = endpoints.map(({ pod, port: reached }) => decide(index.policies.filter((policy) => policy.metadata.namespace === namespace
     && !policy.spec?.targetRefs && !policy.spec?.targetRef
-    && (!policy.spec?.selector || labelsMatch(policy.spec.selector.matchLabels, pod.labels))), { principal: caller, path, method, ports }, { l4: true, allowAlways: true }));
+    && (!policy.spec?.selector || labelsMatch(policy.spec.selector.matchLabels, pod.labels))), { principal: caller, path, method, ports: [reached] }, { l4: true, allowAlways: true }));
   const worst = results.find((result) => result.decision === "deny") ?? results.find((result) => result.decision === "unknown") ?? results[0];
   return { ...worst, hop: "pod" };
 }
@@ -200,10 +208,12 @@ export function serviceFacts(index, key) {
   const service = index.services.get(key);
   if (!service) return null;
   const namespace = service.metadata.namespace;
+  const waypoint = waypointOf(index, service);
   return {
     service: { labels: service.metadata.labels, spec: service.spec },
     namespace: index.namespaces.get(namespace)?.metadata?.labels,
-    policies: index.policies.filter((policy) => policy.metadata.namespace === namespace).map((policy) => ({ name: policy.metadata.name, spec: policy.spec })),
-    pods: index.pods.filter((pod) => pod.namespace === namespace).map((pod) => pod.labels),
+    policies: index.policies.filter((policy) => policy.metadata.namespace === namespace || policy.metadata.namespace === waypoint?.namespace)
+      .map((policy) => ({ namespace: policy.metadata.namespace, name: policy.metadata.name, spec: policy.spec })),
+    pods: index.pods.filter((pod) => pod.namespace === namespace).map((pod) => ({ labels: pod.labels, ports: pod.containers.map((container) => container.ports ?? []) })),
   };
 }

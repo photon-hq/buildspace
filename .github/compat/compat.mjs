@@ -12,7 +12,7 @@ import { promisify } from "node:util";
 import { github, readDeployments } from "../package-consumers/consumers.mjs";
 import { CHECKS } from "./checks/index.mjs";
 import { CONFIG_PATH, expired, exempts, parseConfig } from "./config.mjs";
-import { runningCommits } from "./running.mjs";
+import { MANIFEST, runningCommits } from "./running.mjs";
 
 const exec = promisify(execFile);
 export const MARKER = "<!-- compat -->";
@@ -65,6 +65,8 @@ export async function plan({ api, git, repository, target, commit, head = commit
   const context = {
     version: 1, repository, target, commit, head, base: base || undefined, branch, pr: pr || undefined,
     apps: [], deployments: {}, config: parseConfig("", { apps: [], checks: [] }), problems: [], checks: [], skipped: [],
+    // A change to application-manifest is checked against the services it configures.
+    manifest: repository === MANIFEST && base ? { base, head: commit } : undefined,
   };
   try {
     context.deployments = await readDeployments(api);
@@ -100,20 +102,23 @@ export async function plan({ api, git, repository, target, commit, head = commit
   const paths = (await git("ls-tree", "-r", "--name-only", "-z", commit)).split("\0").filter(Boolean);
   for (const check of checks) {
     const entry = { id: check.id, title: check.title, required: check.mode === "required" };
-    (check.applies({ apps: context.apps, config: context.config, paths }) ? context.checks : context.skipped).push(entry);
+    (check.applies({ apps: context.apps, config: context.config, paths, manifest: context.manifest }) ? context.checks : context.skipped).push(entry);
   }
   return context;
 }
 
 /** compat/v1/<kind>@<tool version>/<owner>/<repo>/<sha>.json; entries never change once written. */
-export const cacheKey = (kind, repository, sha) =>
-  `compat/v1/${encodeURIComponent(kind)}/${repository.split("/").map(encodeURIComponent).join("/")}/${sha}.json`;
+export const cacheKey = (kind, repository, sha) => {
+  if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`not a commit sha: ${sha}`);
+  return `compat/v1/${encodeURIComponent(kind)}/${repository.split("/").map(encodeURIComponent).join("/")}/${sha}.json`;
+};
 
 /**
  * The S3 cache through the AWS CLI. Reads use the job's credentials (the
  * read role); writes use COMPAT_CACHE_WRITE_* (the write role, which only
  * compat.yml on buildspace's main can assume) and never replace an entry.
  * Without a bucket there is no store; a failed read or write only logs.
+ * `writable` says whether this job may write.
  */
 export function s3Store({ bucket = process.env.COMPAT_CACHE_BUCKET, env = process.env, run = exec, dir = env.RUNNER_TEMP ?? tmpdir(), log = console.log } = {}) {
   if (!bucket) return undefined;
@@ -121,12 +126,14 @@ export function s3Store({ bucket = process.env.COMPAT_CACHE_BUCKET, env = proces
     ...env, AWS_ACCESS_KEY_ID: env.COMPAT_CACHE_WRITE_ACCESS_KEY_ID,
     AWS_SECRET_ACCESS_KEY: env.COMPAT_CACHE_WRITE_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN: env.COMPAT_CACHE_WRITE_SESSION_TOKEN,
   };
+  const aws = (args, options) => run("aws", args, { ...options, timeout: 60_000 });
   const file = () => join(dir, `cache-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
   return {
+    writable: Boolean(write),
     async get(key) {
       const path = file();
       try {
-        await run("aws", ["s3api", "get-object", "--bucket", bucket, "--key", key, path], { env });
+        await aws(["s3api", "get-object", "--bucket", bucket, "--key", key, path], { env });
         return JSON.parse(await readFile(path, "utf8"));
       } catch (error) {
         if (!/NoSuchKey|Not Found|\(404\)/.test(`${error.stderr ?? ""}${error.message}`)) log(`::warning::Compat cache read of ${key} failed: ${String(error.stderr || error.message).trim().split("\n")[0]}`);
@@ -140,7 +147,7 @@ export function s3Store({ bucket = process.env.COMPAT_CACHE_BUCKET, env = proces
       const path = file();
       try {
         await writeFile(path, JSON.stringify(value));
-        await run("aws", ["s3api", "put-object", "--bucket", bucket, "--key", key, "--body", path, "--content-type", "application/json", "--if-none-match", "*"], { env: write });
+        await aws(["s3api", "put-object", "--bucket", bucket, "--key", key, "--body", path, "--content-type", "application/json", "--if-none-match", "*"], { env: write });
       } catch (error) {
         // Already there: an entry for a commit never changes, so the first write stands.
         if (!/PreconditionFailed|ConditionalRequestConflict|\(412\)|\(409\)/.test(`${error.stderr ?? ""}${error.message}`))
@@ -192,7 +199,8 @@ export function checkContext(context, check, { api, git, store = s3Store() }) {
           const hit = await store?.get(key);
           if (hit !== undefined) return hit;
           const value = await compute();
-          if (!own) await store?.put(key, value);
+          // An analysis that hit a passing failure is not what that commit is: never stored.
+          if (!own && !value?.transient) await store?.put(key, value);
           return value;
         })().catch((error) => { cache.delete(key); throw error; }));
       }
@@ -423,9 +431,12 @@ async function main([command, id]) {
     }
     console.log(body);
   } else if (command === "produce") {
+    const store = s3Store();
+    if (!store?.writable) throw new Error("produce needs COMPAT_CACHE_BUCKET and the cache's write role");
     const { produce } = await import("./produce.mjs");
-    const { commits, failed } = await produce({ api, git: git() });
+    const { commits, failed } = await produce({ api, git: git(), store });
     console.log(`Running commits: ${commits}; not cached: ${failed}`);
+    if (failed) process.exitCode = 1;
   } else {
     throw new Error("Usage: compat.mjs plan | check <id> | report | produce");
   }

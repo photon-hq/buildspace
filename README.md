@@ -908,7 +908,9 @@ An organization ruleset requires it on pull requests. A repository's
   - `allowed`: `environment` lets `principal` call `rpc` on `service`.
   - `not-called`: no commit `environment` runs of `service` calls `rpc`.
 - Never runs the caller's code: it reads the checkout with git, and **Usage**
-  installs its dependencies with scripts and pnpmfiles off and parses it. A merge
+  installs its dependencies with scripts and pnpmfiles off and parses it; what
+  reads the checkout gets no token, cloud credential or Corepack setting of the
+  checkout's. A merge
   queue, a public repository, a fork's pull request and a Dependabot run are not
   checked.
 - Reads other repositories with the read-only Compat GitHub App: its client ID in
@@ -928,25 +930,30 @@ must exist. **Usage** lists what the checked commit calls (`.github/compat/proto
 wrapper packages included). The check renders application-manifest with
 `kustomize build`, follows each workload's env var (`value`, ConfigMap, field
 reference) to the Service, and decides the call as Istio ambient does: the
-waypoint's policies for the Service (paths, methods, ports, DENY first, `*`
-wildcards), then the pod's ztunnel policies for the caller (or the waypoint).
+waypoint's policies for the Service and its waypoint (paths, methods, ports,
+DENY first, `*` wildcards), then each pod's ztunnel policies for the caller (or
+the waypoint) on the port that pod is reached on.
 Retained Restate revisions run older commits and are not the checked one's; one
-pinned by hand (`photon.codes/callback-revision`) names no commit, so a change
-that touches its app leaves it undecided.
+pinned by hand (`photon.codes/callback-revision` or `photon.codes/restate-revision`)
+names no commit, so a change that touches its app leaves it undecided.
 
 - A call is reported when a policy denies it (`not-allowed`) or its URL names no
   Service (`url-no-service`); the finding names the policy to add the path to.
   A variable no workload sets is the config check's to report.
-- Undecided: a URL from a Secret or built at run time, a client whose base URL
-  is not an env var or literal, `ipBlocks` and `when` conditions, an app that did
-  not render, and gaps in the usage list.
+- Undecided: a URL from a Secret or built at run time, or a variable a source of
+  unknown keys may set, a client whose base URL is not an env var or literal,
+  `ipBlocks` and `when` conditions, CUSTOM policies, an app that did not render,
+  and gaps in the usage list.
 - On an application-manifest pull request it checks the other way: for each app
   whose workloads or callee Services the change touches, every commit the
   environment runs (and every retained Restate revision) is checked before and
   after; a call the change breaks is reported (`still-called`, `url-broken`).
+  A Service only a literal URL in the code names is not seen there: the
+  service's own next check catches it.
 - When one image runs as several workloads, or a repository builds several apps
   or publishes a package it does not run, map the code to workloads with `roles`
-  in `.github/compat.yaml`. Code no role claims runs everywhere.
+  in `.github/compat.yaml`. Code no role claims runs everywhere; code a role
+  claims runs only in that role's workloads.
 
 #### Cache
 
@@ -954,12 +961,14 @@ that touches its app leaves it undecided.
 in memory and in the S3 bucket `COMPAT_CACHE_BUCKET`, under
 `compat/v1/<kind>/<owner>/<repo>/<sha>.json`. An entry is written once and never
 changes. Every run of `compat.yml` may read it (role
-`COMPAT_CACHE_READ_ROLE_ARN`); only `compat.yml` on main may write it (role
-`COMPAT_CACHE_WRITE_ROLE_ARN`, pinned by `job_workflow_ref`), and never the
-checked commit's own result. application-manifest's `compat-cache.yml` runs
-`compat.yml` with `mode: produce` after every deploy, so the usage list of every
-running commit is already there; run it by hand to backfill. Without the
-variables a job computes what it needs. The bucket and roles are in infra-tf
+`COMPAT_CACHE_READ_ROLE_ARN`). Only **Produce** writes it: application-manifest's
+`compat-cache.yml` runs `compat.yml` with `mode: produce` after every deploy
+(role `COMPAT_CACHE_WRITE_ROLE_ARN`, which only that workflow on
+application-manifest's main can assume), so the usage list of every running
+commit is already there; run it by hand to backfill. A run stops after an hour
+(the Compat App token's life), and the next run goes on. An analysis that could
+not read a wrapper is never stored. Without the variables a check computes what
+it needs, and **Produce** fails. The bucket and roles are in infra-tf
 (`aws/photon-production-usw2/compat-cache.tf`).
 
 #### Per-repository config
@@ -1012,7 +1021,7 @@ jobs:
       contents: read
       pull-requests: write
       packages: read
-      id-token: write    # the compat cache's roles
+      id-token: write    # the compat cache's read role
     with:
       target: production
       ref: ${{ inputs.request-sha }}

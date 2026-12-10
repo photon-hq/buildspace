@@ -4,6 +4,7 @@
 // push to main that changes what is deployed; entries already cached are skipped.
 import { ENVIRONMENTS, readDeployments } from "../package-consumers/consumers.mjs";
 import { checkContext } from "./compat.mjs";
+import { revisionCommit } from "./checks/call-allowlist.mjs";
 import { checkoutManifest, renderEnvironment, workloads } from "./manifest.mjs";
 import { MANIFEST } from "./running.mjs";
 import { usageOf } from "./usage.mjs";
@@ -24,13 +25,14 @@ export async function produce({
       const running = await ctx.runningCommits(environment, app).catch(() => ({ commits: [deployment.ref] }));
       const objects = rendered.get(app);
       // Retained Restate revisions still run their own commits.
-      const retained = Array.isArray(objects) ? workloads(objects).map((workload) => workload.version).filter(Boolean) : [];
+      const retained = Array.isArray(objects) ? workloads(objects).map(revisionCommit).filter(Boolean) : [];
       for (const sha of new Set([...running.commits, ...retained])) {
         const id = `${deployment.repository}@${sha}`;
         if (seen.has(id)) continue;
         seen.add(id);
         try {
-          await usage(ctx, deployment.repository, sha);
+          const result = await usage(ctx, deployment.repository, sha);
+          if (result?.transient) throw new Error("a wrapper could not be analyzed; retried on the next run");
           log(`${id}: cached`);
         } catch (error) {
           failed++;

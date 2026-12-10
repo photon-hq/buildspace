@@ -18,8 +18,8 @@ import { TOOL_VERSION } from "./proto-usage/report.mjs";
 
 const exec = promisify(execFile);
 const TOOL = fileURLToPath(new URL("./proto-usage/proto-usage.mjs", import.meta.url));
-export const USAGE_KIND = `proto-usage@${TOOL_VERSION}`;
-export const MANIFESTS_KIND = `proto-manifests@${TOOL_VERSION}`;
+const USAGE_KIND = `proto-usage@${TOOL_VERSION}`;
+const MANIFESTS_KIND = `proto-manifests@${TOOL_VERSION}`;
 const BIG = 512 * 1024 * 1024;
 
 /** owner/name from a package.json repository URL, or undefined. */
@@ -31,7 +31,7 @@ export function repositoryName(url) {
  * A user npmrc holding only registry credentials, so a checkout's own .npmrc
  * decides where packages come from and the tokens never sit in the environment.
  */
-export async function writeNpmrc(dir, { packagesToken = process.env.PACKAGES_READ_TOKEN, bufToken = process.env.BUF_TOKEN } = {}) {
+async function writeNpmrc(dir, { packagesToken = process.env.PACKAGES_READ_TOKEN, bufToken = process.env.BUF_TOKEN } = {}) {
   const path = join(dir, "compat.npmrc");
   const lines = [];
   if (packagesToken) lines.push(`//npm.pkg.github.com/:_authToken=${packagesToken}`);
@@ -40,11 +40,24 @@ export async function writeNpmrc(dir, { packagesToken = process.env.PACKAGES_REA
   return path;
 }
 
+/**
+ * The environment of a process that reads a checkout: only what it needs to
+ * run, never the job's tokens or cloud credentials, and no Corepack settings
+ * the checkout could choose (a .corepack.env, or a package manager from a URL).
+ */
+export function childEnv(extra = {}, env = process.env) {
+  const keep = ["PATH", "HOME", "TMPDIR", "RUNNER_TEMP", "LANG", "COREPACK_HOME"];
+  return {
+    ...Object.fromEntries(keep.filter((key) => env[key] !== undefined).map((key) => [key, env[key]])),
+    CI: "true", COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", COREPACK_ENV_FILE: "0", COREPACK_ENABLE_UNSAFE_CUSTOM_URLS: "0",
+    ...extra,
+  };
+}
+
 /** Install a checkout's dependencies from its lockfile; no lifecycle script and no pnpmfile runs. */
 export async function install(dir, npmrc) {
   if (!existsSync(join(dir, "package.json"))) return;
-  const env = { ...process.env, CI: "true", COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", npm_config_userconfig: npmrc };
-  for (const key of ["PACKAGES_READ_TOKEN", "BUF_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "NODE_AUTH_TOKEN"]) delete env[key];
+  const env = childEnv({ npm_config_userconfig: npmrc });
   const run = (command, args) => exec(command, args, { cwd: dir, env, maxBuffer: BIG, timeout: 10 * 60_000 });
   // Corepack picks the pnpm the checkout's packageManager names; COMPAT_PNPM replaces it where there is none.
   const pnpm = process.env.COMPAT_PNPM ? [process.env.COMPAT_PNPM] : ["corepack", "pnpm"];
@@ -57,7 +70,7 @@ export async function install(dir, npmrc) {
 
 /** The proto-usage tool on a checkout, in its own process: `repo` (usage list) or `manifests`. */
 async function tool(command, dir) {
-  const { stdout } = await exec(process.execPath, ["--max-old-space-size=6144", TOOL, command, dir], { maxBuffer: BIG, timeout: 15 * 60_000 });
+  const { stdout } = await exec(process.execPath, ["--max-old-space-size=6144", TOOL, command, dir], { env: childEnv(), maxBuffer: BIG, timeout: 15 * 60_000 });
   return JSON.parse(stdout);
 }
 
@@ -103,6 +116,7 @@ export async function analyze(dir, { manifestsOf, log = () => {} } = {}) {
   }
   let usage = await tool("repo", dir);
   let filled = 0;
+  let transient = false;
   for (const gap of usage.gaps.filter((entry) => entry.gap === "manifest-missing" && entry.source)) {
     const at = gap.package.lastIndexOf("@");
     const [name, version] = [gap.package.slice(0, at), gap.package.slice(at + 1)];
@@ -113,6 +127,7 @@ export async function analyze(dir, { manifestsOf, log = () => {} } = {}) {
       manifest = (await manifestsOf(repository, gap.source.gitHead))[name];
     } catch (error) {
       log(`${gap.package}: cannot analyze ${repository}@${gap.source.gitHead}: ${error.message.split("\n")[0]}`);
+      transient = true;
       continue;
     }
     if (!manifest) continue;
@@ -123,11 +138,12 @@ export async function analyze(dir, { manifestsOf, log = () => {} } = {}) {
     }
   }
   if (filled) usage = await tool("repo", dir);
-  return usage;
+  // A wrapper that could not be read this time may be read next time: not for the cache.
+  return transient ? { ...usage, transient } : usage;
 }
 
 /** A shallow checkout of `repository@sha` in a new directory. */
-export async function fetchCommit(repository, sha, { token = process.env.GH_TOKEN, parent = process.env.RUNNER_TEMP ?? tmpdir() } = {}) {
+async function fetchCommit(repository, sha, { token = process.env.GH_TOKEN, parent = process.env.RUNNER_TEMP ?? tmpdir() } = {}) {
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`not a commit sha: ${sha}`);
   const dir = await mkdtemp(join(parent, "usage-"));
   const git = authedGit(token);
@@ -149,7 +165,7 @@ async function withCommit(repository, sha, fn) {
 }
 
 /** A wrapper repository's package lists by package name, cached by commit. */
-export const manifestsOf = (cached) => (repository, sha) =>
+const manifestsOf = (cached) => (repository, sha) =>
   cached(MANIFESTS_KIND, { repository, sha }, () => withCommit(repository, sha, (dir) => tool("manifests", dir)));
 
 /**
@@ -173,13 +189,22 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.error("Usage: usage.mjs checkout <checkout> <out.json>");
     process.exit(2);
   }
+  // Wrappers' package lists from the cache (this job may read it, never write);
+  // a wrapper not there is fetched, which works only for a public one.
+  const { cacheKey, s3Store } = await import("./compat.mjs");
+  const store = s3Store();
   const memory = new Map();
   const cached = (kind, { repository, sha }, compute) => {
-    const key = `${kind}/${repository}/${sha}`;
-    if (!memory.has(key)) memory.set(key, compute());
+    const key = cacheKey(kind, repository, sha);
+    if (!memory.has(key)) memory.set(key, (async () => (await store?.get(key)) ?? compute())().catch((error) => { memory.delete(key); throw error; }));
     return memory.get(key);
   };
-  await install(dir, await writeNpmrc(process.env.RUNNER_TEMP ?? tmpdir()));
+  const npmrc = await writeNpmrc(await mkdtemp(join(process.env.RUNNER_TEMP ?? tmpdir(), "npmrc-")));
+  try {
+    await install(dir, npmrc);
+  } finally {
+    await rm(npmrc, { force: true });
+  }
   const usage = await analyze(dir, { manifestsOf: manifestsOf(cached), log: (line) => console.log(`::warning::${line}`) });
   await writeFile(out, `${JSON.stringify(usage)}\n`);
   console.log(`RPCs: ${usage.uses.rpcs.length}, bindings: ${usage.bindings.length}, gaps: ${usage.gaps.length}`);

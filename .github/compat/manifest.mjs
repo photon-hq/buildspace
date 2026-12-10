@@ -44,6 +44,8 @@ export async function renderEnvironment(dir, environment, { root = ROOTS[environ
       const { stdout } = await exec(kustomize, ["build", join(dir, root, app)], { maxBuffer: 256 * 1024 * 1024 });
       return parseObjects(stdout);
     } catch (error) {
+      // No kustomize at all fails every app alike: not an app's problem.
+      if (error.code === "ENOENT") throw error;
       return { error: (error.stderr || error.message).split("\n")[0] };
     }
   });
@@ -61,11 +63,13 @@ export function secretKeys(objects, namespace, name) {
     if (object.kind === "Secret" && object.metadata.name === name)
       return Object.keys({ ...object.data, ...object.stringData });
     if (object.kind === "ExternalSecret" && (object.spec?.target?.name ?? object.metadata.name) === name) {
-      const template = object.spec?.target?.template?.data;
-      if (template) return Object.keys(template);
-      // dataFrom without a template takes whatever the store holds: unknown.
+      const template = object.spec?.target?.template;
+      const data = (object.spec?.data ?? []).map((entry) => entry.secretKey);
+      // A template replaces the store's keys, unless it merges with them.
+      if (template?.data && template.mergePolicy !== "Merge") return Object.keys(template.data);
+      // dataFrom takes whatever the store holds: unknown.
       if (object.spec?.dataFrom?.length) return undefined;
-      return (object.spec?.data ?? []).map((entry) => entry.secretKey);
+      return [...new Set([...Object.keys(template?.data ?? {}), ...data])];
     }
   }
   return undefined;
@@ -73,21 +77,25 @@ export function secretKeys(objects, namespace, name) {
 
 const FIELDS = { "metadata.namespace": (pod) => pod.namespace };
 
-/** What one env entry holds: { value }, { secret, from }, { field } or { unknown }. */
+/** The ConfigMap named `name` that a pod in `namespace` sees. */
+const configMap = (objects, namespace, name) => objects.find((object) => object.kind === "ConfigMap"
+  && object.metadata.name === name && (!object.metadata.namespace || object.metadata.namespace === namespace));
+
+/** What one env entry holds: { value }, { secret, from }, { field } or { unknown, from? }. */
 function envValue(entry, { objects, namespace, labels }) {
   if (entry.value !== undefined) return { value: String(entry.value) };
   const from = entry.valueFrom ?? {};
   if (from.configMapKeyRef) {
-    const map = objects.find((object) => object.kind === "ConfigMap" && object.metadata.name === from.configMapKeyRef.name);
-    const value = map?.data?.[from.configMapKeyRef.key];
-    return value === undefined ? { unknown: true } : { value: String(value) };
+    const map = configMap(objects, namespace, from.configMapKeyRef.name);
+    const data = map?.data ?? {};
+    return Object.hasOwn(data, from.configMapKeyRef.key) ? { value: String(data[from.configMapKeyRef.key]) } : { unknown: true };
   }
   if (from.secretKeyRef) return { secret: true, from: from.secretKeyRef.name };
   if (from.fieldRef) {
     const path = from.fieldRef.fieldPath;
     const label = /^metadata\.labels\['(.+)'\]$/.exec(path)?.[1];
-    if (label !== undefined) return labels[label] === undefined ? { unknown: true } : { value: String(labels[label]) };
-    if (FIELDS[path]) return { value: FIELDS[path]({ namespace }) };
+    if (label !== undefined) return Object.hasOwn(labels, label) ? { value: String(labels[label]) } : { unknown: true };
+    if (Object.hasOwn(FIELDS, path)) return { value: FIELDS[path]({ namespace }) };
     return { field: path };
   }
   if (from.resourceFieldRef) return { field: from.resourceFieldRef.resource };
@@ -98,8 +106,9 @@ function envValue(entry, { objects, namespace, labels }) {
 /**
  * The workloads among an app's objects: every object with a pod template.
  * Each container's `env` maps a name to what it holds, later sources winning
- * as Kubernetes does (envFrom, then env). `unknownEnvFrom` lists Secrets
- * whose keys cannot be known, so any variable may come from them.
+ * as Kubernetes does (envFrom, then env). `unknownEnvFrom` lists sources
+ * whose keys cannot be known, so any variable may come from them, and a
+ * variable an earlier source set may have been replaced: it is unknown.
  */
 export function workloads(objects) {
   const list = [];
@@ -112,15 +121,19 @@ export function workloads(objects) {
     const containers = template.spec.containers.map((container) => {
       const env = {};
       const unknownEnvFrom = [];
+      const unknown = (name) => {
+        unknownEnvFrom.push(name);
+        for (const key of Object.keys(env)) env[key] = { unknown: true, from: name };
+      };
       for (const source of container.envFrom ?? []) {
         const prefix = source.prefix ?? "";
         if (source.configMapRef) {
-          const map = objects.find((entry) => entry.kind === "ConfigMap" && entry.metadata.name === source.configMapRef.name);
-          if (!map) unknownEnvFrom.push(source.configMapRef.name);
+          const map = configMap(objects, namespace, source.configMapRef.name);
+          if (!map) unknown(source.configMapRef.name);
           for (const [key, value] of Object.entries(map?.data ?? {})) env[prefix + key] = { value: String(value) };
         } else if (source.secretRef) {
           const keys = secretKeys(objects, namespace, source.secretRef.name);
-          if (!keys) unknownEnvFrom.push(source.secretRef.name);
+          if (!keys) unknown(source.secretRef.name);
           for (const key of keys ?? []) env[prefix + key] = { secret: true, from: source.secretRef.name };
         }
       }

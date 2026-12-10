@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { callAllowlist, evaluateApp, runs } from "./checks/call-allowlist.mjs";
 import { cacheKey, checkContext, s3Store } from "./compat.mjs";
-import { parseObjects, workloads } from "./manifest.mjs";
+import { parseObjects, renderEnvironment, workloads } from "./manifest.mjs";
 import { authorize, decide, matchString, meshIndex, resolveUrl } from "./policy.mjs";
-import { installedDirs, repositoryName } from "./usage.mjs";
+import { childEnv, installedDirs, repositoryName } from "./usage.mjs";
 
 const RPC = "/photon.aerial.v1.AerialService";
 
@@ -112,6 +112,22 @@ spec:
   const ipDeny = { metadata: { name: "deny-ip" }, spec: { action: "DENY", rules: [{ from: [{ source: { ipBlocks: ["10.0.0.0/8"] } }] }] } };
   assert.equal(decide([ipDeny], { principal, ports: [] }, { l4: true, allowAlways: true }).decision, "deny");
   assert.equal(decide([ipDeny], { principal, ports: [] }).decision, "unknown");
+  // What a CUSTOM policy covers, its external authorizer decides.
+  const custom = { metadata: { name: "ext" }, spec: { action: "CUSTOM", rules: [{ to: [{ operation: { paths: ["/x"] } }] }] } };
+  assert.deepEqual(decide([custom], { principal, path: "/x", method: "POST", ports: ["1"] }), { decision: "unknown", policy: "ext" });
+  assert.equal(decide([custom], { principal, path: "/y", method: "POST", ports: ["1"] }).decision, "allow");
+  // A waypoint in another namespace applies the policies on its Gateway there.
+  const shared = parseObjects(`
+kind: Namespace
+metadata: { name: aerial, labels: { istio.io/use-waypoint: waypoint, istio.io/use-waypoint-namespace: mesh } }
+---
+kind: AuthorizationPolicy
+metadata: { name: shared-deny, namespace: mesh }
+spec: { action: DENY, targetRefs: [{ kind: Gateway, name: waypoint }], rules: [{ to: [{ operation: { paths: ["${RPC}/GetMessage"] } }] }] }
+`);
+  const elsewhere = index({ aerial: [...aerial().filter((object) => object.kind !== "Namespace"), ...shared] });
+  const via = resolveUrl(elsewhere, "http://aerial-voice-rpc.aerial:4050", "voice");
+  assert.equal(authorize(elsewhere, via, { principal, path: `${RPC}/GetMessage` }).policy, "shared-deny");
 });
 
 test("without a waypoint ztunnel decides: an ALLOW with paths never matches there, a DENY applies without them", () => {
@@ -137,6 +153,13 @@ metadata: { name: l4, namespace: p }
 spec: { selector: { matchLabels: { app: p } }, rules: [{ from: [{ source: { principals: ["${principal}"] } }], to: [{ operation: { ports: ["8080"] } }] }] }
 `)] });
   assert.equal(authorize(l4, target, { principal, path: "/x" }).decision, "allow");
+  // The pod is reached on the targetPort: a pod policy for the Service's port does not let the call in.
+  const servicePort = index({ p: [...objects, ...parseObjects(`
+kind: AuthorizationPolicy
+metadata: { name: l4, namespace: p }
+spec: { selector: { matchLabels: { app: p } }, rules: [{ from: [{ source: { principals: ["${principal}"] } }], to: [{ operation: { ports: ["80"] } }] }] }
+`)] });
+  assert.equal(authorize(servicePort, target, { principal, path: "/x" }).decision, "deny");
 });
 
 test("URLs resolve to Services by namespace and port; other hosts are outside the mesh", () => {
@@ -158,6 +181,43 @@ test("a workload's env: values, ConfigMaps, Secrets' keys from their ExternalSec
   });
 });
 
+test("a workload's env: ConfigMaps of its own namespace, sources whose keys are unknown, merged templates", async () => {
+  const pod = (envFrom, extra = "") => workloads(parseObjects(`
+kind: ConfigMap
+metadata: { name: shared, namespace: other }
+data: { A: "http://wrong" }
+---
+kind: ConfigMap
+metadata: { name: shared, namespace: voice }
+data: { A: "http://right" }
+---
+kind: ExternalSecret
+metadata: { name: anything, namespace: voice }
+spec: { dataFrom: [{ extract: { key: voice } }] }
+---
+kind: ExternalSecret
+metadata: { name: merged, namespace: voice }
+spec: { target: { template: { mergePolicy: Merge, data: { T: "x" } } }, data: [{ secretKey: D }] }
+---
+kind: Deployment
+metadata: { name: voice, namespace: voice }
+spec: { template: { spec: { containers: [{ name: s, image: v, envFrom: ${JSON.stringify(envFrom)}, env: [{ name: B, valueFrom: { configMapKeyRef: { name: shared, key: A } } }] }] } } }
+${extra}`))[0].containers[0];
+  assert.deepEqual(pod([{ configMapRef: { name: "shared" } }]).env, { A: { value: "http://right" }, B: { value: "http://right" } });
+  // A Secret of unknown keys may replace what came before it, not what comes after.
+  const before = pod([{ configMapRef: { name: "shared" } }, { secretRef: { name: "anything" } }]);
+  assert.deepEqual([before.env.A, before.unknownEnvFrom], [{ unknown: true, from: "anything" }, ["anything"]]);
+  assert.deepEqual(pod([{ secretRef: { name: "anything" } }, { configMapRef: { name: "shared" } }]).env.A, { value: "http://right" });
+  assert.deepEqual(Object.keys(pod([{ secretRef: { name: "merged" } }]).env).sort(), ["B", "D", "T"]);
+  // No kustomize at all is the job's problem, not each app's.
+  const { mkdtemp, mkdir, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const dir = await mkdtemp(`${tmpdir()}/render-`);
+  await mkdir(`${dir}/root/app`, { recursive: true });
+  await writeFile(`${dir}/root/app/kustomization.yaml`, "resources: []\n");
+  await assert.rejects(renderEnvironment(dir, "staging", { root: "root", kustomize: "no-such-kustomize" }), { code: "ENOENT" });
+});
+
 test("calls are checked per workload through the variable it sets; roles narrow the code a workload runs", () => {
   const mesh = index({ aerial: aerial() });
   const list = workloads(voice());
@@ -171,6 +231,8 @@ test("calls are checked per workload through the variable it sets; roles narrow 
   const roles = { workloads: { voice: { role: "service" } }, roles: { worker: { paths: ["src/worker/**"] } } };
   assert.deepEqual(check([[`${RPC}/UpdateMessage`, "src/worker/update.ts"]], roles).findings, []);
   assert.equal(runs("src/shared.ts", "service", roles.roles), true);
+  // A workload with no role runs only code no role claims.
+  assert.deepEqual([runs("src/shared.ts", undefined, roles.roles), runs("src/worker/update.ts", undefined, roles.roles)], [true, false]);
   // A variable naming no Service fails; one set by nobody is the config check's.
   const gone = evaluateApp({ index: mesh, environment: "staging", app: "voice", workloads: workloads(voice({ AERIAL_URL: "http://aerial-old.aerial:4050" })), usage: usage([[`${RPC}/GetMessage`]]) });
   assert.deepEqual(gone.findings.map(({ kind, variable, reason }) => [kind, variable, reason]), [["url-no-service", "AERIAL_URL", "no Service aerial/aerial-old"]]);
@@ -179,13 +241,18 @@ test("calls are checked per workload through the variable it sets; roles narrow 
   assert.equal(check([[`${RPC}/UpdateMessage`]], {}, [{ service: "photon.aerial.v1.AerialService", origin: { env: "UNSET_URL" }, sites: [] }, { service: "photon.aerial.v1.AerialService", origin: { literal: "http://aerial-voice-rpc.aerial:4050" }, sites: [] }]).findings.length, 1);
   assert.deepEqual(check([[`${RPC}/GetMessage`]], {}, [{ service: "photon.aerial.v1.AerialService", origin: { env: "TOKEN" }, sites: [] }]).inconclusive.map((finding) => finding.kind), ["url-unreadable"]);
   assert.deepEqual(check([[`${RPC}/GetMessage`]], {}, []).inconclusive.map((finding) => finding.kind), ["url-untraced"]);
+  assert.deepEqual(check([[`${RPC}/GetMessage`]], {}, [{ service: "photon.aerial.v1.AerialService", origin: {}, sites: [] }]).inconclusive.map((finding) => finding.kind), ["url-untraced"]);
+  // A variable not set, where a Secret of unknown keys may set it, cannot be read either.
+  const opaque = list.map((workload) => ({ ...workload, containers: workload.containers.map((container) => ({ ...container, unknownEnvFrom: ["voice-extra"] })) }));
+  const unset = evaluateApp({ index: mesh, environment: "staging", app: "voice", workloads: opaque, usage: usage([[`${RPC}/GetMessage`]], [{ service: "photon.aerial.v1.AerialService", origin: { env: "UNSET_URL" }, sites: [] }]) });
+  assert.deepEqual(unset.inconclusive.map((finding) => [finding.kind, finding.holds]), [["url-unreadable", { unknown: true, from: "voice-extra" }]]);
 });
 
 const fakeCtx = (overrides = {}) => ({
   repository: "photon-hq/voice", commit: "c".repeat(40), head: "c".repeat(40), environments: ["staging"], apps: ["voice"],
-  deployments: { staging: { voice: { repository: "photon-hq/voice", ref: "r".repeat(40) } } },
+  deployments: { staging: { voice: { repository: "photon-hq/voice", ref: "e".repeat(40) } } },
   config: { apps: {}, exemptions: [] },
-  runningCommits: async () => ({ commits: ["r".repeat(40)], confirmation: "confirmed" }),
+  runningCommits: async () => ({ commits: ["e".repeat(40)], confirmation: "confirmed" }),
   readFile: async () => undefined,
   ...overrides,
 });
@@ -193,7 +260,7 @@ const fakeCtx = (overrides = {}) => ({
 test("a service pull request is checked against the target's manifest, retained Restate revisions aside", async () => {
   const retained = `---
 kind: Deployment
-metadata: { name: voice-abc, namespace: voice, labels: { app.kubernetes.io/version: "${"o".repeat(40)}" } }
+metadata: { name: voice-abc, namespace: voice, labels: { app.kubernetes.io/version: "${"0".repeat(40)}" } }
 spec: { template: { metadata: { labels: { app: voice } }, spec: { serviceAccountName: old, containers: [{ name: s, image: v, env: [{ name: AERIAL_URL, value: "http://aerial-voice-rpc.aerial:4050" }] }] } } }
 ---
 kind: Deployment
@@ -214,8 +281,8 @@ spec: { template: { metadata: { labels: { app: voice, photon.codes/callback-revi
 });
 
 test("an application-manifest change fails only for calls it breaks for a commit still running", async () => {
-  const running = "r".repeat(40);
-  const old = "o".repeat(40);
+  const running = "e".repeat(40);
+  const old = "0".repeat(40);
   const retained = `---
 kind: Deployment
 metadata: { name: voice-abc, namespace: voice, labels: { app.kubernetes.io/version: "${old}" } }
@@ -224,6 +291,14 @@ spec: { template: { metadata: { labels: { app: voice } }, spec: { serviceAccount
 kind: Deployment
 metadata: { name: voice-cb, namespace: voice }
 spec: { template: { metadata: { labels: { app: voice, photon.codes/callback-revision: 5d9d549676 } }, spec: { serviceAccountName: pinned, containers: [{ name: s, image: v, env: [{ name: AERIAL_URL, value: "http://aerial-voice-rpc.aerial:4050" }] }] } } }
+---
+kind: Deployment
+metadata: { name: voice-rr, namespace: voice }
+spec: { template: { metadata: { labels: { app: voice, photon.codes/restate-revision: 4f9bb945f } }, spec: { serviceAccountName: pinned, containers: [{ name: s, image: v, env: [{ name: AERIAL_URL, value: "http://aerial-voice-rpc.aerial:4050" }] }] } } }
+---
+kind: Deployment
+metadata: { name: voice-release, namespace: voice, labels: { app.kubernetes.io/version: v1.51.0 } }
+spec: { template: { metadata: { labels: { app: voice } }, spec: { serviceAccountName: voice, containers: [{ name: s, image: v, env: [{ name: AERIAL_URL, value: "http://aerial-voice-rpc.aerial:4050" }] }] } } }
 `;
   const manifests = {
     base: { aerial: aerial([`${RPC}/GetMessage`, `${RPC}/ListUsers`]), voice: voice(undefined, retained) },
@@ -246,31 +321,51 @@ spec: { template: { metadata: { labels: { app: voice, photon.codes/callback-revi
     ["still-called", `${RPC}/GetMessage`, old, "voice-abc", "clusters/photon-staging-usw2/aerial/authorization-policy.yaml"],
   ]);
   assert.deepEqual(asked.sort(), [old, running].sort());
-  // A revision pinned by digest names no commit to analyze.
-  assert.deepEqual(result.inconclusive.filter((finding) => finding.kind === "revision-unknown").map((finding) => finding.revision), ["voice-cb"]);
+  // A revision pinned by its image names no commit to analyze; a release version is no commit either.
+  assert.deepEqual(result.inconclusive.filter((finding) => finding.kind === "revision-unknown").map((finding) => finding.revision), ["voice-cb", "voice-rr"]);
   assert.match(check.guidance["still-called"](result.findings[0]).problem, /Restate revision `voice-abc`/);
   // A change that touches nothing voice depends on reads no usage list.
   asked.length = 0;
   manifests.head = manifests.base;
   assert.deepEqual((await check.evaluate(ctx)).findings, []);
   assert.deepEqual(asked, []);
+  // A change after which voice no longer builds cannot pass for it.
+  manifests.head = { ...manifests.base, voice: { error: "accumulating resources: boom" } };
+  assert.deepEqual((await check.evaluate(ctx)).inconclusive.map((finding) => [finding.kind, finding.app]), [["app-unrendered", "voice"]]);
 });
 
-test("the cache reads before computing and never writes the checked commit", async () => {
+test("the cache reads before computing, never writes the checked commit or a passing failure, and keys only commits", async () => {
   const stored = new Map();
   const writes = [];
   const store = { get: async (key) => stored.get(key), put: async (key, value) => { writes.push(key); stored.set(key, value); } };
-  const ctx = checkContext({ commit: "c", head: "h", config: {} }, { id: "x" }, { api: async () => {}, git: async () => "", store });
+  const [s, c, h, t] = ["5", "c", "h", "7"].map((x) => x.replace("h", "e").repeat(40));
+  const ctx = checkContext({ commit: c, head: h, config: {} }, { id: "x" }, { api: async () => {}, git: async () => "", store });
   let computed = 0;
   const compute = async () => ({ n: ++computed });
-  assert.deepEqual(await ctx.cached("proto-usage@t 1", { repository: "photon-hq/a", sha: "s" }, compute), { n: 1 });
-  assert.deepEqual(await ctx.cached("proto-usage@t 1", { repository: "photon-hq/a", sha: "c" }, compute), { n: 2 });
-  assert.deepEqual(await ctx.cached("proto-usage@t 1", { repository: "photon-hq/a", sha: "h" }, compute), { n: 3 });
-  assert.deepEqual(writes, [cacheKey("proto-usage@t 1", "photon-hq/a", "s")]);
-  assert.equal(writes[0], "compat/v1/proto-usage%40t%201/photon-hq/a/s.json");
-  const again = checkContext({ commit: "c", config: {} }, { id: "x" }, { api: async () => {}, git: async () => "", store });
-  assert.deepEqual(await again.cached("proto-usage@t 1", { repository: "photon-hq/a", sha: "s" }, compute), { n: 1 });
+  assert.deepEqual(await ctx.cached("proto-usage@t 1", { repository: "photon-hq/a", sha: s }, compute), { n: 1 });
+  assert.deepEqual(await ctx.cached("proto-usage@t 1", { repository: "photon-hq/a", sha: c }, compute), { n: 2 });
+  assert.deepEqual(await ctx.cached("proto-usage@t 1", { repository: "photon-hq/a", sha: h }, compute), { n: 3 });
+  assert.deepEqual(await ctx.cached("proto-usage@t 1", { repository: "photon-hq/a", sha: t }, async () => ({ transient: true })), { transient: true });
+  assert.deepEqual(writes, [cacheKey("proto-usage@t 1", "photon-hq/a", s)]);
+  assert.equal(writes[0], `compat/v1/proto-usage%40t%201/photon-hq/a/${s}.json`);
+  const again = checkContext({ commit: c, config: {} }, { id: "x" }, { api: async () => {}, git: async () => "", store });
+  assert.deepEqual(await again.cached("proto-usage@t 1", { repository: "photon-hq/a", sha: s }, compute), { n: 1 });
   assert.equal(computed, 3);
+  assert.throws(() => cacheKey("k", "photon-hq/a", "../x"), /not a commit sha/);
+});
+
+test("plan and report load without TypeScript: nothing they import reaches the analysis", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const seen = new Set();
+  const walk = (url) => {
+    const path = fileURLToPath(url);
+    if (seen.has(path)) return;
+    seen.add(path);
+    for (const [, spec] of readFileSync(path, "utf8").matchAll(/^import [^;]*?from "(\.[^"]+)";/gms)) walk(new URL(spec, url));
+  };
+  walk(new URL("./compat.mjs", import.meta.url));
+  assert.deepEqual([...seen].filter((path) => path.includes("proto-usage") || path.endsWith("usage.mjs")), []);
 });
 
 test("the S3 store reads with the job's role, writes once with the write role, and treats a miss as a miss", async () => {
@@ -294,6 +389,17 @@ test("the S3 store reads with the job's role, writes once with the write role, a
   calls.length = 0;
   await s3Store({ bucket: "b", env: { AWS_ACCESS_KEY_ID: "read" }, run, dir: process.env.TMPDIR ?? "/tmp" }).put("k", {});
   assert.deepEqual(calls, []);
+});
+
+test("a checkout's install and analysis see no token, cloud credential or Corepack setting of the checkout's", () => {
+  const env = childEnv({ npm_config_userconfig: "/t/npmrc" }, {
+    PATH: "/bin", HOME: "/h", GH_TOKEN: "g", PACKAGES_READ_TOKEN: "p", AWS_ACCESS_KEY_ID: "a", AWS_SESSION_TOKEN: "s",
+    COMPAT_CACHE_WRITE_SECRET_ACCESS_KEY: "w", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "o", COREPACK_NPM_REGISTRY: "https://evil",
+  });
+  assert.deepEqual(env, {
+    PATH: "/bin", HOME: "/h", CI: "true", COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", COREPACK_ENV_FILE: "0",
+    COREPACK_ENABLE_UNSAFE_CUSTOM_URLS: "0", npm_config_userconfig: "/t/npmrc",
+  });
 });
 
 test("wrapper sources: repository names from package.json URLs, and where a version is installed", async () => {
