@@ -34,7 +34,7 @@ export function parseBufYaml(text, path) {
     .map((module) => ({ name: module.name, workspace, dir: normalize(join(workspace, module.path ?? ".")) }));
 }
 
-const isBufYaml = (path) => /(^|\/)buf\.yaml$/.test(path) && !path.split("/").includes("node_modules");
+export const isBufYaml = (path) => /(^|\/)buf\.yaml$/.test(path) && !path.split("/").includes("node_modules");
 
 /** The modules a repository commit declares, read through the GitHub API. */
 export async function modulesAt(ctx, repository, sha) {
@@ -107,11 +107,16 @@ export const bufToken = (token = process.env.BUF_TOKEN) =>
 // usage.mjs loads TypeScript, which only the jobs that analyze code install.
 const usageModule = () => import("./usage.mjs");
 
-/** `buf` with its arguments in `cwd`, with no token but BUF_TOKEN; stdout. */
-export async function buf(args, { cwd } = {}) {
+/** `buf` with its arguments in `cwd`, with no token but BUF_TOKEN; stdout. Exit codes in `ok` are not errors. */
+export async function buf(args, { cwd, ok = [0] } = {}) {
   const { childEnv } = await usageModule();
-  const { stdout } = await exec(process.env.COMPAT_BUF ?? "buf", args, { cwd, env: childEnv(bufToken()), maxBuffer: 512 * 1024 * 1024, timeout: 5 * 60_000 });
-  return stdout;
+  try {
+    const { stdout } = await exec(process.env.COMPAT_BUF ?? "buf", args, { cwd, env: childEnv(bufToken()), maxBuffer: 512 * 1024 * 1024, timeout: 5 * 60_000 });
+    return stdout;
+  } catch (error) {
+    if (ok.includes(error.code)) return error.stdout;
+    throw error;
+  }
 }
 
 /** One module's symbols from a checkout: its own files only, with imports resolved from the BSR. */
