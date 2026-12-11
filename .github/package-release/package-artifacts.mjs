@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
+import semver from "semver";
 import { parse as parseToml } from "smol-toml";
 
 export const GITHUB_PACKAGES = "https://npm.pkg.github.com";
@@ -162,14 +163,20 @@ const isRegular = (type) => type === "0" || type === "\0";
 export const readArchive = (path) => archiveFiles(readFileSync(path), path);
 
 function archiveFiles(gzipped, label) {
-  const files = new Map();
-  for (const { name, type, body } of tarEntries(gunzipSync(gzipped))) {
+  return new Map([...regularFiles(gzipped, label)].map(({ name, body }) => [name, body]));
+}
+
+/** The regular files of a gzipped tar archive, each with its mode. */
+function* regularFiles(gzipped, label) {
+  const names = new Set();
+  for (const { name, type, header, body } of tarEntries(gunzipSync(gzipped))) {
     if (type === "5") continue;
     if (!isRegular(type)) throw new Error(`${label}: ${name} is not a regular file`);
-    if (files.has(name)) throw new Error(`${label} holds ${name} more than once`);
-    files.set(name, body);
+    if (names.has(name)) throw new Error(`${label} holds ${name} more than once`);
+    names.add(name);
+    const mode = Number.parseInt(header.subarray(100, 108).toString("latin1").replace(/\0.*$/s, "").trim() || "0", 8);
+    yield { name, body, mode };
   }
-  return files;
 }
 
 /**
@@ -270,6 +277,65 @@ export async function releasedUsage({ bump, directory, lookup, download }) {
 const USAGE_PATH = "dist/proto-usage.json";
 
 /**
+ * A packed package's files as a consumer installs them, less what every build
+ * records anew: the version, the source commit (`gitHead`) and the version its
+ * usage list names. Of a file's mode only whether it is executable counts, as
+ * in Git: runners pack with different umasks and owners.
+ */
+function installedFiles(gzipped, label) {
+  const files = new Map(
+    [...regularFiles(gzipped, label)].map(({ name, body, mode }) => [name, { contents: body, executable: (mode & 0o111) !== 0 }])
+  );
+  const without = (path, fields) => {
+    const file = files.get(path);
+    if (!file) return;
+    const parsed = JSON.parse(file.contents.toString("utf8"));
+    for (const field of fields) delete parsed[field];
+    file.contents = Buffer.from(JSON.stringify(parsed));
+  };
+  without("package/package.json", ["version", "gitHead"]);
+  without(`package/${USAGE_PATH}`, ["package"]);
+  return files;
+}
+
+/** Whether two packed packages hold the same files, apart from their version and source commit. */
+export function samePackage(packed, released) {
+  const left = installedFiles(packed, "the packed package");
+  const right = installedFiles(released, "the released package");
+  return left.size === right.size && [...left].every(([path, { contents, executable }]) => {
+    const other = right.get(path);
+    return other?.executable === executable && other.contents.equals(contents);
+  });
+}
+
+/**
+ * Whether every package packed in `directory` holds the same files as its
+ * release at `version` (see samePackage). When all do, each is replaced by
+ * the released package itself, so the build keeps that release; a package
+ * with no release at `version`, or one whose files changed, leaves every
+ * package as packed. So does a release whose promotion stopped before it
+ * moved `latest`: its tag may name another commit, so this build could never
+ * finish it.
+ */
+export async function keepRelease({ directory, version, lookup, download }) {
+  const releases = [];
+  for (const file of (await readdir(directory)).filter((name) => name.endsWith(".tgz")).sort()) {
+    const path = join(directory, file);
+    const { name } = readTarballManifest(path);
+    const metadata = await lookup(name);
+    const released = metadata.versions[version];
+    const latest = metadata["dist-tags"]?.latest;
+    if (!released?.dist?.tarball || !semver.valid(latest) || semver.lt(latest, version)) return false;
+    const contents = await download(released.dist);
+    if (!samePackage(await readFile(path), contents)) return false;
+    releases.push({ path, contents });
+  }
+  if (!releases.length) return false;
+  for (const { path, contents } of releases) await writeFile(path, contents);
+  return true;
+}
+
+/**
  * Record in every packed `.tgz` of `directory` the repository it is built from
  * and its source commit, as npm records them: `repository` and `gitHead`. A
  * `directory` the package declares for this repository is kept; a repository
@@ -352,6 +418,7 @@ export function bumpProblem(bump) {
   if (!LEVELS.includes(bump.level)) return `level ${bump.level}`;
   if (!Number.isInteger(bump.total) || !Array.isArray(bump.changes) || !Array.isArray(bump.warnings)) return "changes";
   if (bump.required !== undefined && !LEVELS.includes(bump.required)) return `required level ${bump.required}`;
+  if (bump.unchanged !== undefined && (bump.unchanged !== true || !bump.from || bump.level !== "none")) return "unchanged";
 }
 
 export function dependencyTarget(name, spec) {

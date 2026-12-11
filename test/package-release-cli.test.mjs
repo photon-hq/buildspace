@@ -166,14 +166,73 @@ test("stamp CLI leaves a package released with exactly these files as packed", (
   assert.deepEqual(readFileSync(result.production), packed);
 });
 
+const outputValues = (output) => Object.fromEntries(output.split("\n").filter(Boolean).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+const KEPT_BUMP = { version: "0.2.0", from: "adapter-v0.1.0", level: "minor", total: 1, changes: [{ number: 8, title: "feat: add a field", level: "minor" }], warnings: [] };
+const TARBALL = "https://npm.pkg.github.com/download/adapter/0.1.0/released";
+
+/** The unchanged CLI on a build packed at 0.2.0 whose files are `contents`, against a release at 0.1.0 holding `released`. */
+function unchanged({ bump = KEPT_BUMP, contents = "export {};\n", released = "export {};\n" } = {}) {
+  const build = (directory, version, index) => {
+    const source = mkdtempSync(join(root, "package-"));
+    mkdirSync(join(source, "package"));
+    writeFileSync(join(source, "package/package.json"), JSON.stringify({ name: "adapter", version, gitHead: version === "0.1.0" ? PREVIOUS : SHA }));
+    writeFileSync(join(source, "package/index.js"), index);
+    mkdirSync(directory, { recursive: true });
+    const file = join(directory, `adapter-${version}.tgz`);
+    execFileSync("tar", ["-czf", file, "-C", source, "package"]);
+    return file;
+  };
+  const production = build(join(root, "production"), "0.2.0", contents);
+  const release = readFileSync(build(join(root, "released"), "0.1.0", released));
+  const result = command([
+    "unchanged", "--bump", JSON.stringify(bump), "--production-tag-prefix", "adapter-v",
+    "--registry", "https://npm.pkg.github.com", "--production", join(root, "production"),
+  ], {
+    packages: { adapter: { versions: { "0.1.0": { dist: { tarball: TARBALL, integrity: `sha512-${createHash("sha512").update(release).digest("base64")}` } } }, "dist-tags": { latest: "0.1.0" } } },
+    tarballs: { [TARBALL]: release.toString("base64") },
+  }, "push", undefined, { NODE_AUTH_TOKEN: "token" });
+  return { ...result, production, release };
+}
+
+test("unchanged CLI keeps the latest release when every package holds its files", () => {
+  const result = unchanged();
+  assert.equal(result.status, 0, result.log);
+  const values = outputValues(result.output);
+  assert.equal(values.unchanged, "true");
+  assert.deepEqual(JSON.parse(values.bump), { ...KEPT_BUMP, version: "0.1.0", level: "none", unchanged: true });
+  assert.deepEqual(readFileSync(result.production), result.release);
+  assert.match(result.log, /::notice::Every package holds the same files as adapter-v0\.1\.0, apart from the version/);
+  assert.match(readFileSync(join(root, "summary"), "utf8"), /^### Version `0\.1\.0`\n\nThe packages hold the same files as /);
+});
+
+test("unchanged CLI leaves a changed build, a first release and a build no change counts toward as they are", () => {
+  const changed = unchanged({ contents: "export const field = 1;\n" });
+  assert.equal(changed.status, 0, changed.log);
+  assert.equal(changed.output, "unchanged=false\n");
+  assert.equal(tarballManifest(changed.production).version, "0.2.0");
+  for (const bump of [{ ...KEPT_BUMP, version: "0.1.0", from: null }, { ...KEPT_BUMP, version: "0.1.0", level: "none" }]) {
+    const result = unchanged({ bump });
+    assert.equal(result.status, 0, result.log);
+    assert.equal(result.output, "unchanged=false\n");
+  }
+});
+
+test("unchanged CLI releases a Release-As above what the changes ask for, though no file changed", () => {
+  const result = unchanged({ bump: { ...KEPT_BUMP, version: "1.0.0" } });
+  assert.equal(result.status, 0, result.log);
+  assert.equal(result.output, "unchanged=false\n");
+  assert.match(result.log, /::notice::A Release-As asks for 1\.0\.0, more than the changes since adapter-v0\.1\.0/);
+  assert.equal(tarballManifest(result.production).version, "0.2.0");
+});
+
 const PULL = { number: 8, title: "feat: add a field", body: null, head: { sha: SHA } };
 const MINOR = { version: "0.2.0", from: "v0.1.0", level: "minor", total: 1, changes: [{ number: 8, title: "feat: add a field", level: "minor" }], warnings: [] };
 
-function comment({ packages = "@photon-hq/adapter", pull = PULL, forbidden = false, bump = MINOR, level = "" } = {}) {
+function comment({ packages = "@photon-hq/adapter", pull = PULL, forbidden = false, bump = MINOR, level = "", kept = "" } = {}) {
   const calls = join(root, "calls");
   writeFileSync(calls, "");
   const result = command([
-    "comment", "--bump", JSON.stringify(bump), `--required-level=${level}`, "--production-tag-prefix", "",
+    "comment", "--bump", JSON.stringify(bump), `--required-level=${level}`, `--unchanged=${kept}`, "--production-tag-prefix", "",
     "--package", "", "--package-selection", "", "--registry", "https://npm.pkg.github.com", "--packages", packages,
   ], { pull, comments: [], forbidden, calls }, "pull_request", PULL);
   return { ...result, calls: readFileSync(calls, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
@@ -189,7 +248,6 @@ test("comment CLI tells the pull request what merging publishes", () => {
 });
 
 const PATCH = { version: "1.4.3", from: "adapter-v1.4.2", level: "patch", total: 1, changes: [{ number: 8, title: "fix: rename a field", level: "patch" }], warnings: [] };
-const outputValues = (output) => Object.fromEntries(output.split("\n").filter(Boolean).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
 
 test("require-level CLI raises the version job's bump to the level the build reports", () => {
   const raise = (level, prefix = "adapter-v") => command(["require-level", "--bump", JSON.stringify(PATCH), `--required-level=${level}`, "--production-tag-prefix", prefix], {});
@@ -232,6 +290,18 @@ test("comment CLI applies the level the build reports, and refuses one it does n
   const wrong = comment({ level: "breaking" });
   assert.equal(wrong.status, 1, wrong.log);
   assert.deepEqual(wrong.calls, []);
+});
+
+test("comment CLI says merging publishes nothing when the build kept the latest release", () => {
+  const kept = comment({ kept: "true" });
+  assert.equal(kept.status, 0, kept.log);
+  assert.match(kept.calls.at(-1).pop(), /\nMerging publishes nothing: `@photon-hq\/adapter` would hold the same files as \[`v0\.1\.0`\]/);
+  const changed = comment({ kept: "false" });
+  assert.equal(changed.status, 0, changed.log);
+  assert.match(changed.calls.at(-1).pop(), /\nMerging publishes `@photon-hq\/adapter` \*\*0\.2\.0\*\*/);
+  const wrong = comment({ kept: "yes" });
+  assert.equal(wrong.status, 1, wrong.log);
+  assert.match(wrong.log, /The build reported unchanged "yes"; report true or false/);
 });
 
 test("comment CLI leaves the comment to the newer run of a pull request that moved on", () => {
@@ -344,5 +414,31 @@ test("publish CLI applies the level the build reports to the version job's bump"
     const other = publish(level);
     assert.equal(other.status, 1, level);
     assert.match(other.log, /bump, which is not the version this run computed/, level);
+  }
+});
+
+test("publish CLI keeps the latest release only when the build reports it unchanged", () => {
+  const computed = { version: "0.2.0", from: "v0.1.0", level: "minor", total: 1, changes: [{ number: 8, title: "feat: add a field", level: "minor" }], warnings: [] };
+  const production = join(root, "production");
+  const released = `sha512-${createHash("sha512").update(readFileSync(pack(production, "0.1.0"))).digest("base64")}`;
+  const collected = command([
+    "collect", "--production", production, "--crates", "", `--suffix=${SUFFIX}`, "--package", "adapter", "--package-selection", "",
+    "--registry", "https://registry.npmjs.org", "--output", join(root, "release"),
+    "--bump", JSON.stringify({ ...computed, version: "0.1.0", level: "none", unchanged: true }),
+  ], { registry: { versions: { "0.1.0": { dist: { integrity: released } } }, "dist-tags": { latest: "0.1.0" } } });
+  assert.equal(collected.status, 0, collected.log);
+  assert.doesNotMatch(collected.log, /::warning::/);
+  assert.match(collected.output, /^staging-version=0\.1\.0-staging\.900\.1\nproduction-version=0\.1\.0\n/);
+  const publish = (kept) => command([
+    "publish", "--channel", "staging", "--dry-run", "--directory", join(root, "release"), "--package", "adapter",
+    "--package-selection", "", "--registry", "https://registry.npmjs.org", "--crates=", "--bump", JSON.stringify(computed),
+    "--required-level=", `--unchanged=${kept}`,
+  ], {});
+  const checked = publish("true");
+  assert.equal(checked.status, 0, checked.log);
+  for (const kept of ["", "false"]) {
+    const other = publish(kept);
+    assert.equal(other.status, 1, kept);
+    assert.match(other.log, /bump, which is not the version this run computed/, kept);
   }
 });

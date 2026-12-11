@@ -9,12 +9,14 @@ import {
   classify,
   latestReleaseTag,
   nextVersion,
+  releaseAsRaised,
   releaseBump,
   releaseChanges,
   releaseLevel,
   requireLevel,
   sourceCommit,
   tagVersion,
+  unchangedBump,
   versionComment,
 } from "../.github/package-release/release-version.mjs";
 
@@ -310,6 +312,31 @@ test("a bump's notes name a first release, an unchanged line, and every warning"
     "> [!WARNING]",
     '> ffffffffffff "Add retry" is not a Conventional Commit; it counts as a patch',
   ]);
+});
+
+test("a build whose packages hold the latest release's files keeps that release", () => {
+  const bump = { version: "1.2.0", from: "v1.1.0", level: "minor", total: 1, changes: [{ number: 8, title: "feat: add retry", level: "minor" }], warnings: [] };
+  const kept = unchangedBump(bump, "1.1.0");
+  assert.deepEqual(kept, { ...bump, version: "1.1.0", level: "none", unchanged: true });
+  assert.throws(() => unchangedBump({ ...bump, from: null }, undefined), /Only a build after a release can keep that release/);
+  // A Release-As above what the changes ask for releases whatever the files.
+  assert.equal(releaseAsRaised(bump, "1.1.0"), false);
+  assert.equal(releaseAsRaised({ ...bump, version: "2.0.0" }, "1.1.0"), true);
+  assert.equal(releaseAsRaised({ ...bump, version: "0.4.0", level: "major" }, "0.3.2"), false);
+  assert.equal(releaseAsRaised({ ...bump, version: "1.1.0", level: "none" }, "1.1.0"), false);
+  const notes = bumpNotes(kept, REPOSITORY);
+  assert.deepEqual(notes.slice(0, 5), [
+    "### Version `1.1.0`",
+    "",
+    "The packages hold the same files as [`v1.1.0`](https://github.com/photon-hq/adapter/releases/tag/v1.1.0), apart from the version, so nothing is released. The changes since count toward the next release:",
+    "",
+    "- **minor** feat: add retry ([#8](https://github.com/photon-hq/adapter/pull/8))",
+  ]);
+  const body = versionComment({ bump: kept, number: 8, packages: ["@photon-hq/adapter-api"], repository: REPOSITORY, head: "c".repeat(40) });
+  assert.equal(
+    body,
+    "Merging publishes nothing: `@photon-hq/adapter-api` would hold the same files as [`v1.1.0`](https://github.com/photon-hq/adapter/releases/tag/v1.1.0), apart from the version. This pull request still counts toward the next release.\n\n<sub>Computed for cccccccccccc.</sub>"
+  );
 });
 
 test("below 1.0.0 the notes and the pull request comment say a major change raised the minor", () => {

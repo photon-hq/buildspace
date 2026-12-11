@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { gzipSync } from "node:zlib";
 import {
   integrity,
+  keepRelease,
   pullRequestMoved,
   readArchive,
   readTarballManifest,
@@ -16,6 +17,7 @@ import {
   replaceInArchive,
   reportedPackages,
   requireReviewers,
+  samePackage,
   stampSource,
   upsertComment,
   writeInArchive,
@@ -31,12 +33,13 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 /** A packed package as npm lays it out, with fixed times so packing twice gives the same bytes. */
-function pack(directory, manifest, { format = "gnu", extra = {} } = {}) {
+function pack(directory, manifest, { format = "gnu", extra = {}, modes = {} } = {}) {
   const source = mkdtempSync(join(root, "source-"));
   const files = { "package/package.json": JSON.stringify(manifest), "package/index.js": "export {};\n", ...extra };
   for (const [path, contents] of Object.entries(files)) {
     mkdirSync(join(source, path, ".."), { recursive: true });
     writeFileSync(join(source, path), contents);
+    chmodSync(join(source, path), modes[path] ?? 0o644);
   }
   mkdirSync(directory, { recursive: true });
   const file = join(directory, `${manifest.name.replace(/^@/, "").replace("/", "-")}-${manifest.version}.tgz`);
@@ -130,6 +133,74 @@ test("a build that releases no new version keeps the usage list each package was
     "@photon-hq/unlisted": null,
   });
   assert.equal((await releasedUsage({ bump: { ...unchanged, level: "patch" }, directory, lookup, download })).size, 0);
+});
+
+test("a package holds the same files as its release whatever version, source commit and usage list version each records", () => {
+  const usage = (version, entries = ["photon.Api/Get"]) => ({ "package/dist/proto-usage.json": JSON.stringify({ format: 1, package: `@photon-hq/adapter-api@${version}`, entries }) });
+  const manifest = (version, extra = {}) => ({ name: "@photon-hq/adapter-api", version, repository: { type: "git", url: "git+https://github.com/photon-hq/adapter.git" }, ...extra });
+  const released = readFileSync(pack(join(root, "released"), manifest("1.1.0", { gitHead: "c".repeat(40) }), { extra: usage("1.1.0") }));
+  const same = readFileSync(pack(join(root, "same"), manifest("1.2.0", { gitHead: HEAD }), { extra: usage("1.2.0") }));
+  assert.equal(samePackage(same, released), true);
+  const changed = [
+    pack(join(root, "types"), manifest("1.2.0", { gitHead: HEAD }), { extra: { ...usage("1.2.0"), "package/index.js": "export const field = 1;\n" } }),
+    pack(join(root, "dependency"), manifest("1.2.0", { gitHead: HEAD, dependencies: { zod: "4.4.3" } }), { extra: usage("1.2.0") }),
+    pack(join(root, "usage"), manifest("1.2.0", { gitHead: HEAD }), { extra: usage("1.2.0", ["photon.Api/List"]) }),
+    pack(join(root, "added"), manifest("1.2.0", { gitHead: HEAD }), { extra: { ...usage("1.2.0"), "package/README.md": "# API\n" } }),
+    pack(join(root, "removed"), manifest("1.2.0", { gitHead: HEAD })),
+    // Made executable: a consumer runs it, so the release changed.
+    pack(join(root, "executable"), manifest("1.2.0", { gitHead: HEAD }), { extra: usage("1.2.0"), modes: { "package/index.js": 0o755 } }),
+  ];
+  for (const file of changed) assert.equal(samePackage(readFileSync(file), released), false, file);
+  // Another umask is not a change.
+  const umask = pack(join(root, "umask"), manifest("1.2.0", { gitHead: HEAD }), { extra: usage("1.2.0"), modes: { "package/index.js": 0o664 } });
+  assert.equal(samePackage(readFileSync(umask), released), true);
+});
+
+test("a build keeps the latest release only when every package holds its files", async () => {
+  const directory = join(root, "pack");
+  const manifest = (name, version) => ({ name, version, gitHead: version === "1.1.0" ? "c".repeat(40) : HEAD });
+  const released = {
+    "@photon-hq/adapter-api": readFileSync(pack(join(root, "released"), manifest("@photon-hq/adapter-api", "1.1.0"))),
+    "@photon-hq/adapter-query-api": readFileSync(pack(join(root, "released"), manifest("@photon-hq/adapter-query-api", "1.1.0"))),
+  };
+  const registry = (names, latest = "1.1.0") => Object.fromEntries(names.map((name) => [
+    name,
+    { versions: { "1.1.0": { dist: { tarball: `https://registry.test/${encodeURIComponent(name)}`, integrity: integrity(released[name]) } } }, "dist-tags": { latest } },
+  ]));
+  const download = async ({ tarball }) => released[decodeURIComponent(tarball.slice("https://registry.test/".length))];
+  const build = (extra = {}) => {
+    rmSync(directory, { recursive: true, force: true });
+    pack(directory, manifest("@photon-hq/adapter-api", "1.2.0"));
+    return pack(directory, manifest("@photon-hq/adapter-query-api", "1.2.0"), { extra });
+  };
+
+  build();
+  const lookup = async (name) => registry(Object.keys(released))[name];
+  assert.equal(await keepRelease({ directory, version: "1.1.0", lookup, download }), true);
+  assert.deepEqual(readFileSync(join(directory, "photon-hq-adapter-api-1.2.0.tgz")), released["@photon-hq/adapter-api"]);
+  assert.deepEqual(readFileSync(join(directory, "photon-hq-adapter-query-api-1.2.0.tgz")), released["@photon-hq/adapter-query-api"]);
+
+  // One changed package releases them all, as packed.
+  const query = build({ "package/index.js": "export const field = 1;\n" });
+  const packed = readFileSync(query);
+  assert.equal(await keepRelease({ directory, version: "1.1.0", lookup, download }), false);
+  assert.deepEqual(readFileSync(query), packed);
+  assert.equal(readTarballManifest(join(directory, "photon-hq-adapter-api-1.2.0.tgz")).version, "1.2.0");
+
+  // A package with no release at that version is new.
+  build();
+  const partial = async (name) => registry(["@photon-hq/adapter-api"])[name] ?? { versions: {}, "dist-tags": {} };
+  assert.equal(await keepRelease({ directory, version: "1.1.0", lookup: partial, download }), false);
+  assert.equal(readTarballManifest(join(directory, "photon-hq-adapter-api-1.2.0.tgz")).version, "1.2.0");
+
+  // A release whose promotion stopped before it moved `latest` is not kept:
+  // its tag may name another commit, so this build could never finish it.
+  build();
+  const unfinished = async (name) => ({ ...registry(Object.keys(released))[name], ...(name === "@photon-hq/adapter-query-api" && { "dist-tags": { latest: "1.0.0" } }) });
+  assert.equal(await keepRelease({ directory, version: "1.1.0", lookup: unfinished, download }), false);
+  assert.equal(readTarballManifest(join(directory, "photon-hq-adapter-api-1.2.0.tgz")).version, "1.2.0");
+  const untagged = async (name) => ({ ...registry(Object.keys(released))[name], "dist-tags": {} });
+  assert.equal(await keepRelease({ directory, version: "1.1.0", lookup: untagged, download }), false);
 });
 
 test("writing a file the pack already holds replaces it", () => {

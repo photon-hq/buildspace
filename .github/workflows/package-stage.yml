@@ -79,6 +79,10 @@ on:
         description: Comment on each pull request with the version its merge publishes, for a caller whose promote call sets merge-approves; the call must grant pull-requests write
         default: false
         type: boolean
+      skip-unchanged:
+        description: Release nothing when every package holds the same files as the latest release apart from its version and source commit, such as a type package built from a whole service; not with crates or level-check
+        default: false
+        type: boolean
     secrets:
       INSTALL_TOKEN:
         description: Read-only token for a registry the install script needs besides GitHub Packages; only that script sees it, as $INSTALL_TOKEN
@@ -174,10 +178,23 @@ jobs:
       production-version: ${{ steps.collect.outputs.production-version }}
       packages: ${{ steps.collect.outputs.packages }}
       required-level: ${{ steps.level.outputs.required-level }}
+      unchanged: ${{ steps.unchanged.outputs.unchanged }}
     env:
       GH_TOKEN: ${{ github.token }}
       NODE_AUTH_TOKEN: ${{ github.token }}
     steps:
+      # Crates and a level check decide releases of their own. Checked first,
+      # so a caller that combines them with skip-unchanged builds nothing.
+      - name: Refuse skip-unchanged with crates or a level check
+        if: inputs.skip-unchanged
+        env:
+          CRATES: ${{ inputs.crates }}
+          LEVEL_CHECK: ${{ inputs.level-check }}
+        run: |
+          if [[ -n "${CRATES//[[:space:]]/}" || -n "${LEVEL_CHECK//[[:space:]]/}" ]]; then
+            echo "::error::skip-unchanged compares packed files alone; it cannot be combined with crates or level-check" >&2
+            exit 1
+          fi
       - *fetch-release-tools
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -287,6 +304,21 @@ jobs:
         run: |
           node "$RELEASE_TOOLS/package-release.mjs" stamp --git-head "$SOURCE_COMMIT" --bump "$BUMP" --registry "$REGISTRY" \
             --production "$RUNNER_TEMP/pack/production" --proto-usage "$GITHUB_WORKSPACE"
+      # With skip-unchanged, a build whose packages hold the files of the
+      # latest release, apart from what every build records anew, keeps that
+      # release: it carries the released packages at the released version, so
+      # promotion finds them published and publishes nothing. A service
+      # change that leaves its API types alone releases no type package.
+      - name: Keep the latest release when no package changed
+        id: unchanged
+        if: inputs.skip-unchanged
+        env:
+          BUMP: ${{ steps.level.outputs.bump }}
+          PRODUCTION_TAG_PREFIX: ${{ inputs.production-tag-prefix }}
+          REGISTRY: ${{ inputs.registry }}
+        run: |
+          node "$RELEASE_TOOLS/package-release.mjs" unchanged --bump "$BUMP" --production-tag-prefix "$PRODUCTION_TAG_PREFIX" \
+            --registry "$REGISTRY" --production "$RUNNER_TEMP/pack/production"
       - name: Collect
         id: collect
         env:
@@ -296,7 +328,7 @@ jobs:
           PRODUCTION_TAG_PREFIX: ${{ inputs.production-tag-prefix }}
           REGISTRY: ${{ inputs.registry }}
           CRATES: ${{ inputs.crates }}
-          BUMP: ${{ steps.level.outputs.bump }}
+          BUMP: ${{ steps.unchanged.outputs.bump || steps.level.outputs.bump }}
           STAGING_SUFFIX: -staging.${{ github.run_id }}.${{ github.run_attempt }}
         run: |
           node "$RELEASE_TOOLS/package-release.mjs" collect \
@@ -335,13 +367,14 @@ jobs:
         env:
           BUMP: ${{ needs.version.outputs.bump }}
           REQUIRED_LEVEL: ${{ inputs.level-check != '' && needs.build.outputs.required-level || '' }}
+          UNCHANGED: ${{ inputs.skip-unchanged && needs.build.outputs.unchanged || '' }}
           PRODUCTION_TAG_PREFIX: ${{ inputs.production-tag-prefix }}
           PACKAGE: ${{ inputs.package }}
           PACKAGE_SELECTION: ${{ inputs.package-selection }}
           REGISTRY: ${{ inputs.registry }}
           PACKAGES: ${{ needs.build.outputs.packages }}
         run: |
-          node "$RELEASE_TOOLS/package-release.mjs" comment --bump "$BUMP" --required-level="$REQUIRED_LEVEL" \
+          node "$RELEASE_TOOLS/package-release.mjs" comment --bump "$BUMP" --required-level="$REQUIRED_LEVEL" --unchanged="$UNCHANGED" \
             --production-tag-prefix "$PRODUCTION_TAG_PREFIX" --package "$PACKAGE" \
             --package-selection "$PACKAGE_SELECTION" --registry "$REGISTRY" --packages "$PACKAGES"
 
@@ -390,8 +423,9 @@ jobs:
           CRATES: ${{ inputs.crates }}
           BUMP: ${{ needs.version.outputs.bump }}
           REQUIRED_LEVEL: ${{ inputs.level-check != '' && needs.build.outputs.required-level || '' }}
+          UNCHANGED: ${{ inputs.skip-unchanged && needs.build.outputs.unchanged || '' }}
         run: |
           node "$RELEASE_TOOLS/package-release.mjs" publish --channel staging --directory "$RUNNER_TEMP/package-release" \
             --package "$PACKAGE" --package-selection "$PACKAGE_SELECTION" --tag-prefix "$TAG_PREFIX" \
             --production-tag-prefix "$PRODUCTION_TAG_PREFIX" --registry "$REGISTRY" --crates="$CRATES" --bump "$BUMP" \
-            --required-level="$REQUIRED_LEVEL"
+            --required-level="$REQUIRED_LEVEL" --unchanged="$UNCHANGED"

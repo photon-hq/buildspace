@@ -23,6 +23,11 @@
               "properties": { "role": { "type": "string" } }
             }
           },
+          "images": {
+            "description": "The Dockerfile that builds each image, for an image no workflow publishes through buildspace's publish-image.yml.",
+            "type": "object",
+            "additionalProperties": { "type": "string", "minLength": 1 }
+          },
           "roles": {
             "description": "Which code each role runs, when one image runs as several roles.",
             "type": "object",
@@ -41,6 +46,30 @@
       "type": "array",
       "items": { "type": "string", "minLength": 1 }
     },
+    "fakes": {
+      "description": "Fake values the config check gives secrets whose format the service checks at startup, by variable name. Exactly one of value, prefix, random, url or pem.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "value": { "type": "string", "description": "This value; it is committed, so never a real secret" },
+          "prefix": { "type": "string", "description": "This prefix, then random letters and digits" },
+          "length": { "type": "integer", "minimum": 1, "maximum": 1024, "description": "How many characters follow the prefix (default 32)" },
+          "random": { "type": "integer", "minimum": 1, "maximum": 1024, "description": "This many random bytes" },
+          "url": { "type": "string", "pattern": "^[a-z][a-z0-9+.-]*$", "description": "A URL with this scheme" },
+          "pem": { "enum": ["rsa", "ec"], "description": "A PKCS#8 PEM private key: RSA 2048 bits or EC P-256" },
+          "encoding": { "enum": ["base64", "base64url", "hex"], "description": "How the random bytes (default base64) or the PEM text (default as is) are written" }
+        },
+        "oneOf": [
+          { "required": ["value"], "not": { "anyOf": [{ "required": ["prefix"] }, { "required": ["random"] }, { "required": ["url"] }, { "required": ["pem"] }, { "required": ["length"] }, { "required": ["encoding"] }] } },
+          { "required": ["prefix"], "not": { "anyOf": [{ "required": ["value"] }, { "required": ["random"] }, { "required": ["url"] }, { "required": ["pem"] }, { "required": ["encoding"] }] } },
+          { "required": ["random"], "not": { "anyOf": [{ "required": ["value"] }, { "required": ["prefix"] }, { "required": ["url"] }, { "required": ["pem"] }, { "required": ["length"] }] } },
+          { "required": ["url"], "not": { "anyOf": [{ "required": ["value"] }, { "required": ["prefix"] }, { "required": ["random"] }, { "required": ["pem"] }, { "required": ["length"] }, { "required": ["encoding"] }] } },
+          { "required": ["pem"], "not": { "anyOf": [{ "required": ["value"] }, { "required": ["prefix"] }, { "required": ["random"] }, { "required": ["url"] }, { "required": ["length"] }] } }
+        ]
+      }
+    },
     "exemptions": {
       "description": "Findings a check reports wrongly. Each needs a reason; key, location and app narrow what it covers.",
       "type": "array",
@@ -49,7 +78,7 @@
         "additionalProperties": false,
         "required": ["check", "reason"],
         "properties": {
-          "check": { "enum": ["running-commit", "call-allowlist"] },
+          "check": { "enum": ["running-commit", "config", "call-allowlist"] },
           "key": { "type": "string" },
           "location": { "type": "string", "description": "A path glob" },
           "app": { "type": "string" },
