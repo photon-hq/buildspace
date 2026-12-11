@@ -151,7 +151,7 @@ export function s3Store({ bucket = process.env.COMPAT_CACHE_BUCKET, env = proces
       } catch (error) {
         // Already there: an entry for a commit never changes, so the first write stands.
         if (!/PreconditionFailed|ConditionalRequestConflict|\(412\)|\(409\)/.test(`${error.stderr ?? ""}${error.message}`))
-          log(`::warning::Compat cache write of ${key} failed: ${String(error.stderr || error.message).trim().split("\n")[0]}`);
+          throw new Error(`Compat cache write of ${key} failed: ${String(error.stderr || error.message).trim().split("\n")[0]}`);
       } finally {
         await rm(path, { force: true });
       }

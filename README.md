@@ -908,10 +908,10 @@ An organization ruleset requires it on pull requests. A repository's
   - `allowed`: `environment` lets `principal` call `rpc` on `service`.
   - `not-called`: no commit `environment` runs of `service` calls `rpc`.
 - Never runs the caller's code: it reads the checkout with git, and **Usage**
-  installs its dependencies with scripts and pnpmfiles off and parses it; what
-  reads the checkout gets no token, cloud credential or Corepack setting of the
-  checkout's. A merge
-  queue, a public repository, a fork's pull request and a Dependabot run are not
+  installs its dependencies with scripts and pnpmfiles off and parses it. The
+  package manager reads the package tokens from a separate npmrc; neither it nor
+  the parser gets a token, cloud credential, Corepack setting or git of the
+  checkout's in its environment. A merge queue, a public repository, a fork's pull request and a Dependabot run are not
   checked.
 - Reads other repositories with the read-only Compat GitHub App: its client ID in
   the organization variable `COMPAT_APP_CLIENT_ID`, its key in the organization
@@ -935,7 +935,8 @@ DENY first, `*` wildcards), then each pod's ztunnel policies for the caller (or
 the waypoint) on the port that pod is reached on.
 Retained Restate revisions run older commits and are not the checked one's; one
 pinned by hand (`photon.codes/callback-revision` or `photon.codes/restate-revision`)
-names no commit, so a change that touches its app leaves it undecided.
+names no commit, so a change to its app's workloads, its image included, or
+callee Services leaves it undecided.
 
 - A call is reported when a policy denies it (`not-allowed`) or its URL names no
   Service (`url-no-service`); the finding names the policy to add the path to.
@@ -949,7 +950,7 @@ names no commit, so a change that touches its app leaves it undecided.
   environment runs (and every retained Restate revision) is checked before and
   after; a call the change breaks is reported (`still-called`, `url-broken`).
   A Service only a literal URL in the code names is not seen there: the
-  service's own next check catches it.
+  caller's next check catches it.
 - When one image runs as several workloads, or a repository builds several apps
   or publishes a package it does not run, map the code to workloads with `roles`
   in `.github/compat.yaml`. Code no role claims runs everywhere; code a role

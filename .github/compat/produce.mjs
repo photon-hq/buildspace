@@ -22,8 +22,18 @@ export async function produce({
   for (const [environment] of ENVIRONMENTS) {
     const rendered = await render(dir, environment);
     for (const [app, deployment] of Object.entries(deployments[environment] ?? {})) {
-      const running = await ctx.runningCommits(environment, app).catch(() => ({ commits: [deployment.ref] }));
+      const running = await ctx.runningCommits(environment, app)
+        .catch((error) => ({ commits: [deployment.ref], previousUnknown: true, reason: error.message.split("\n")[0] }));
+      // What else may still run is unknown: cache what is known, and the next run tries again.
+      if (running.previousUnknown) {
+        failed++;
+        log(`::warning::${environment}/${app}: the commits it ran before are unknown${running.reason ? ` (${running.reason})` : ""}`);
+      }
       const objects = rendered.get(app);
+      if (objects?.error) {
+        failed++;
+        log(`::warning::${environment}/${app} does not render, so its retained revisions are unknown: ${objects.error}`);
+      }
       // Retained Restate revisions still run their own commits.
       const retained = Array.isArray(objects) ? workloads(objects).map(revisionCommit).filter(Boolean) : [];
       for (const sha of new Set([...running.commits, ...retained])) {

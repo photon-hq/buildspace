@@ -4,6 +4,7 @@ import { callAllowlist, evaluateApp, runs } from "./checks/call-allowlist.mjs";
 import { cacheKey, checkContext, s3Store } from "./compat.mjs";
 import { parseObjects, renderEnvironment, workloads } from "./manifest.mjs";
 import { authorize, decide, matchString, meshIndex, resolveUrl } from "./policy.mjs";
+import { produce } from "./produce.mjs";
 import { childEnv, installedDirs, repositoryName } from "./usage.mjs";
 
 const RPC = "/photon.aerial.v1.AerialService";
@@ -332,6 +333,51 @@ spec: { template: { metadata: { labels: { app: voice } }, spec: { serviceAccount
   // A change after which voice no longer builds cannot pass for it.
   manifests.head = { ...manifests.base, voice: { error: "accumulating resources: boom" } };
   assert.deepEqual((await check.evaluate(ctx)).inconclusive.map((finding) => [finding.kind, finding.app]), [["app-unrendered", "voice"]]);
+  // A new image for a revision pinned by hand is other code: undecided.
+  manifests.head = { ...manifests.base, voice: voice(undefined, retained.replace(/(name: voice-cb[\s\S]*?image: )v/, "$1v2")) };
+  assert.deepEqual((await check.evaluate(ctx)).inconclusive.map((finding) => [finding.kind, finding.revision]), [["revision-unknown", "voice-cb"], ["revision-unknown", "voice-rr"]]);
+});
+
+test("a call undecided before a change and denied after it stays undecided", async () => {
+  const sha = "e".repeat(40);
+  const byIp = parseObjects(`
+kind: AuthorizationPolicy
+metadata: { name: by-ip, namespace: aerial }
+spec:
+  targetRefs: [{ group: "", kind: Service, name: aerial-voice-rpc }]
+  rules: [{ from: [{ source: { ipBlocks: ["10.0.0.0/8"] } }], to: [{ operation: { paths: ["${RPC}/UpdateMessage"] } }] }]
+`);
+  const manifests = { base: { aerial: [...aerial(), ...byIp], voice: voice() }, head: { aerial: aerial(), voice: voice() } };
+  const check = callAllowlist({
+    checkout: async (ctx, ref) => ref,
+    render: async (dir, environment) => environment === "staging" ? rendered(manifests[dir]) : new Map(),
+    usageOf: async () => usage([[`${RPC}/UpdateMessage`]]),
+  });
+  const result = await check.evaluate(fakeCtx({
+    repository: "photon-hq/application-manifest", apps: [], manifest: { base: "base", head: "head" },
+    git: async () => "clusters/photon-staging-usw2/aerial/authorization-policy.yaml\n",
+  }));
+  assert.deepEqual(result.findings, []);
+  assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.rpc, finding.sha]), [["policy-undecided", `${RPC}/UpdateMessage`, sha]]);
+});
+
+test("Produce counts an app whose earlier commits or revisions are unknown as not cached", async () => {
+  const ref = "a".repeat(40);
+  const api = async (path) => {
+    if (path.includes("deployment-ref.yaml")) return `deployment:\n  repoURL: https://github.com/photon-hq/voice\n  ref: ${ref}\n`;
+    if (path.includes("photon-staging-usw2?")) return [{ type: "dir", name: "voice" }];
+    if (path.includes("photon-production-usw2?")) return [];
+    throw new Error("history unavailable");
+  };
+  const logs = [];
+  const cached = [];
+  const result = await produce({
+    api, git: async () => "", log: (line) => logs.push(line), checkout: async () => "dir",
+    render: async (dir, environment) => new Map(environment === "staging" ? [["voice", { error: "boom" }]] : []),
+    usage: async (ctx, repository, sha) => { cached.push(sha); return {}; },
+  });
+  assert.deepEqual([result, cached], [{ commits: 1, failed: 2 }, [ref]]);
+  assert.equal(logs.filter((line) => line.startsWith("::warning::staging/voice")).length, 2);
 });
 
 test("the cache reads before computing, never writes the checked commit or a passing failure, and keys only commits", async () => {
@@ -375,7 +421,7 @@ test("the S3 store reads with the job's role, writes once with the write role, a
     calls.push([args[1], env.AWS_ACCESS_KEY_ID, args.includes("--if-none-match")]);
     if (args[1] === "get-object" && args.includes("hit")) return writeFile(args.at(-1), '{"a":1}');
     if (args[1] === "get-object") throw Object.assign(new Error("failed"), { stderr: "An error occurred (NoSuchKey)" });
-    throw Object.assign(new Error("failed"), { stderr: "An error occurred (PreconditionFailed)" });
+    throw Object.assign(new Error("failed"), { stderr: args.includes("denied") ? "An error occurred (AccessDenied)" : "An error occurred (PreconditionFailed)" });
   };
   const logs = [];
   const env = { AWS_ACCESS_KEY_ID: "read", COMPAT_CACHE_WRITE_ACCESS_KEY_ID: "write" };
@@ -385,6 +431,8 @@ test("the S3 store reads with the job's role, writes once with the write role, a
   await store.put("k", { a: 1 });
   assert.deepEqual(calls, [["get-object", "read", false], ["get-object", "read", false], ["put-object", "write", true]]);
   assert.deepEqual(logs, []);
+  // A write that failed for another reason is not cached, and Produce must know.
+  await assert.rejects(store.put("denied", {}), /write of denied failed: An error occurred \(AccessDenied\)/);
   assert.equal(s3Store({ bucket: "", env }), undefined);
   calls.length = 0;
   await s3Store({ bucket: "b", env: { AWS_ACCESS_KEY_ID: "read" }, run, dir: process.env.TMPDIR ?? "/tmp" }).put("k", {});
@@ -398,7 +446,7 @@ test("a checkout's install and analysis see no token, cloud credential or Corepa
   });
   assert.deepEqual(env, {
     PATH: "/bin", HOME: "/h", CI: "true", COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", COREPACK_ENV_FILE: "0",
-    COREPACK_ENABLE_UNSAFE_CUSTOM_URLS: "0", npm_config_userconfig: "/t/npmrc",
+    COREPACK_ENABLE_UNSAFE_CUSTOM_URLS: "0", npm_config_git: "git", npm_config_userconfig: "/t/npmrc",
   });
 });
 

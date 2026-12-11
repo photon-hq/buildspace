@@ -210,7 +210,9 @@ async function reverse(ctx, deps) {
       const factsAfter = appFacts(indexAfter, objects);
       const keys = [...new Set([...factsBefore.keys, ...factsAfter.keys])].sort();
       const fingerprint = (index, facts) => JSON.stringify([facts.list.map(({ name, namespace, serviceAccount, version, labels, containers }) =>
-        [name, namespace, serviceAccount, version, labels, containers.map((container) => [container.env, container.unknownEnvFrom])]), keys.map((key) => serviceFacts(index, key))]);
+        [name, namespace, serviceAccount, version, labels, containers.map((container) => [container.env, container.unknownEnvFrom,
+          // A revision pinned by hand is its image: a new one is other code.
+          !revisionCommit({ version }) && retained({ labels }) ? container.image : undefined])]), keys.map((key) => serviceFacts(index, key))]);
       if (fingerprint(indexBefore, factsBefore) === fingerprint(indexAfter, factsAfter)) continue;
       // Every commit that may run: the declared ones, and retained Restate revisions.
       const running = await ctx.runningCommits(environment, app);
@@ -238,7 +240,13 @@ async function reverse(ctx, deps) {
         const was = evaluateApp({ index: indexBefore, environment, app, workloads: pick(factsBefore.list), usage, appConfig });
         const now = evaluateApp({ index: indexAfter, environment, app, workloads: pick(factsAfter.list), usage, appConfig });
         const known = new Set([...was.findings, ...was.inconclusive].map((finding) => finding.key));
+        const undecided = new Map(was.inconclusive.map((finding) => [finding.key, finding]));
         for (const finding of now.findings) {
+          // Undecided before, failing after: whether the change broke it is undecided too.
+          if (undecided.has(finding.key) && !was.findings.some((before) => before.key === finding.key)) {
+            inconclusive.push({ ...undecided.get(finding.key), key: `${finding.key}@${sha}`, sha, location: undefined });
+            continue;
+          }
           if (known.has(finding.key)) continue;
           const namespace = (finding.service ?? finding.url ?? "").split(/[/.]/)[0];
           const location = changed.find((path) => namespace && path.split("/").includes(namespace)) ?? changed[0];

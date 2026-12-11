@@ -43,13 +43,16 @@ async function writeNpmrc(dir, { packagesToken = process.env.PACKAGES_READ_TOKEN
 /**
  * The environment of a process that reads a checkout: only what it needs to
  * run, never the job's tokens or cloud credentials, and no Corepack settings
- * the checkout could choose (a .corepack.env, or a package manager from a URL).
+ * the checkout could choose (a .corepack.env, a package manager from a URL, or
+ * npm's git).
  */
 export function childEnv(extra = {}, env = process.env) {
   const keep = ["PATH", "HOME", "TMPDIR", "RUNNER_TEMP", "LANG", "COREPACK_HOME"];
   return {
     ...Object.fromEntries(keep.filter((key) => env[key] !== undefined).map((key) => [key, env[key]])),
     CI: "true", COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", COREPACK_ENV_FILE: "0", COREPACK_ENABLE_UNSAFE_CUSTOM_URLS: "0",
+    // The environment outranks a checkout's .npmrc: npm runs the runner's git, not one the checkout names.
+    npm_config_git: "git",
     ...extra,
   };
 }
