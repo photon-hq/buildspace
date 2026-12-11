@@ -195,8 +195,7 @@ function stampUsage(scripts) {
 test("stamp CLI gives a package that runs no code the empty usage list, whichever project shares its name", () => {
   const types = stampUsage({ "adapter-api": "export {};\n" });
   assert.equal(types.status, 0, types.log);
-  assert.match(types.log, /::notice::No package runs any code, so the checkout is not analyzed for usage lists/);
-  assert.match(types.log, /::notice::adapter-api runs no code, so it ships the empty usage list/);
+  assert.match(types.log, /::notice::No package runs any code, so each gets the empty usage list and the checkout is not analyzed/);
   assert.deepEqual({ ...types.list("adapter-api"), tool: undefined }, { format: 1, tool: undefined, package: "adapter-api@0.1.0", entries: [], nodes: {} });
 });
 
@@ -204,7 +203,7 @@ test("stamp CLI analyzes the checkout when a package runs code, and still gives 
   const mixed = stampUsage({ "adapter": "export function serve() {\n  return 1;\n}\n", "adapter-api": "export {};\n" });
   assert.equal(mixed.status, 0, mixed.log);
   assert.doesNotMatch(mixed.log, /the checkout is not analyzed/);
-  assert.doesNotMatch(mixed.log, /::notice::adapter runs no code/);
+  assert.match(mixed.log, /::notice::The empty usage list goes to adapter-api, which runs no code/);
   assert.equal(mixed.list("adapter").package, "adapter@0.1.0");
   assert.deepEqual(mixed.list("adapter-api").nodes, {});
 });

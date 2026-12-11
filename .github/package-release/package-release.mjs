@@ -88,14 +88,13 @@ async function usageLists(checkout, directory) {
   try {
     const { emptyManifest, packageManifests, runsNothing } = await import("../compat/proto-usage/proto-usage.mjs");
     const packages = (await readdir(directory)).filter((file) => file.endsWith(".tgz")).sort().map((file) => join(directory, file));
-    const idle = packages.filter((path) => packedScripts(path).every(([name, text]) => runsNothing(name, text)));
-    if (idle.length === packages.length) console.log("::notice::No package runs any code, so the checkout is not analyzed for usage lists");
-    const lists = idle.length === packages.length ? new Map() : packageManifests(checkout, { warn: (message) => console.log(`::warning::${message}`) });
-    for (const path of idle) {
-      const { name, version } = readTarballManifest(path);
-      console.log(`::notice::${name} runs no code, so it ships the empty usage list`);
-      lists.set(name, emptyManifest(name, version));
-    }
+    const idle = packages.filter((path) => packedScripts(path).every(([name, text]) => runsNothing(name, text))).map(readTarballManifest);
+    const lists = idle.length < packages.length ? packageManifests(checkout, { warn: (message) => console.log(`::warning::${message}`) }) : new Map();
+    for (const { name, version } of idle) lists.set(name, emptyManifest(name, version));
+    if (idle.length && idle.length === packages.length)
+      console.log("::notice::No package runs any code, so each gets the empty usage list and the checkout is not analyzed");
+    else if (idle.length)
+      console.log(`::notice::The empty usage list goes to ${idle.map(({ name }) => name).join(", ")}, which run${idle.length === 1 ? "s" : ""} no code`);
     return lists;
   } catch (error) {
     console.log(`::warning::The usage lists (dist/proto-usage.json) could not be made: ${error.message}`);
