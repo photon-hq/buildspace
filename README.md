@@ -645,9 +645,10 @@ source commit, and moves `latest`.
     names and the analyzer that made it are not compared, since every build
     records them anew. The build carries the released packages at the released
     version, so promotion finds them published and publishes nothing, and the
-    source commit stays the one that last changed them. Its changes still count toward the next release.
-    It suits a package built from more than its own files, such as a service's
-    API types, where most merges change the service and not the package. A
+    source commit stays the one that last changed them. Its changes still count
+    toward the next release. It suits a package built from more than its own
+    files, such as a service's API types, where most merges change the service
+    and not the package. A
     package with no release at that version, or any changed file, releases
     every package as usual; so does a pack that writes the version, or
     anything else that differs per build, into another file, and a release
@@ -723,7 +724,10 @@ source commit, and moves `latest`.
   members it imports, at the version it locked. A package whose scripts run
   nothing, at most an empty `export {}` as a build of types alone leaves, uses
   nothing whichever project shares its name, so it ships the empty list; a
-  build of such packages alone does not analyze the checkout. A version
+  build of such packages alone does not analyze the checkout. A CommonJS build
+  of types alone leaves `"use strict"` and an `__esModule` marker, so it is
+  analyzed like any other package and gets the list of the project that shares
+  its name. A version
   already released keeps the list it was released with. A package with no
   TypeScript project, or whose analysis fails, is published without one, with
   a warning; its consumers then report it as unknown, never as using nothing.
