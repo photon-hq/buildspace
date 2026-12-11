@@ -987,6 +987,34 @@ callee Services leaves it undecided.
   in `.github/compat.yaml`. Code no role claims runs everywhere; code a role
   claims runs only in that role's workloads.
 
+#### Public routes
+
+Every HTTP route the repository's Hono apps serve must reach them through the
+target environment's Traefik, and pass the authorizer when Traefik forwards it
+there. The check reads the routes from the source with the TypeScript parser
+(`.github/compat/public-routes`, its own `package.json`): `createApp()` or
+`new Hono()` apps, `createRouter()` chains, `.route()` mounts, `.basePath()`,
+and paths that are constants. It renders application-manifest with
+`kustomize build`, tries each route on every host and stripped prefix of the
+IngressRoutes that send to the app's Services (each `:param` tries `0` and the
+TypeID shapes the rules ask for), and picks the rule as Traefik does (highest
+priority; a rule's length when it sets none). A rule whose middlewares include
+an `ops/guarded-*` chain goes through the authorizer, whose `policy.yaml` at
+every commit the environment may run must admit the method and path.
+
+- An app counts as public once one of its routes reaches it; the others are
+  internal and not checked. A pull request's new routes in an app no
+  environment routes to are reported as undecided (`app-unrouted`), in case
+  they are its first public ones.
+- A route is reported when Traefik sends it nowhere (`not-routed`), to another
+  app (`routed-elsewhere`), or to the authorizer, which admits no route for it
+  (`not-authorized`).
+- Undecided: a rule that matches on headers, query or client address, an app
+  whose rules name no `Host`, a path or router the reading cannot follow, an
+  app that did not render, and a `policy.yaml` that cannot be read.
+- Not checked: the policy's `subjects`. A route the authorizer admits only for
+  some subjects still answers 403 to the others.
+
 #### Cache
 
 `ctx.cached` keeps a result per `kind` (tool and version), repository and commit,

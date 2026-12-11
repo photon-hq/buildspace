@@ -18,6 +18,7 @@
 // that would change the result, { type, ...fields }, for M4 to re-run on.
 import callAllowlist from "./call-allowlist.mjs";
 import config from "./config.mjs";
+import publicRoutes from "./public-routes.mjs";
 import runningCommit from "./running-commit.mjs";
 
-export const CHECKS = [runningCommit, config, callAllowlist];
+export const CHECKS = [runningCommit, config, callAllowlist, publicRoutes];
