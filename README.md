@@ -935,6 +935,8 @@ An organization ruleset requires it on pull requests. A repository's
   - `manifest`: application-manifest's `path` in `environment` contains `contains`.
   - `allowed`: `environment` lets `principal` call `rpc` on `service`.
   - `not-called`: no commit `environment` runs of `service` calls `rpc`.
+  - `payload-read`: `app` (or, without it, some reader) running in `environment`
+    reads the Aerial marker `marker`.
 - Reads the caller's code with git, except **Config boot**, which builds the
   commit's images and starts them in containers with no network (see Config
   check), and **Usage**, which installs its dependencies with scripts and
@@ -986,6 +988,33 @@ callee Services leaves it undecided.
   or publishes a package it does not run, map the code to workloads with `roles`
   in `.github/compat.yaml`. Code no role claims runs everywhere; code a role
   claims runs only in that role's workloads.
+
+#### Aerial messages
+
+Runs application-manifest's payload gate (`scripts/payload-gate/`) on pull
+requests of the repositories its `payload-versioning/inventory.json` lists, so a
+writer that emits a marker no running reader reads, or a reader that stops
+reading a marker, is reported before merge instead of on the image's GitOps pull
+request. A hint for now.
+
+- The gate's code and inventory have one copy, on application-manifest's main.
+  For this check only, the check job fetches that main with the Compat App's
+  token and runs `npm ci --ignore-scripts` there, then imports the gate. The
+  gate reads the checked commit's lockfile, its committed schema declarations
+  and published package archives; it never runs the commit's code. If the fetch
+  fails, the check is undecided.
+- Running is the image main declares for each app in the cluster, and retained
+  callback Deployments count as running too. The checked commit's surface is
+  compared with that image, not with the pull request's base, so a change that
+  is merged but not yet deployed shows up on later pull requests too.
+- Findings: `reader-missing`, `no-reader`, `writer-unsupported` and
+  `read-dropped`; any other message from the gate is `incompatible`, with its
+  text. A `reader-missing` or `no-reader` adds a `payload-read` unmet condition.
+- Undecided: the gate cannot resolve an image (missing lockfile pin, unreadable
+  source, an image main cannot name), or the gate or its inventory cannot be
+  read. An unreadable inventory runs the check on every repository.
+- application-manifest pull requests are not checked here: they run the gate
+  themselves.
 
 #### Cache
 

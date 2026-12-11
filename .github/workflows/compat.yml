@@ -420,6 +420,26 @@ jobs:
           owner: ${{ github.repository_owner }}
           permission-contents: read
           permission-deployments: read
+      # The Aerial payload gate's code and inventory live in application-manifest:
+      # its main, never the pull request's code. Without it the check is undecided.
+      - name: Fetch the payload gate from application-manifest
+        if: matrix.check.id == 'aerial-payload'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/payload-gate"
+          git init -q "$dir"
+          # Masked, and given to git in its environment, never on its command line.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git -C "$dir" fetch -q --depth 1 https://github.com/photon-hq/application-manifest main
+          git -C "$dir" checkout -q FETCH_HEAD
+          npm ci --prefix "$dir" --ignore-scripts --no-audit --no-fund
+          echo "PAYLOAD_GATE_DIR=$dir" >> "$GITHUB_ENV"
       - name: Run the check
         timeout-minutes: 30
         env:

@@ -4,7 +4,7 @@
 //     id, title,
 //     mode: "hint" | "required",   // rollout state, set here and nowhere else
 //     environments?: { staging: [...], production: [...] },  // default: the target alone
-//     applies(repo) -> boolean,    // repo: { apps, config, paths, manifest }; false lists it as skipped
+//     applies(repo) -> boolean | Promise<boolean>,  // repo: { repository, apps, config, paths, manifest }; false lists it as skipped
 //     prepare?(ctx) -> json,       // runs in plan; its answer is ctx.prepared (and the jobs' input)
 //     evaluate(ctx) -> { findings, inconclusive, unmet },
 //     guidance: { <kind>: (finding, ctx) => ({ problem, action }) },
@@ -16,8 +16,9 @@
 // emits needs an entry. `inconclusive` holds findings of the same shape for
 // what the check could not decide. `unmet` holds machine-readable conditions
 // that would change the result, { type, ...fields }, for M4 to re-run on.
+import aerialPayload from "./aerial-payload.mjs";
 import callAllowlist from "./call-allowlist.mjs";
 import config from "./config.mjs";
 import runningCommit from "./running-commit.mjs";
 
-export const CHECKS = [runningCommit, config, callAllowlist];
+export const CHECKS = [runningCommit, config, callAllowlist, aerialPayload];
