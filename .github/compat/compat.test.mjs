@@ -13,7 +13,7 @@ import {
   annotations, checkContext, collect, isBlocking, MARKER, plan, publishComment, renderComment, runCheck,
 } from "./compat.mjs";
 import { exempts, parseConfig } from "./config.mjs";
-import { ARGO, deployedDigestsMatch, HISTORY, runningCommits } from "./running.mjs";
+import { ARGO, confirmed, deployedDigestsMatch, HISTORY, runningCommits } from "./running.mjs";
 
 const MANIFEST = "repos/photon-hq/application-manifest";
 const REPO = "photon-hq/svc";
@@ -63,7 +63,7 @@ async function fixture(t) {
     [`${MANIFEST}/contents/clusters/photon-production-usw2/other/deployment-ref.yaml?ref=main`]: ref("photon-hq/other", "f".repeat(40), 9),
     [`${MANIFEST}/contents/clusters/photon-staging-usw2/svc/deployment-ref.yaml?ref=main`]: ref(REPO, B, 2),
     // Production: ArgoCD confirmed H with its image.
-    [`repos/${REPO}/deployments?sha=${H}&environment=production%2Fsvc&per_page=100`]: [{ id: 1, creator: { login: ARGO } }],
+    [`repos/${REPO}/deployments?sha=${H}&environment=production-usw2%2Fsvc&per_page=100`]: [{ id: 1, creator: { login: ARGO } }],
     [`repos/${REPO}/deployments/1/statuses?per_page=100`]: [{ creator: { login: ARGO }, state: "success", description: `Deployed ecr/x@sha256:${digest(1)}` }],
     // Staging: B is rolling out; A ran before it.
     [`repos/${REPO}/deployments?sha=${B}&environment=staging%2Fsvc&per_page=100`]: [],
@@ -86,6 +86,19 @@ test("Argo's status confirms a deployment only when every listed digest belongs 
   assert.equal(deployedDigestsMatch(undefined, [digest(1)]), false);
 });
 
+test("production's receipts are Oregon ArgoCD's production-usw2/<service>; staging's stay staging/<service>", async () => {
+  const asked = [];
+  const api = async (path) => {
+    asked.push(path);
+    return path.includes("/statuses") ? [{ creator: { login: ARGO }, state: "success", description: `Deployed ecr/x@sha256:${digest(1)}` }] : [{ id: 1, creator: { login: ARGO } }];
+  };
+  const deployment = { repository: REPO, ref: "a".repeat(40), digests: [digest(1)] };
+  assert.equal(await confirmed(api, "production", "svc", deployment), true);
+  assert.equal(await confirmed(api, "staging", "svc", deployment), true);
+  assert.deepEqual(asked.filter((path) => path.includes("environment=")).map((path) => new URLSearchParams(path.split("?")[1]).get("environment")),
+    ["production-usw2/svc", "staging/svc"]);
+});
+
 test("a confirmed deployment runs its commit; until then the previous one counts too", async (t) => {
   const f = await fixture(t);
   const api = fakeApi(f.table);
@@ -96,7 +109,7 @@ test("a confirmed deployment runs its commit; until then the previous one counts
   // A success that lists another image is not this deployment.
   assert.deepEqual(await runningCommits(api, "production", "svc", { repository: REPO, ref: f.H, digests: [digest(5)] }),
     { commits: [f.H], confirmation: "unconfirmed" });
-  const unreadable = fakeApi({ ...f.table, [`repos/${REPO}/deployments?sha=${f.H}&environment=production%2Fsvc&per_page=100`]: new Error("HTTP 403") });
+  const unreadable = fakeApi({ ...f.table, [`repos/${REPO}/deployments?sha=${f.H}&environment=production-usw2%2Fsvc&per_page=100`]: new Error("HTTP 403") });
   assert.equal((await runningCommits(unreadable, "production", "svc", { repository: REPO, ref: f.H, digests: [digest(1)] })).confirmation, "unknown");
   // Unreadable history: the declared commit is still checked.
   const noHistory = fakeApi({ ...f.table, [`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-staging-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`]: new Error("HTTP 502") });
@@ -108,7 +121,7 @@ test("an unreadable history during a rollout is undecided, and blocks a promotio
   const f = await fixture(t);
   // Production declares B; ArgoCD has not confirmed it, and the history fails.
   const table = { ...f.table, [`${MANIFEST}/contents/clusters/photon-production-usw2/svc/deployment-ref.yaml?ref=main`]: ref(REPO, f.B, 1) };
-  table[`repos/${REPO}/deployments?sha=${f.B}&environment=production%2Fsvc&per_page=100`] = [];
+  table[`repos/${REPO}/deployments?sha=${f.B}&environment=production-usw2%2Fsvc&per_page=100`] = [];
   table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`] = new Error("HTTP 502");
   const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main" });
   const result = await runCheck({ ...runningCommit, mode: "required" }, context, { api: fakeApi(table), git: f.git });
@@ -131,7 +144,7 @@ test("until a deployment is confirmed, every commit declared since the last conf
     [`${MANIFEST}/contents/${path}?ref=m2`]: ref(REPO, X2, 2),
     [`${MANIFEST}/contents/${path}?ref=m1`]: ref(REPO, X1, 1),
     [`${MANIFEST}/contents/${path}?ref=m0`]: ref(REPO, X0, 4),
-    [`repos/${REPO}/deployments?sha=${X1}&environment=production%2Fsvc&per_page=100`]: [{ id: 1, creator: { login: ARGO } }],
+    [`repos/${REPO}/deployments?sha=${X1}&environment=production-usw2%2Fsvc&per_page=100`]: [{ id: 1, creator: { login: ARGO } }],
     [`repos/${REPO}/deployments/1/statuses?per_page=100`]: [{ creator: { login: ARGO }, state: "success", description: `Deployed ecr/x@sha256:${digest(1)}` }],
   };
   const api = fakeApi(table);
@@ -264,7 +277,7 @@ test("a promotion looks at production alone, and a commit the clone lacks is und
   const f = await fixture(t);
   const missing = "e".repeat(40);
   const table = { ...f.table, [`${MANIFEST}/contents/clusters/photon-production-usw2/svc/deployment-ref.yaml?ref=main`]: ref(REPO, missing, 1) };
-  table[`repos/${REPO}/deployments?sha=${missing}&environment=production%2Fsvc&per_page=100`] = [];
+  table[`repos/${REPO}/deployments?sha=${missing}&environment=production-usw2%2Fsvc&per_page=100`] = [];
   table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`] = [{ sha: "m1" }];
   const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main" });
   const result = await runCheck(runningCommit, context, { api: fakeApi(table), git: f.git });

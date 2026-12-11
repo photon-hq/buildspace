@@ -7,6 +7,11 @@ export const MANIFEST = "photon-hq/application-manifest";
 export const ARGO = "argocd-photon[bot]";
 export const ROOTS = Object.fromEntries(ENVIRONMENTS);
 
+// The environment ArgoCD names its GitHub Deployments after: Oregon's names
+// production's `production-usw2/<service>` (M1, application-manifest
+// scripts/release-record/model.mjs `receiptEnvironment`).
+export const RECEIPT_ENVIRONMENTS = { production: "production-usw2", staging: "staging" };
+
 export const manifestPath = (environment, service) => `${ROOTS[environment]}/${service}/deployment-ref.yaml`;
 
 // Copied from application-manifest scripts/release-record/model.mjs (M1).
@@ -21,7 +26,8 @@ export function deployedDigestsMatch(description, digests) {
 
 /** Whether ArgoCD reported the declared commit deployed with its images. */
 export async function confirmed(api, environment, service, deployment) {
-  const query = `sha=${deployment.ref}&environment=${encodeURIComponent(`${environment}/${service}`)}&per_page=100`;
+  const receipt = `${RECEIPT_ENVIRONMENTS[environment] ?? environment}/${service}`;
+  const query = `sha=${deployment.ref}&environment=${encodeURIComponent(receipt)}&per_page=100`;
   for (const entry of (await api(`repos/${deployment.repository}/deployments?${query}`)) ?? []) {
     if (entry.creator?.login !== ARGO) continue;
     const statuses = (await api(`repos/${deployment.repository}/deployments/${entry.id}/statuses?per_page=100`)) ?? [];
