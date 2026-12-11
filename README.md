@@ -643,10 +643,9 @@ source commit, and moves `latest`.
     packages all hold the same files as the latest release releases nothing.
     The version, the source commit (`gitHead`), and the version the usage list
     names and the analyzer that made it are not compared, since every build
-    records them anew. The build
-    carries the released packages at the released version, so promotion finds
-    them published and publishes nothing, and the source commit stays the one
-    that last changed them. Its changes still count toward the next release.
+    records them anew. The build carries the released packages at the released
+    version, so promotion finds them published and publishes nothing, and the
+    source commit stays the one that last changed them. Its changes still count toward the next release.
     It suits a package built from more than its own files, such as a service's
     API types, where most merges change the service and not the package. A
     package with no release at that version, or any changed file, releases
