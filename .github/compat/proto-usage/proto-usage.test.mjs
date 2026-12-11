@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
-import { closure, extractUsage, packageManifests, TOOL_VERSION } from "./proto-usage.mjs";
+import { closure, emptyManifest, extractUsage, packageManifests, runsNothing, TOOL_VERSION } from "./proto-usage.mjs";
 
 const roots = [];
 after(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })));
@@ -597,4 +597,22 @@ export const run = () => send("x");
 test("the same checkout gives the same bytes", () => {
   const root = linked(checkout({ ...WRAPPER, ...service({ "main.ts": `import { plugin, createAcme } from "@acme/wrapper"; export const all = [plugin, createAcme({ baseUrl: process.env.X! }).get];` }) }));
   assert.equal(JSON.stringify(extractUsage(root)), JSON.stringify(extractUsage(root)));
+});
+
+test("a script runs nothing only when it holds no statement but an empty export", () => {
+  for (const [file, text] of [["index.js", ""], ["index.js", "export {};\n//# sourceMappingURL=index.js.map\n"], ["client.mjs", "/* types */ export {}"]])
+    assert.equal(runsNothing(file, text), true, text);
+  for (const [file, text] of [
+    ["index.js", "export const field = 1;\n"],
+    ["index.js", 'export { field } from "./field.js";\n'],
+    ["index.mjs", 'import "./setup.js";\nexport {};\n'],
+    ["index.cjs", '"use strict";\n'],
+    ["index.ts", "export type Field = string;\n"],
+  ])
+    assert.equal(runsNothing(file, text), false, text);
+});
+
+test("the empty list has the shape of an analyzed one that found nothing", () => {
+  assert.deepEqual(emptyManifest("@photon-hq/adapter-api", "1.2.0"),
+    { format: 1, tool: TOOL_VERSION, package: "@photon-hq/adapter-api@1.2.0", entries: [], nodes: {} });
 });

@@ -292,10 +292,12 @@ jobs:
       # Packages for npmjs get neither. A package whose packed files already
       # are its release, such as one released before this, is left as packed.
       # Each package also gets dist/proto-usage.json, the other services' APIs
-      # it uses (empty when none), which a consumer's compat check merges; a
-      # version already released keeps the list it was released with. A
-      # package with no list (no TypeScript project, or its analysis failed)
-      # is published without one, with a warning.
+      # it uses (empty when none), which a consumer's compat check merges. A
+      # package whose scripts run nothing, such as a service's API types, gets
+      # the empty list without analysis. A version already released keeps the
+      # list it was released with. A package with no list (no TypeScript
+      # project, or its analysis failed) is published without one, with a
+      # warning.
       - name: Record the source commit, repository and usage list in every package
         env:
           SOURCE_COMMIT: ${{ needs.version.outputs.source-commit }}

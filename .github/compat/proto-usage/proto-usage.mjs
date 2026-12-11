@@ -14,6 +14,7 @@
 // (trace.mjs, uses.mjs, wrappers.mjs over members.mjs), report.mjs writes.
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { analyzeProject, failedAnalysis } from "./analyze.mjs";
 import { findProjects, forgetPackages } from "./projects.mjs";
 import { manifestOf, report } from "./report.mjs";
@@ -57,6 +58,19 @@ export function packageManifests(root, { warn = () => {} } = {}) {
   }
   return lists;
 }
+
+/**
+ * Whether a script does nothing when it runs: no statement but an empty
+ * `export {}`, which is all a build of types alone leaves in JavaScript.
+ */
+export function runsNothing(fileName, text) {
+  return ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest).statements.every((statement) =>
+    ts.isExportDeclaration(statement) && !statement.moduleSpecifier && !!statement.exportClause &&
+    ts.isNamedExports(statement.exportClause) && statement.exportClause.elements.length === 0);
+}
+
+/** The usage list of a package that uses and provides nothing. */
+export const emptyManifest = (name, version) => manifestOf({ project: { name, version }, entries: new Map(), nodes: {} });
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [command, dir] = process.argv.slice(2);

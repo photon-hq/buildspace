@@ -166,6 +166,48 @@ test("stamp CLI leaves a package released with exactly these files as packed", (
   assert.deepEqual(readFileSync(result.production), packed);
 });
 
+/** The stamp CLI with usage lists, on packages each with an `index.js`, in a checkout whose projects share their names. */
+function stampUsage(scripts) {
+  const checkout = join(root, "checkout");
+  for (const name of Object.keys(scripts)) {
+    const project = join(checkout, name);
+    mkdirSync(join(project, "src"), { recursive: true });
+    writeFileSync(join(project, "package.json"), JSON.stringify({ name, version: "0.0.0", type: "module" }));
+    writeFileSync(join(project, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, noEmit: true }, include: ["src"] }));
+    writeFileSync(join(project, "src/index.ts"), "export function serve(): number {\n  return 1;\n}\n");
+  }
+  const production = join(root, "production");
+  mkdirSync(production, { recursive: true });
+  for (const [name, index] of Object.entries(scripts)) {
+    const source = mkdtempSync(join(root, "package-"));
+    mkdirSync(join(source, "package"));
+    writeFileSync(join(source, "package/package.json"), JSON.stringify({ name, version: "0.1.0" }));
+    writeFileSync(join(source, "package/index.js"), index);
+    execFileSync("tar", ["-czf", join(production, `${name}-0.1.0.tgz`), "-C", source, "package"]);
+  }
+  const bump = { version: "0.1.0", from: null, level: "none", total: 0, changes: [], warnings: [] };
+  const result = command(["stamp", "--git-head", SHA, "--bump", JSON.stringify(bump), "--production", production, "--proto-usage", checkout],
+    { packages: {} }, "push", undefined, { NODE_AUTH_TOKEN: "token" });
+  const list = (name) => JSON.parse(execFileSync("tar", ["-xOzf", join(production, `${name}-0.1.0.tgz`), "package/dist/proto-usage.json"], { encoding: "utf8" }));
+  return { ...result, list };
+}
+
+test("stamp CLI gives a package that runs no code the empty usage list, whichever project shares its name", () => {
+  const types = stampUsage({ "adapter-api": "export {};\n" });
+  assert.equal(types.status, 0, types.log);
+  assert.match(types.log, /::notice::No package runs any code, so each gets the empty usage list and the checkout is not analyzed/);
+  assert.deepEqual({ ...types.list("adapter-api"), tool: undefined }, { format: 1, tool: undefined, package: "adapter-api@0.1.0", entries: [], nodes: {} });
+});
+
+test("stamp CLI analyzes the checkout when a package runs code, and still gives one that runs none the empty list", () => {
+  const mixed = stampUsage({ "adapter": "export function serve() {\n  return 1;\n}\n", "adapter-api": "export {};\n" });
+  assert.equal(mixed.status, 0, mixed.log);
+  assert.doesNotMatch(mixed.log, /the checkout is not analyzed/);
+  assert.match(mixed.log, /::notice::The empty usage list goes to adapter-api, which runs no code/);
+  assert.equal(mixed.list("adapter").package, "adapter@0.1.0");
+  assert.deepEqual(mixed.list("adapter-api").nodes, {});
+});
+
 const outputValues = (output) => Object.fromEntries(output.split("\n").filter(Boolean).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
 const KEPT_BUMP = { version: "0.2.0", from: "adapter-v0.1.0", level: "minor", total: 1, changes: [{ number: 8, title: "feat: add a field", level: "minor" }], warnings: [] };
 const TARBALL = "https://npm.pkg.github.com/download/adapter/0.1.0/released";
