@@ -268,6 +268,8 @@ export async function runCheck(check, context, { api, git, collect, store, today
     id: check.id, title: check.title, mode: check.mode, status,
     blocking: isBlocking(check.mode, status, context.target),
     findings, inconclusive, exempted, unmet: outcome.unmet ?? [], running: ctx.looked,
+    // What the check confirmed safe, worth a reviewer's eye (e.g. a DROP no running version uses).
+    ...(outcome.passed?.length && { passed: outcome.passed }),
   };
 }
 
@@ -337,6 +339,8 @@ export function renderComment(record) {
   const skipped = record.checks.filter((check) => check.status === "skipped").map((check) => check.title);
   const summary = [passed.length && `Passed: ${passed.join(", ")}.`, skipped.length && `Skipped (nothing to check here): ${skipped.join(", ")}.`].filter(Boolean);
   if (summary.length) lines.push(summary.join(" "), "");
+  const confirmed = checks.flatMap((check) => (check.passed ?? []).map((entry) => `- ${check.title} ${code(entry.location)}: ${cell(entry.note)}`));
+  if (confirmed.length) lines.push("Checked and safe:", "", ...confirmed, "");
   const running = new Map();
   for (const check of checks)
     for (const entry of check.running ?? []) running.set(`${entry.service} ${entry.environment}`, entry);

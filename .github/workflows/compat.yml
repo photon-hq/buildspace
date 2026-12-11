@@ -365,6 +365,9 @@ jobs:
           if [[ "$CHECK" == call-allowlist ]]; then
             npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/proto-usage" --ignore-scripts --no-audit --no-fund
           fi
+          if [[ "$CHECK" == migration ]]; then
+            npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/migration" --ignore-scripts --no-audit --no-fund
+          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         timeout-minutes: 2
         with:
@@ -390,7 +393,7 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/compat/collect
       - name: Install checksum-pinned Kustomize
-        if: matrix.check.id == 'call-allowlist'
+        if: matrix.check.id == 'call-allowlist' || matrix.check.id == 'migration'
         timeout-minutes: 2
         run: |
           set -euo pipefail

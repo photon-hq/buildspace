@@ -41,6 +41,7 @@ jobs:
           npm ci --prefix .github/blocks/check-production-dependencies --ignore-scripts --no-audit --no-fund
           npm ci --prefix .github/package-release --ignore-scripts --no-audit --no-fund
           npm ci --prefix .github/compat/proto-usage --ignore-scripts --no-audit --no-fund
+          npm ci --prefix .github/compat/migration --ignore-scripts --no-audit --no-fund
           node --test test/*.test.mjs .github/blocks/check-production-dependencies/*.test.mjs .github/package-consumers/*.test.mjs .github/compat/*.test.mjs \
             .github/compat/proto-usage/*.test.mjs .github/compat/config-check/*.test.mjs
           python3 -m venv "$RUNNER_TEMP/tests"
