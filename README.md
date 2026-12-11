@@ -912,8 +912,9 @@ An organization ruleset requires it on pull requests. A repository's
   changes (proto, migrations) also compare with production, because main can
   reach production at any time. A promotion is checked against production.
 - The running commit of a service is the `ref` in application-manifest's
-  `deployment-ref.yaml`, confirmed by the GitHub Deployment `<environment>/<service>`
-  that `argocd-photon[bot]` marks successful with the declared images. Until that
+  `deployment-ref.yaml`, confirmed by the GitHub Deployment `staging/<service>` or
+  `production-usw2/<service>` that `argocd-photon[bot]` marks successful with the
+  declared images. Until that
   confirmation, every `ref` declared since the last confirmed one may still run,
   so all of them count; one that cannot be found leaves the check undecided.
 - A promotion with `app` checks that app, and reports it when the target
