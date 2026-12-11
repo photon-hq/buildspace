@@ -153,7 +153,7 @@ export async function analyze(dir, { manifestsOf, log = () => {} } = {}) {
 }
 
 /** A shallow checkout of `repository@sha` in a new directory. */
-async function fetchCommit(repository, sha, { token = process.env.GH_TOKEN, parent = process.env.RUNNER_TEMP ?? tmpdir() } = {}) {
+export async function fetchCommit(repository, sha, { token = process.env.GH_TOKEN, parent = process.env.RUNNER_TEMP ?? tmpdir() } = {}) {
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`not a commit sha: ${sha}`);
   const dir = await mkdtemp(join(parent, "usage-"));
   const git = authedGit(token);
