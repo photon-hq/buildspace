@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { CHECKS } from "./checks/index.mjs";
+import { callAllowlist } from "./checks/call-allowlist.mjs";
 import runningCommit from "./checks/running-commit.mjs";
 import {
   annotations, checkContext, collect, isBlocking, MARKER, plan, publishComment, renderComment, runCheck,
@@ -56,10 +57,10 @@ async function fixture(t) {
   await git("checkout", "-q", "-b", "change");
   const P = await commit("P");
   const table = {
-    [`${MANIFEST}/contents/clusters/photon-production?ref=main`]: [{ type: "dir", name: "svc" }, { type: "dir", name: "other" }, { type: "file", name: "x" }],
+    [`${MANIFEST}/contents/clusters/photon-production-usw2?ref=main`]: [{ type: "dir", name: "svc" }, { type: "dir", name: "other" }, { type: "file", name: "x" }],
     [`${MANIFEST}/contents/clusters/photon-staging-usw2?ref=main`]: [{ type: "dir", name: "svc" }],
-    [`${MANIFEST}/contents/clusters/photon-production/svc/deployment-ref.yaml?ref=main`]: ref(REPO, H, 1),
-    [`${MANIFEST}/contents/clusters/photon-production/other/deployment-ref.yaml?ref=main`]: ref("photon-hq/other", "f".repeat(40), 9),
+    [`${MANIFEST}/contents/clusters/photon-production-usw2/svc/deployment-ref.yaml?ref=main`]: ref(REPO, H, 1),
+    [`${MANIFEST}/contents/clusters/photon-production-usw2/other/deployment-ref.yaml?ref=main`]: ref("photon-hq/other", "f".repeat(40), 9),
     [`${MANIFEST}/contents/clusters/photon-staging-usw2/svc/deployment-ref.yaml?ref=main`]: ref(REPO, B, 2),
     // Production: ArgoCD confirmed H with its image.
     [`repos/${REPO}/deployments?sha=${H}&environment=production%2Fsvc&per_page=100`]: [{ id: 1, creator: { login: ARGO } }],
@@ -106,9 +107,9 @@ test("a confirmed deployment runs its commit; until then the previous one counts
 test("an unreadable history during a rollout is undecided, and blocks a promotion when required", async (t) => {
   const f = await fixture(t);
   // Production declares B; ArgoCD has not confirmed it, and the history fails.
-  const table = { ...f.table, [`${MANIFEST}/contents/clusters/photon-production/svc/deployment-ref.yaml?ref=main`]: ref(REPO, f.B, 1) };
+  const table = { ...f.table, [`${MANIFEST}/contents/clusters/photon-production-usw2/svc/deployment-ref.yaml?ref=main`]: ref(REPO, f.B, 1) };
   table[`repos/${REPO}/deployments?sha=${f.B}&environment=production%2Fsvc&per_page=100`] = [];
-  table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`] = new Error("HTTP 502");
+  table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`] = new Error("HTTP 502");
   const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main" });
   const result = await runCheck({ ...runningCommit, mode: "required" }, context, { api: fakeApi(table), git: f.git });
   assert.deepEqual([result.status, result.blocking], ["inconclusive", true]);
@@ -122,7 +123,7 @@ test("an unreadable history during a rollout is undecided, and blocks a promotio
 
 test("until a deployment is confirmed, every commit declared since the last confirmed one counts", async () => {
   const [X1, X2, X3, X0] = ["1", "2", "3", "0"].map((n) => n.repeat(40));
-  const path = "clusters/photon-production/svc/deployment-ref.yaml";
+  const path = "clusters/photon-production-usw2/svc/deployment-ref.yaml";
   const history = `${MANIFEST}/commits?sha=main&path=${encodeURIComponent(path)}&per_page=${HISTORY}`;
   // X1 was confirmed, then X2 and X3 were declared and neither confirmed.
   const table = {
@@ -196,6 +197,9 @@ test("the plan finds the repository's apps and the checks that apply", async (t)
   // A repository no service deploys from skips the check.
   const library = await planFor(f, { repository: "photon-hq/library" });
   assert.deepEqual([library.checks, library.skipped.map((check) => check.id)], [[], ["running-commit"]]);
+  // An application-manifest pull request checks the call allowlist the other way.
+  const manifest = await planFor(f, { repository: "photon-hq/application-manifest", checks: [runningCommit, callAllowlist()] });
+  assert.deepEqual([manifest.manifest, manifest.checks.map((check) => check.id)], [{ base: f.B, head: f.P }, ["call-allowlist"]]);
   // release-preflight checks one app, and says so when the target does not run it from this repository.
   assert.deepEqual((await planFor(f, { app: "svc", target: "production" })).apps, ["svc"]);
   for (const [app, owner, message] of [["ghost", undefined, /production runs no service named ghost/], ["other", "photon-hq/other", /other runs in production from photon-hq\/other/]]) {
@@ -248,7 +252,7 @@ test("the sample check finds a running commit the change does not contain", asyn
   assert.equal(result.findings.length, 1);
   const [finding] = result.findings;
   assert.equal(finding.kind, "not-contained");
-  assert.equal(finding.location, "application-manifest/clusters/photon-production/svc/deployment-ref.yaml");
+  assert.equal(finding.location, "application-manifest/clusters/photon-production-usw2/svc/deployment-ref.yaml");
   assert.match(finding.problem, new RegExp(`production runs svc at \`${f.H.slice(0, 7)}\`, which this pull request does not contain`));
   assert.match(finding.action, /into main first/);
   assert.deepEqual(result.unmet, [{ type: "contains", repository: REPO, branch: "main", commit: f.H }]);
@@ -259,9 +263,9 @@ test("the sample check finds a running commit the change does not contain", asyn
 test("a promotion looks at production alone, and a commit the clone lacks is undecided", async (t) => {
   const f = await fixture(t);
   const missing = "e".repeat(40);
-  const table = { ...f.table, [`${MANIFEST}/contents/clusters/photon-production/svc/deployment-ref.yaml?ref=main`]: ref(REPO, missing, 1) };
+  const table = { ...f.table, [`${MANIFEST}/contents/clusters/photon-production-usw2/svc/deployment-ref.yaml?ref=main`]: ref(REPO, missing, 1) };
   table[`repos/${REPO}/deployments?sha=${missing}&environment=production%2Fsvc&per_page=100`] = [];
-  table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`] = [{ sha: "m1" }];
+  table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`] = [{ sha: "m1" }];
   const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main" });
   const result = await runCheck(runningCommit, context, { api: fakeApi(table), git: f.git });
   assert.equal(result.status, "inconclusive");
@@ -300,14 +304,15 @@ test("a required check that fails blocks; a thrown error is undecided; exemption
 
 test("ctx.cached computes once per repository commit and kind", async () => {
   const ctx = checkContext({ config: { exemptions: [] }, deployments: {}, target: "staging" }, runningCommit, { api: fakeApi({}), git: async () => "" });
+  const sha = "5".repeat(40);
   let runs = 0;
   const compute = async () => ++runs;
-  await assert.rejects(ctx.cached("flaky@1", { repository: "r", sha: "s" }, async () => { throw new Error("502"); }));
-  assert.equal(await ctx.cached("flaky@1", { repository: "r", sha: "s" }, async () => "retried"), "retried");
+  await assert.rejects(ctx.cached("flaky@1", { repository: "r", sha }, async () => { throw new Error("502"); }));
+  assert.equal(await ctx.cached("flaky@1", { repository: "r", sha }, async () => "retried"), "retried");
   assert.deepEqual(await Promise.all([
-    ctx.cached("proto-usage@1", { repository: "r", sha: "s" }, compute),
-    ctx.cached("proto-usage@1", { repository: "r", sha: "s" }, compute),
-    ctx.cached("proto-usage@2", { repository: "r", sha: "s" }, compute),
+    ctx.cached("proto-usage@1", { repository: "r", sha }, compute),
+    ctx.cached("proto-usage@1", { repository: "r", sha }, compute),
+    ctx.cached("proto-usage@2", { repository: "r", sha }, compute),
   ]), [1, 1, 2]);
 });
 
@@ -395,7 +400,7 @@ test("end to end: plan, run the sample check, report, then a push that merges th
   assert.equal(first.record.blocking, false);
   assert.deepEqual(first.record.checks[0].unmet, [{ type: "contains", repository: REPO, branch: "main", commit: f.H }]);
   assert.ok(first.body.startsWith(`${MARKER}\n### Compatibility checks: passed, 1 not blocking yet`));
-  assert.match(first.body, /\| Running commit \| `application-manifest\/clusters\/photon-production\/svc\/deployment-ref\.yaml` \| production runs svc/);
+  assert.match(first.body, /\| Running commit \| `application-manifest\/clusters\/photon-production-usw2\/svc\/deployment-ref\.yaml` \| production runs svc/);
   assert.match(first.body, new RegExp(`Running: .*svc production \`${f.H.slice(0, 7)}\``));
   assert.match(first.body, new RegExp(`svc staging \`${f.B.slice(0, 7)}\` \\(deployment not confirmed, also \`${f.A.slice(0, 7)}\`\\)`));
   assert.match(first.body, new RegExp(`Checked \`${f.P.slice(0, 7)}\` against staging\\.$`));

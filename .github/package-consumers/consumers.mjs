@@ -11,7 +11,7 @@ import { cargoUses, mergeUses, pnpmUses } from "./graph.mjs";
 const exec = promisify(execFile);
 const MANIFEST = "photon-hq/application-manifest";
 export const ENVIRONMENTS = [
-  ["production", "clusters/photon-production"],
+  ["production", "clusters/photon-production-usw2"],
   ["staging", "clusters/photon-staging-usw2"],
 ];
 const COLUMNS = ["production", "staging", "main"];

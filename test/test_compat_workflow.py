@@ -15,10 +15,12 @@ class CompatWorkflowTests(unittest.TestCase):
     def test_a_ruleset_and_release_preflight_can_both_run_it(self):
         self.assertLessEqual({'pull_request', 'merge_group', 'workflow_call'}, set(WORKFLOW['on']))
         call = WORKFLOW['on']['workflow_call']
-        self.assertEqual(set(call['inputs']), {'target', 'ref', 'app'})
+        self.assertEqual(set(call['inputs']), {'target', 'ref', 'app', 'mode'})
         self.assertEqual(call['secrets']['BUF_TOKEN']['required'], 'false')
         self.assertEqual(call['inputs']['target']['default'], 'staging')
-        self.assertEqual(call['secrets']['COMPAT_APP_PRIVATE_KEY']['required'], 'false')
+        self.assertEqual(call['inputs']['mode']['default'], 'check')
+        for secret in ['COMPAT_APP_PRIVATE_KEY', 'COMPAT_PACKAGES_READ_TOKEN', 'BUF_TOKEN']:
+            self.assertEqual(call['secrets'][secret]['required'], 'false')
         self.assertEqual(call['outputs']['blocking']['value'], '${{ jobs.report.outputs.blocking }}')
         self.assertEqual(WORKFLOW['permissions'], {})
 
@@ -30,7 +32,7 @@ class CompatWorkflowTests(unittest.TestCase):
 
     def test_plan_never_fails_and_every_step_is_bounded(self):
         job = WORKFLOW['jobs']['plan']
-        self.assertNotIn('if', job)
+        self.assertEqual(job['if'], "inputs.mode != 'produce'")
         steps = job['steps']
         self.assertEqual([step.get('continue-on-error') for step in steps], ['true'] * len(steps))
         self.assertLess(sum(int(step['timeout-minutes']) for step in steps), int(job['timeout-minutes']))
@@ -42,8 +44,8 @@ class CompatWorkflowTests(unittest.TestCase):
         self.assertEqual(job['strategy']['matrix']['check'], '${{ fromJSON(needs.plan.outputs.checks) }}')
         self.assertEqual(job['strategy']['fail-fast'], 'false')
         self.assertEqual(job['continue-on-error'], '${{ !matrix.check.required }}')
-        # fromJSON('[]') is no matrix at all; a collecting job that skipped or broke does not stop it.
-        self.assertEqual(job['needs'], ['plan', 'config-boot'])
+        # fromJSON('[]') is no matrix at all; a collecting job (Usage, Config boot) that skipped or broke does not stop it.
+        self.assertEqual(job['needs'], ['plan', 'usage', 'config-boot'])
         self.assertEqual(job['if'], "${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.checks != '[]' }}")
         collect = next(step for step in job['steps'] if step.get('with', {}).get('pattern') == 'compat-collect-*')
         self.assertEqual(collect['with']['path'], '${{ runner.temp }}/compat/collect')
@@ -72,7 +74,7 @@ class CompatWorkflowTests(unittest.TestCase):
     def test_report_always_runs_and_fails_only_on_a_blocking_result(self):
         job = WORKFLOW['jobs']['report']
         self.assertEqual(job['needs'], ['plan', 'check'])
-        self.assertEqual(job['if'], 'always()')
+        self.assertEqual(job['if'], "always() && inputs.mode != 'produce'")
         self.assertEqual(job['permissions'], {'contents': 'read', 'pull-requests': 'write'})
         self.assertEqual(job['concurrency']['queue'], 'max')
         self.assertNotIn('cancel-in-progress', job['concurrency'])
@@ -88,9 +90,29 @@ class CompatWorkflowTests(unittest.TestCase):
         for step in steps[1:-1]:
             self.assertEqual(step.get('continue-on-error'), 'true', step.get('name') or step.get('uses'))
 
+    def test_usage_lists_the_candidates_calls_without_running_its_code(self):
+        job = WORKFLOW['jobs']['usage']
+        self.assertEqual(job['continue-on-error'], 'true')
+        self.assertEqual(job['permissions'], {'contents': 'read', 'packages': 'read', 'id-token': 'write'})
+        self.assertIn('"id":"call-allowlist"', job['if'])
+        run = next(step for step in job['steps'] if step.get('name') == 'List what the commit calls')
+        self.assertIn('usage.mjs" checkout', run['run'])
+        self.assertLess(sum(int(step['timeout-minutes']) for step in job['steps']), int(job['timeout-minutes']))
+
+    def test_checks_read_the_cache_and_only_produce_writes_it(self):
+        for name, job in WORKFLOW['jobs'].items():
+            self.assertEqual(job['permissions'].get('id-token') == 'write', name in {'usage', 'check', 'produce'}, name)
+            roles = [step['with']['role-to-assume'] for step in job['steps'] if step.get('uses', '').startswith('aws-actions/')]
+            expected = ['${{ vars.COMPAT_CACHE_WRITE_ROLE_ARN }}'] if name == 'produce' else ['${{ vars.COMPAT_CACHE_READ_ROLE_ARN }}'] if name in {'usage', 'check'} else []
+            self.assertEqual(roles, expected, name)
+        produce = WORKFLOW['jobs']['produce']
+        self.assertEqual(produce['if'], "inputs.mode == 'produce'")
+        self.assertIn('compat.mjs" produce', produce['steps'][-1]['run'])
+
     def test_no_job_runs_the_pull_requests_code_or_holds_more_than_it_needs(self):
         for name, job in WORKFLOW['jobs'].items():
-            self.assertNotIn('write', set(job['permissions'].values()) - ({'write'} if name == 'report' else set()), name)
+            granted = {key for key, value in job['permissions'].items() if value == 'write'}
+            self.assertLessEqual(granted, {'report': {'pull-requests'}, 'usage': {'id-token'}, 'check': {'id-token'}, 'produce': {'id-token'}}.get(name, set()), name)
             for step in job['steps']:
                 if 'uses' in step:
                     self.assertRegex(step['uses'], PINNED)

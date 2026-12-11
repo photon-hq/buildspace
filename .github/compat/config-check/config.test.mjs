@@ -295,7 +295,7 @@ test("forward: one build per image, one boot per long-running container of this 
   assert.equal(prepared.mode, "forward");
   assert.deepEqual(prepared.builds.map(({ image, dockerfile, commit }) => [image, dockerfile, commit]), [["account-service", "apps/service/Dockerfile", SHA]]);
   assert.deepEqual(prepared.boots.map(({ workload, container, environment }) => [workload, container, environment]), [["account-service-direct", "service", "production"]]);
-  assert.equal(prepared.boots[0].location, "application-manifest/clusters/photon-production/account");
+  assert.equal(prepared.boots[0].location, "application-manifest/clusters/photon-production-usw2/account");
 });
 
 async function evaluated(t, prepared, results, ctx = context()) {
@@ -366,7 +366,7 @@ test("reverse: only touched containers, booted before and after at each running 
     // The running commit needs it; the older one failed before the change too.
     boots: { w1: { status: "listening" }, w2: fail, w3: fail, w4: fail },
   }, ctx);
-  assert.deepEqual(result.findings.map(({ kind, sha, location }) => [kind, sha, location]), [["manifest-stops-start", SHA, "clusters/photon-production/account"]]);
+  assert.deepEqual(result.findings.map(({ kind, sha, location }) => [kind, sha, location]), [["manifest-stops-start", SHA, "clusters/photon-production-usw2/account"]]);
   assert.match(config.guidance["manifest-stops-start"](result.findings[0]).action, /Keep the variable until a release of account that no longer needs it runs in production/);
 });
 
