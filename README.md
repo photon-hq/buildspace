@@ -945,6 +945,8 @@ callee Services leaves it undecided.
   unknown keys may set, a client whose base URL is not an env var or literal,
   `ipBlocks` and `when` conditions, CUSTOM policies, an app that did not render,
   and gaps in the usage list.
+- Not checked: when clients of one proto service take their URL from an env var
+  and from a literal, the literal is not checked while the variable is set.
 - On an application-manifest pull request it checks the other way: for each app
   whose workloads or callee Services the change touches, every commit the
   environment runs (and every retained Restate revision) is checked before and
