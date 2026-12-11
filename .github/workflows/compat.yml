@@ -83,6 +83,8 @@ env:
   COMPAT_CACHE_BUCKET: ${{ vars.COMPAT_CACHE_BUCKET }}
   KUSTOMIZE_VERSION: v5.8.1
   KUSTOMIZE_SHA256: 029a7f0f4e1932c52a0476cf02a0fd855c0bb85694b82c338fc648dcb53a819d
+  BUF_VERSION: v1.72.0
+  BUF_SHA256: 8720830e26a733da55bb89bcd3cb44849c0965fc0c44fb5d691cccdc64dca5af
 
 jobs:
   plan:
@@ -263,7 +265,7 @@ jobs:
     needs: plan
     # What the candidate commit calls. An application-manifest pull request
     # checks the commits that run instead, in Check.
-    if: contains(needs.plan.outputs.checks, '"id":"call-allowlist"') && github.repository != 'photon-hq/application-manifest'
+    if: (contains(needs.plan.outputs.checks, '"id":"call-allowlist"') || contains(needs.plan.outputs.checks, '"id":"provider-readiness"')) && github.repository != 'photon-hq/application-manifest'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # A failure leaves no usage list, and the check says so.
@@ -334,7 +336,8 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.checks != '[]' }}
     runs-on: ubuntu-24.04
     # An application-manifest pull request may analyze running commits the cache lacks.
-    timeout-minutes: 50
+    # Above the sum of the step timeouts (checks/workflow test); each tool install is gated on its check.
+    timeout-minutes: 52
     # A hint never fails the workflow; a required check fails closed, also
     # when its job breaks before deciding.
     continue-on-error: ${{ !matrix.check.required }}
@@ -361,8 +364,8 @@ jobs:
           git -C "$RUNNER_TEMP/buildspace" fetch -q --depth 1 "https://github.com/$WORKFLOW_REPOSITORY" "$WORKFLOW_SHA"
           git -C "$RUNNER_TEMP/buildspace" checkout -q FETCH_HEAD
           npm ci --prefix "$RUNNER_TEMP/buildspace/.github/blocks/check-production-dependencies" --ignore-scripts --no-audit --no-fund
-          # Only the call allowlist analyzes commits.
-          if [[ "$CHECK" == call-allowlist ]]; then
+          # Only these analyze commits.
+          if [[ "$CHECK" == call-allowlist || "$CHECK" == provider-readiness ]]; then
             npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/proto-usage" --ignore-scripts --no-audit --no-fund
           fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -399,9 +402,19 @@ jobs:
           echo "$KUSTOMIZE_SHA256  kustomize.tar.gz" | sha256sum --check
           tar -xzf kustomize.tar.gz kustomize
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: Install checksum-pinned buf
+        if: matrix.check.id == 'provider-readiness'
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          curl -fsSL --retry 3 "https://github.com/bufbuild/buf/releases/download/$BUF_VERSION/buf-Linux-x86_64" -o buf
+          echo "$BUF_SHA256  buf" | sha256sum --check
+          chmod +x buf
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
       # Checks only read the cache; Produce, after a deploy, writes it.
       - name: Assume the cache's read role
-        if: env.COMPAT_CACHE_BUCKET != '' && matrix.check.id == 'call-allowlist'
+        if: env.COMPAT_CACHE_BUCKET != '' && (matrix.check.id == 'call-allowlist' || matrix.check.id == 'provider-readiness')
         continue-on-error: true
         timeout-minutes: 1
         uses: aws-actions/configure-aws-credentials@633526dcc9c26211a4282d6d8de3d8b5cb7ad07b
