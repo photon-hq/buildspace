@@ -16,6 +16,7 @@ class CompatWorkflowTests(unittest.TestCase):
         self.assertLessEqual({'pull_request', 'merge_group', 'workflow_call'}, set(WORKFLOW['on']))
         call = WORKFLOW['on']['workflow_call']
         self.assertEqual(set(call['inputs']), {'target', 'ref', 'app'})
+        self.assertEqual(call['secrets']['BUF_TOKEN']['required'], 'false')
         self.assertEqual(call['inputs']['target']['default'], 'staging')
         self.assertEqual(call['secrets']['COMPAT_APP_PRIVATE_KEY']['required'], 'false')
         self.assertEqual(call['outputs']['blocking']['value'], '${{ jobs.report.outputs.blocking }}')
@@ -41,12 +42,32 @@ class CompatWorkflowTests(unittest.TestCase):
         self.assertEqual(job['strategy']['matrix']['check'], '${{ fromJSON(needs.plan.outputs.checks) }}')
         self.assertEqual(job['strategy']['fail-fast'], 'false')
         self.assertEqual(job['continue-on-error'], '${{ !matrix.check.required }}')
-        # fromJSON('[]') is no matrix at all.
-        self.assertEqual(job['if'], "needs.plan.outputs.checks != '[]'")
+        # fromJSON('[]') is no matrix at all; a collecting job that skipped or broke does not stop it.
+        self.assertEqual(job['needs'], ['plan', 'config-boot'])
+        self.assertEqual(job['if'], "${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.checks != '[]' }}")
+        collect = next(step for step in job['steps'] if step.get('with', {}).get('pattern') == 'compat-collect-*')
+        self.assertEqual(collect['with']['path'], '${{ runner.temp }}/compat/collect')
         self.assertLess(sum(int(step['timeout-minutes']) for step in job['steps']), int(job['timeout-minutes']))
         run = next(step for step in job['steps'] if step.get('name') == 'Run the check')
         self.assertIn('check "$CHECK"', run['run'])
         self.assertNotIn('continue-on-error', run)
+
+    def test_config_boot_runs_only_for_the_config_check_and_never_fails_the_run(self):
+        job = WORKFLOW['jobs']['config-boot']
+        self.assertEqual(job['needs'], 'plan')
+        # Only when the config check listed something to boot.
+        self.assertEqual(job['if'], "needs.plan.outputs.config-boots != '0'")
+        self.assertEqual(WORKFLOW['jobs']['plan']['outputs']['config-boots'], "${{ steps.plan.outputs.config-boots || '0' }}")
+        # The packages token that reads every repository builds only commits that already run.
+        build = next(step for step in job['steps'] if step.get('name') == 'Build and boot')
+        self.assertEqual(build['env']['NPM_TOKEN'], "${{ github.repository == 'photon-hq/application-manifest' && secrets.COMPAT_PACKAGES_READ_TOKEN || github.token }}")
+        self.assertEqual(job['continue-on-error'], 'true')
+        self.assertEqual(job['permissions'], {'contents': 'read', 'packages': 'read'})
+        self.assertLess(sum(int(step['timeout-minutes']) for step in job['steps']), int(job['timeout-minutes']))
+        token = next(step for step in job['steps'] if step.get('id') == 'token')
+        self.assertEqual(token['if'], "github.repository == 'photon-hq/application-manifest'")
+        upload = job['steps'][-1]
+        self.assertEqual((upload['with']['name'], upload['with']['path']), ('compat-collect-config-boot', '${{ runner.temp }}/compat/collect'))
 
     def test_report_always_runs_and_fails_only_on_a_blocking_result(self):
         job = WORKFLOW['jobs']['report']
@@ -78,8 +99,9 @@ class CompatWorkflowTests(unittest.TestCase):
                 # Tools come from this workflow's own commit, never from the checkout.
                 self.assertNotIn('./', step.get('run', '').replace('"$RUNNER_TEMP/buildspace/', ''))
                 if step.get('uses', '').startswith('actions/create-github-app-token@'):
+                    # Config boot only fetches sources.
                     self.assertEqual({key: value for key, value in step['with'].items() if key.startswith('permission-')},
-                                     {'permission-contents': 'read', 'permission-deployments': 'read'})
+                                     {'permission-contents': 'read'} if name == 'config-boot' else {'permission-contents': 'read', 'permission-deployments': 'read'})
         self.assertNotIn('pull_request_target', WORKFLOW['on'])
 
     def test_the_schema_lists_the_checks_the_registry_has(self):
