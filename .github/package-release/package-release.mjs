@@ -20,6 +20,7 @@ export {
   notFound,
   registryMetadata,
   readTarballManifest,
+  packedScripts,
   readArchive,
   replaceInArchive,
   writeInArchive,

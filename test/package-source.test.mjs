@@ -8,6 +8,7 @@ import { gzipSync } from "node:zlib";
 import {
   integrity,
   keepRelease,
+  packedScripts,
   pullRequestMoved,
   readArchive,
   readTarballManifest,
@@ -133,6 +134,18 @@ test("a build that releases no new version keeps the usage list each package was
     "@photon-hq/unlisted": null,
   });
   assert.equal((await releasedUsage({ bump: { ...unchanged, level: "patch" }, directory, lookup, download })).size, 0);
+});
+
+test("a package's scripts are its JavaScript and TypeScript sources, without declarations as TypeScript names them", () => {
+  const scripts = [
+    "dist/index.js", "dist/client.mjs", "dist/server.cjs", "dist/view.jsx", "src/index.ts", "src/view.tsx",
+    // Only `.ts` takes another file type's declarations; TypeScript runs these.
+    "dist/client.d.impl.mts", "dist/worker.d.test.cts",
+  ];
+  const declarations = ["dist/index.d.ts", "dist/index.d.mts", "dist/index.d.cts", "dist/page.d.html.ts", "dist/page.d.a.b.ts"];
+  const extra = Object.fromEntries([...scripts, ...declarations, "README.md", "dist/index.js.map"].map((path) => [`package/${path}`, "export {};\n"]));
+  const file = pack(join(root, "scripts"), { name: "@photon-hq/adapter-api", version: "1.0.0" }, { extra });
+  assert.deepEqual(packedScripts(file).map(([name]) => name).sort(), ["package/index.js", ...scripts.map((path) => `package/${path}`)].sort());
 });
 
 test("a package holds the same files as its release whatever version, source commit, usage list version and analyzer each records", () => {

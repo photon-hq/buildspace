@@ -162,9 +162,11 @@ const isRegular = (type) => type === "0" || type === "\0";
 /** The regular files of a gzipped tar archive, such as a `.crate`, by path. */
 export const readArchive = (path) => archiveFiles(readFileSync(path), path);
 
-// A package's scripts: JavaScript and TypeScript sources, but not declarations.
+// A package's scripts: JavaScript and TypeScript sources, but not declarations,
+// which TypeScript names `.d.ts`, `.d.mts`, `.d.cts`, or `.d.<extension>.ts`
+// for another file type.
 const SCRIPT = /\.(?:[cm]?[jt]s|[jt]sx)$/;
-const DECLARATION = /\.d\.(?:[^/]+\.)?[cm]?ts$/;
+const DECLARATION = /\.d\.(?:[cm]?ts|[^/]+\.ts)$/;
 
 /** The scripts a packed `.tgz` holds, each path with its source text. */
 export const packedScripts = (path) =>
