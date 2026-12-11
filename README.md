@@ -1026,6 +1026,44 @@ while the new parts are unused.
   Produce does not compute them, so every run fetches and runs `buf build` on
   each running provider commit, four at a time (usage lists likewise).
 
+#### Proto compatibility
+
+A change to the repository's own buf modules must not break what runs. The
+check runs `buf breaking` with the `WIRE_JSON` rules, whatever the repository's
+`buf.yaml` says, against the module at every commit of the repository's apps
+in staging and production, and against every SDK version a running caller pins
+(read from the caller's lockfiles, the BSR commit found by the prefix in the
+version). `WIRE_JSON` does not report a deleted service, method or message, nor
+a field or enum value deleted with its number and name reserved, so a deleted
+symbol that a running caller's usage list still uses is reported as well
+(`still-used`), with the caller's file and line. Internal event messages live in
+the same modules and are covered alike.
+
+- On a pull request only what the change adds is reported: the base is checked
+  against the same and its results are left out, and a change that touches no
+  module is not checked. A promotion has no base, so everything counts, and a
+  deletion is measured against what runs.
+- Rules for authors: adding is always fine; a deletion waits until no running
+  caller uses the symbol (callers stop using it, that version reaches
+  production, then delete, reserving a field's number and name); a field's
+  number or type never changes.
+- The check gives `buf breaking` a copy of each `buf.yaml` cut to `version`,
+  `modules` (`path`, `name`, `excludes`), `deps` and the `WIRE_JSON` rules:
+  the pull request controls the file, so its `plugins`, `lint` and a module's
+  own `breaking` never reach buf, and a path that leaves the workspace is
+  refused.
+- A module the change deletes or renames is compared too, on a pull request:
+  a symbol of it that a running caller still uses is `still-used`. A workspace
+  a running commit or the base does not have yet is new, not an error.
+- Callers are found from `pnpm-lock.yaml` and `Cargo.lock` only. A caller with
+  a `package.json` or `Cargo.toml` and neither of those (Bun, npm) is
+  undecided; Go callers, and Rust callers that pin an SDK another way, are not
+  seen.
+- Undecided: a module or comparison that does not build, an SDK version with no
+  matching BSR commit, a caller with no lockfile the check reads or that cannot
+  be read, a caller's usage list that is not cached and cannot be computed, and
+  commits that may still run but could not be read.
+
 #### Cache
 
 `ctx.cached` keeps a result per `kind` (tool and version), repository and commit,

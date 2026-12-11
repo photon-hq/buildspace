@@ -32,16 +32,24 @@ export function parseBufYaml(text, path) {
   const workspace = normalize(dirname(path));
   const config = parseYaml(text) ?? {};
   const modules = config.version === "v2" ? config.modules ?? [] : [{ path: ".", name: config.name }];
+  // Every module, named or not: `buf breaking` builds them all.
+  const dirs = modules.map((module) => insideWorkspace(module?.path, path));
   return modules
-    .filter((module) => /^buf\.build\/photon-hq\/[a-z0-9-]+$/.test(module?.name ?? ""))
-    .map((module) => {
-      const relative = normalize(String(module.path ?? "."));
-      if (isAbsolute(relative) || relative === ".." || relative.startsWith("../")) throw new Error(`${path}: module path ${module.path} leaves the workspace`);
-      return { name: module.name, workspace, dir: normalize(join(workspace, relative)) };
-    });
+    .map((module, i) => ({ name: module?.name, workspace, dir: normalize(join(workspace, dirs[i])) }))
+    .filter((module) => /^buf\.build\/photon-hq\/[a-z0-9-]+$/.test(module.name ?? ""));
 }
 
-const isBufYaml = (path) => /(^|\/)buf\.yaml$/.test(path) && !path.split("/").includes("node_modules");
+/** A path a buf.yaml at `where` names, normalized; one that is absolute or leaves the workspace throws. */
+export function insideWorkspace(path = ".", where = "buf.yaml") {
+  const relative = normalize(String(path));
+  if (isAbsolute(relative) || relative === ".." || relative.startsWith("../")) throw new Error(`${where}: path ${path} leaves the workspace`);
+  return relative;
+}
+
+/** The first line of what a failed command or call says. */
+export const errorLine = (error) => String(error?.stderr || error?.message || error).trim().split("\n")[0];
+
+export const isBufYaml = (path) => /(^|\/)buf\.yaml$/.test(path) && !path.split("/").includes("node_modules");
 
 /** The modules a repository commit declares, read through the GitHub API. */
 export async function modulesAt(ctx, repository, sha) {
@@ -116,11 +124,16 @@ export const bufToken = (token = process.env.BUF_TOKEN) =>
 // usage.mjs loads TypeScript, which only the jobs that analyze code install.
 const usageModule = () => import("./usage.mjs");
 
-/** `buf` with its arguments in `cwd`, with no token but BUF_TOKEN; stdout. */
-export async function buf(args, { cwd } = {}) {
+/** `buf` with its arguments in `cwd`, with no token but BUF_TOKEN; stdout. Exit codes in `ok` are not errors. */
+export async function buf(args, { cwd, ok = [0] } = {}) {
   const { childEnv } = await usageModule();
-  const { stdout } = await exec(process.env.COMPAT_BUF ?? "buf", args, { cwd, env: childEnv(bufToken()), maxBuffer: 512 * 1024 * 1024, timeout: 5 * 60_000 });
-  return stdout;
+  try {
+    const { stdout } = await exec(process.env.COMPAT_BUF ?? "buf", args, { cwd, env: childEnv(bufToken()), maxBuffer: 512 * 1024 * 1024, timeout: 5 * 60_000 });
+    return stdout;
+  } catch (error) {
+    if (ok.includes(error.code)) return error.stdout;
+    throw error;
+  }
 }
 
 /** One module's symbols from a checkout: its own files only, with imports resolved from the BSR. */
@@ -138,7 +151,7 @@ export async function buildModules(dir, run = buf) {
       try {
         out[module.name] = await buildModule(dir, module, run);
       } catch (error) {
-        out[module.name] = { error: String(error.stderr || error.message).trim().split("\n")[0] };
+        out[module.name] = { error: errorLine(error) };
       }
     }
   }
