@@ -241,6 +241,7 @@ class WorkflowTests(unittest.TestCase):
         # npmjs packages get their usage list too; the stamp itself leaves their source to npm.
         self.assertNotIn('if', stamp)
         self.assertEqual(stamp['env'], {
+            'NODE_OPTIONS': '--max-old-space-size=4096',
             'SOURCE_COMMIT': '${{ needs.version.outputs.source-commit }}',
             'BUMP': '${{ steps.level.outputs.bump }}',
             'REGISTRY': '${{ inputs.registry }}',

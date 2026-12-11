@@ -298,6 +298,10 @@ jobs:
       # is published without one, with a warning.
       - name: Record the source commit, repository and usage list in every package
         env:
+          # The usage list type-checks every TypeScript project of the checkout,
+          # and an API beside a Next.js app outgrows Node's default 2 GB heap on
+          # a hosted runner, which aborts the step instead of failing the analysis.
+          NODE_OPTIONS: --max-old-space-size=4096
           SOURCE_COMMIT: ${{ needs.version.outputs.source-commit }}
           BUMP: ${{ steps.level.outputs.bump }}
           REGISTRY: ${{ inputs.registry }}
