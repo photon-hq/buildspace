@@ -1097,7 +1097,6 @@ jobs:
       contents: read
       packages: read                 # the config check builds the images
       pull-requests: write
-      packages: read
       id-token: write    # the compat cache's read role
     with:
       target: production

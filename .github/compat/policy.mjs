@@ -122,8 +122,10 @@ const CLUSTER = /^([a-z0-9-]+)\.([a-z0-9-]+)(?:\.svc(?:\.cluster\.local)?)?$/;
 /**
  * The Service a URL names, seen from `namespace`: { service, port } when it
  * exists, { external: true } outside the cluster, or { missing } with why.
+ * `baseline`, the index before a change, keeps "name.ns" in the cluster when
+ * the change removes ns.
  */
-export function resolveUrl(index, url, namespace) {
+export function resolveUrl(index, url, namespace, baseline) {
   let parsed;
   try {
     parsed = new URL(url);
@@ -133,7 +135,8 @@ export function resolveUrl(index, url, namespace) {
   const host = parsed.hostname;
   const match = CLUSTER.exec(host);
   // "name.ns" only counts as a Service name when ns is a namespace here; else it is a domain.
-  const internal = match && (host.includes(".svc") || index.namespaces.has(match[2]) || [...index.services.keys()].some((key) => key.startsWith(`${match[2]}/`)));
+  const known = (seen) => seen && (seen.namespaces.has(match[2]) || [...seen.services.keys()].some((key) => key.startsWith(`${match[2]}/`)));
+  const internal = match && (host.includes(".svc") || known(index) || known(baseline));
   const single = /^[a-z0-9-]+$/.test(host) && host !== "localhost";
   if (!internal && !single) return { external: true };
   const key = internal ? `${match[2]}/${match[1]}` : `${namespace}/${host}`;

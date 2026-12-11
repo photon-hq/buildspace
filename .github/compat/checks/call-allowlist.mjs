@@ -75,7 +75,7 @@ function targetsOf(usage, service, workload) {
  * commit calls. Each finding's `key` identifies the call, so a reverse check
  * can tell which ones a change introduced.
  */
-export function evaluateApp({ index, environment, app, workloads: list, usage, appConfig = {} }) {
+export function evaluateApp({ index, baseline, environment, app, workloads: list, usage, appConfig = {} }) {
   const findings = new Map();
   const inconclusive = new Map();
   const add = (map, finding) => { if (!map.has(finding.key)) map.set(finding.key, finding); };
@@ -96,7 +96,7 @@ export function evaluateApp({ index, environment, app, workloads: list, usage, a
           add(inconclusive, { kind: "url-unreadable", key: `${environment}/${app}/${workload.name}/${variable ?? holds.pattern}`, ...where, holds });
           continue;
         }
-        const resolved = resolveUrl(index, holds.value, workload.namespace);
+        const resolved = resolveUrl(index, holds.value, workload.namespace, baseline);
         if (resolved.external) continue;
         if (resolved.missing) {
           const namespace = resolved.key?.split("/")[0];
@@ -238,7 +238,7 @@ async function reverse(ctx, deps) {
           inconclusive.push({ kind: "usage-gap", key: `${deployment.repository}@${sha}/${gap.gap}/${gap.package ?? gap.service ?? ""}`, ...gap, app, environment, sha, location: undefined });
         const pick = (list) => list.filter((workload) => revision ? workload.name === revision : !retained(workload));
         const was = evaluateApp({ index: indexBefore, environment, app, workloads: pick(factsBefore.list), usage, appConfig });
-        const now = evaluateApp({ index: indexAfter, environment, app, workloads: pick(factsAfter.list), usage, appConfig });
+        const now = evaluateApp({ index: indexAfter, baseline: indexBefore, environment, app, workloads: pick(factsAfter.list), usage, appConfig });
         const known = new Set([...was.findings, ...was.inconclusive].map((finding) => finding.key));
         const undecided = new Map(was.inconclusive.map((finding) => [finding.key, finding]));
         for (const finding of now.findings) {

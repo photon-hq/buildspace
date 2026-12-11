@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { authedGit } from "./manifest.mjs";
+import { findProjects } from "./proto-usage/projects.mjs";
 import { TOOL_VERSION } from "./proto-usage/report.mjs";
 
 const exec = promisify(execFile);
@@ -77,7 +78,7 @@ async function tool(command, dir) {
   return JSON.parse(stdout);
 }
 
-/** Where `name@version` is installed under a checkout: pnpm's store, and npm's or bun's tree. */
+/** Where `name@version` is installed under a checkout: pnpm's store, and npm's or bun's tree at the root and in each workspace. */
 export function installedDirs(root, name, version) {
   const dirs = [];
   const matches = (dir) => {
@@ -103,7 +104,13 @@ export function installedDirs(root, name, version) {
       else walk(join(dir, "node_modules", entry.name), depth - 1);
     }
   };
-  walk(root, 2);
+  let projects = [];
+  try {
+    projects = findProjects(root);
+  } catch {
+    // Two packages of one name: the analysis reports it.
+  }
+  for (const dir of new Set([root, ...projects])) walk(dir, 2);
   return [...new Set(dirs.filter(matches))];
 }
 

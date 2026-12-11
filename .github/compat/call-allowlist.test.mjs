@@ -361,6 +361,20 @@ spec:
   assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.rpc, finding.sha]), [["policy-undecided", `${RPC}/UpdateMessage`, sha]]);
 });
 
+test("a change that removes a callee's namespace breaks a short URL to it", async () => {
+  const manifests = { base: { aerial: aerial(), voice: voice({ AERIAL_URL: "http://aerial-voice-rpc.aerial:4050" }) }, head: { voice: voice({ AERIAL_URL: "http://aerial-voice-rpc.aerial:4050" }) } };
+  const check = callAllowlist({
+    checkout: async (ctx, ref) => ref,
+    render: async (dir, environment) => environment === "staging" ? rendered(manifests[dir]) : new Map(),
+    usageOf: async () => usage([[`${RPC}/GetMessage`]]),
+  });
+  const result = await check.evaluate(fakeCtx({
+    repository: "photon-hq/application-manifest", apps: [], manifest: { base: "base", head: "head" },
+    git: async () => "clusters/photon-staging-usw2/aerial/service.yaml\n",
+  }));
+  assert.deepEqual(result.findings.map((finding) => [finding.kind, finding.reason]), [["url-broken", "no Service aerial/aerial-voice-rpc"]]);
+});
+
 test("Produce counts an app whose earlier commits or revisions are unknown as not cached", async () => {
   const ref = "a".repeat(40);
   const api = async (path) => {
@@ -463,9 +477,15 @@ test("wrapper sources: repository names from package.json URLs, and where a vers
     await pkg(join(root, "node_modules/.pnpm/@photon-hq+p@1.0.0_peer/node_modules/@photon-hq/p"), "1.0.0");
     await pkg(join(root, "node_modules/.pnpm/@photon-hq+p@1.0.1/node_modules/@photon-hq/p"), "1.0.1");
     await pkg(join(root, "node_modules/@photon-hq/p"), "1.0.0");
+    // npm installs a workspace's other version under the workspace.
+    await mkdir(join(root, "apps/svc"), { recursive: true });
+    await writeFile(join(root, "apps/svc/package.json"), JSON.stringify({ name: "svc" }));
+    await writeFile(join(root, "apps/svc/tsconfig.json"), "{}");
+    await pkg(join(root, "apps/svc/node_modules/@photon-hq/p"), "2.0.0");
     assert.deepEqual(installedDirs(root, "@photon-hq/p", "1.0.0").map((dir) => dir.slice(root.length)).sort(), [
       "/node_modules/.pnpm/@photon-hq+p@1.0.0_peer/node_modules/@photon-hq/p", "/node_modules/@photon-hq/p",
     ]);
+    assert.deepEqual(installedDirs(root, "@photon-hq/p", "2.0.0").map((dir) => dir.slice(root.length)), ["/apps/svc/node_modules/@photon-hq/p"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
