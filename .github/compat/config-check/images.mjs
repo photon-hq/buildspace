@@ -65,18 +65,23 @@ const fill = (value, row) => {
 export const secretKind = (text) => /buf/i.test(text) ? "buf"
   : /npm|node_auth|github|gh_|packages|read_token|github\.token/i.test(text) ? "packages" : "fake";
 
-/** BuildKit secret ids a Dockerfile mounts. */
+/** BuildKit secret ids a Dockerfile mounts; without an `id`, BuildKit takes the target's file name. */
 export const mountedSecrets = (dockerfile) =>
-  [...String(dockerfile).matchAll(/--mount=\S*type=secret\S*/g)].map(([mount]) => /[=,]id=([^,\s]+)/.exec(mount)?.[1]).filter(Boolean);
+  [...String(dockerfile).matchAll(/--mount=\S*type=secret\S*/g)].map(([mount]) =>
+    /[=,]id=([^,\s]+)/.exec(mount)?.[1] ?? /[=,](?:target|dst|destination)=([^,\s]+)/.exec(mount)?.[1].split("/").pop()).filter(Boolean);
 
-/** A publish job's BuildKit secrets, id -> kind: its `build-secrets` lines, and the minted App token's id. */
-function jobSecrets(job) {
+/** A publish job's BuildKit secrets for a matrix row, id -> kind: its `build-secrets` lines, and the minted App token's id. */
+function jobSecrets(job, row) {
   const secrets = {};
   for (const line of String(job.secrets?.["build-secrets"] ?? "").split("\n")) {
-    const match = /^\s*([A-Za-z0-9_.-]+)=(.*)$/.exec(line);
-    if (match) secrets[match[1]] = secretKind(`${match[1]} ${match[2]}`);
+    const match = /^\s*([^=\s]+)=(.*)$/.exec(line);
+    const id = match && fill(match[1], row);
+    if (id) secrets[id] = secretKind(`${id} ${match[2]}`);
   }
-  if (String(job.with?.["app-token-repositories"] ?? "").trim()) secrets[job.with?.["app-token-secret"] ?? "github_token"] = "packages";
+  if (String(job.with?.["app-token-repositories"] ?? "").trim()) {
+    const id = fill(job.with?.["app-token-secret"] ?? "github_token", row);
+    if (id) secrets[id] = "packages";
+  }
   return secrets;
 }
 
@@ -108,7 +113,7 @@ export function publishedImages(workflows) {
         }
         const buildArgs = String(job.with?.["build-args"] ?? "").split("\n").map((line) => fill(line.trim(), row))
           .filter((line) => line && /^[A-Za-z_][A-Za-z0-9_]*=/.test(line));
-        images.set(image, { dockerfile, context, buildArgs, secrets: jobSecrets(job) });
+        images.set(image, { dockerfile, context, buildArgs, secrets: jobSecrets(job, row) });
       }
     }
   }

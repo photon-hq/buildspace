@@ -972,7 +972,9 @@ gives it, and reports the variable and the code location that stop it.
   ports passes when it is still up after 15 seconds. A failure names the
   variable from the error, or the unset variables it read last, and the first
   stack frame in the repository's own source.
-- Undecided, never a failure: a fake value the service rejects, a variable that
+- Undecided, never a failure: a fake value the service rejects with an error
+  that names the variable (an error that names none, such as "invalid
+  credential", is reported as a failure with the unset variables it read), a variable that
   may come from a Secret whose keys the manifest does not list, a start that
   needs a connection, no listening within 90 seconds, an image that does not
   build, or a Dockerfile whose base image cannot be told.

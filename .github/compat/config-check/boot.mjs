@@ -150,12 +150,14 @@ async function bootOne(boot, build, { temp, preloadDir }) {
     if (run.code !== 0) return { status: "error", message: tail(run.stderr, 3).trim() };
     for (;;) {
       await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+      // Events first: a port that listened before an inspect that finds the process running was listening while it ran.
+      const recorded = await events();
       const inspected = await docker(["inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}", name]);
       const state = inspected.stdout.trim().split(" ");
       if (inspected.code !== 0 || !["true", "false"].includes(state[0])) return { status: "error", message: tail(inspected.stderr, 3).trim() || "docker inspect failed" };
       const exited = state[0] === "true" ? undefined : Number(state[1]);
       const logs = exited === undefined ? "" : await containerLogs(name);
-      const verdict = judge({ events: await events(), logs, env, ports: boot.ports, exited, elapsed: Date.now() - started });
+      const verdict = judge({ events: exited === undefined ? recorded : await events(), logs, env, ports: boot.ports, exited, elapsed: Date.now() - started });
       if (verdict) return { ...verdict, seconds: (Date.now() - started) / 1000, logs: tail(logs || await containerLogs(name), 60) };
     }
   } catch (error) {

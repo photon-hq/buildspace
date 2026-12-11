@@ -20,7 +20,7 @@ import { parseYaml } from "../../blocks/check-production-dependencies/lockfiles.
 import { checkRule, fakeValue, fieldValue } from "../config-check/fakes.mjs";
 import { BOOT_TIMEOUT_MS, locate } from "../config-check/diagnose.mjs";
 import { imageDigest, imageName, publishedImages, repositoryPath, runsNode } from "../config-check/images.mjs";
-import { checkoutManifest, renderEnvironment, secretKeys, workloads } from "../manifest.mjs";
+import { checkoutManifest, podTemplate, renderEnvironment, secretKeys, workloads } from "../manifest.mjs";
 import { ROOTS } from "../running.mjs";
 
 /** Workload kinds that keep running; a Job's configuration is out of scope (design 五). */
@@ -82,8 +82,8 @@ const configMapIn = (objects, namespace, name) => objects.find((object) => objec
 
 /**
  * Kubernetes' $(VAR) references: to variables defined earlier, `$$` for a
- * literal `$`, unknown ones left as written. ponytail: every value is
- * expanded, also those from ConfigMaps, which Kubernetes leaves as they are.
+ * literal `$`, unknown ones left as written. Kubernetes expands only an env
+ * entry's own `value`, never one from a ConfigMap or Secret.
  */
 const expand = (value, env) => String(value).replace(/\$\$|\$\(([A-Za-z_][A-Za-z0-9_]*)\)/g, (whole, name) =>
   whole === "$$" ? "$" : Object.hasOwn(env, name) ? env[name] : whole);
@@ -97,8 +97,12 @@ export function containerSpec({ objects, workload, container, fakes }) {
   const env = {};
   const faked = [];
   const unknownVars = [];
+  // The names the pod template sets with a literal `value`, the only ones Kubernetes expands.
+  const object = objects.find((entry) => entry.kind === workload.kind && entry.metadata?.name === workload.name && entry.metadata?.namespace === workload.namespace);
+  const literal = new Set((podTemplate(object ?? {})?.spec?.containers?.find((entry) => entry.name === container.name)?.env ?? [])
+    .filter((entry) => entry.value !== undefined).map((entry) => entry.name));
   for (const [name, entry] of Object.entries(container.env)) {
-    if (entry.value !== undefined) env[name] = expand(entry.value, env);
+    if (entry.value !== undefined) env[name] = literal.has(name) ? expand(entry.value, env) : entry.value;
     else if (entry.secret) {
       env[name] = fakeValue(name, fakes[name]);
       faked.push(name);

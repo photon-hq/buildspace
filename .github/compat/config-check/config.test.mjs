@@ -94,6 +94,9 @@ test("the judge reads an error the process printed itself, and guesses from unse
   // A process that caught the refusal and printed only its message.
   const caught = judge({ events: [{ type: "connect", host: "pg", port: 5432 }], logs: `db: connect ECONNREFUSED (${REFUSED})\nexiting`, exited: 1, ports: [1], elapsed: 1 });
   assert.deepEqual([caught.status, caught.connection], ["needs-connection", { host: "pg", port: 5432 }]);
+  // A configuration error printed after a caught refusal is the failure.
+  const later = judge({ events: [{ type: "env", name: "REGION", set: false }], logs: `db: connect ECONNREFUSED (${REFUSED})\nREGION is required`, exited: 1, ports: [1], elapsed: 1 });
+  assert.deepEqual([later.status, later.variables], ["failed", [{ name: "REGION", state: "missing" }]]);
   // Listening, then exiting before the next look, fails.
   assert.equal(judge({ events: [{ type: "listening", port: 1 }], logs: "Error: late\n    at a (/app/x.js:1:1)", exited: 1, ports: [1], elapsed: 1 }).status, "failed");
   // The error's own names come before names the log mentions around it.
@@ -148,7 +151,18 @@ jobs:
 `,
   });
   assert.deepEqual(withSecrets.get("svc").secrets, { NODE_AUTH_TOKEN: "packages", BUF_TOKEN: "buf", SENTRY_AUTH_TOKEN: "fake", repo_token: "packages" });
-  assert.deepEqual(mountedSecrets("RUN --mount=type=secret,id=NODE_AUTH_TOKEN,env=NODE_AUTH_TOKEN pnpm i\nRUN --mount=type=cache,target=/x --mount=id=buf,type=secret x"), ["NODE_AUTH_TOKEN", "buf"]);
+  assert.deepEqual(mountedSecrets("RUN --mount=type=secret,id=NODE_AUTH_TOKEN,env=NODE_AUTH_TOKEN pnpm i\nRUN --mount=type=cache,target=/x --mount=id=buf,type=secret x\nRUN --mount=type=secret,target=/run/secrets/SENTRY_AUTH_TOKEN,required=true x"), ["NODE_AUTH_TOKEN", "buf", "SENTRY_AUTH_TOKEN"]);
+  // A matrix expression in a secret id resolves per row.
+  const perRow = publishedImages({
+    "w.yml": `
+jobs:
+  p:
+    strategy: { matrix: { include: [{ image: svc, secret: repo_token }] } }
+    uses: photon-hq/buildspace/.github/workflows/publish-image.yml@${"b".repeat(40)}
+    with: { image: "\${{ matrix.image }}", dockerfile: Dockerfile, app-token-repositories: "photon-hq/x", app-token-secret: "\${{ matrix.secret }}" }
+`,
+  });
+  assert.deepEqual(perRow.get("svc").secrets, { repo_token: "packages" });
   assert.equal(imageName(`1.dkr.ecr.us-west-2.amazonaws.com/photon/account-service:v1@sha256:${DIGEST}`), "account-service");
   assert.equal(runsNode("FROM node:24-alpine AS build\nRUN x\nFROM build AS run\nCMD [\"pnpm\",\"start\"]"), true);
   assert.equal(runsNode("FROM node:24 AS build\nFROM gcr.io/distroless/cc\n"), false);
@@ -217,9 +231,16 @@ test("a container gets the manifest's values, fake secrets, pod fields and its v
   assert.deepEqual(spec.files.map((file) => file.path), ["/etc/account/app.json", "/tls/DATABASE_URL", "/tls/tls.key"]);
   assert.deepEqual(spec.dirs, ["/tmp"]);
   // $(VAR) refers to variables defined before it; $$ is a literal $.
-  const [refs] = workloads(manifest({ env: [{ name: "PORT", value: "4010" }, { name: "ADDRESS", value: "0.0.0.0:$(PORT)" }, { name: "LITERAL", value: "$$(PORT) $(LATER)" }, { name: "LATER", value: "x" }] }));
-  const expanded = containerSpec({ objects, workload: refs, container: refs.containers[0], fakes: {} }).env;
+  const withRefs = manifest({ env: [{ name: "PORT", value: "4010" }, { name: "ADDRESS", value: "0.0.0.0:$(PORT)" }, { name: "LITERAL", value: "$$(PORT) $(LATER)" }, { name: "LATER", value: "x" }] });
+  const [refs] = workloads(withRefs);
+  const expanded = containerSpec({ objects: withRefs, workload: refs, container: refs.containers[0], fakes: {} }).env;
   assert.deepEqual([expanded.ADDRESS, expanded.LITERAL], ["0.0.0.0:4010", "$(PORT) $(LATER)"]);
+  // A value from a ConfigMap stays as written.
+  const fromMap = structuredClone(objects);
+  fromMap.push({ kind: "ConfigMap", metadata: { name: "env", namespace: "account" }, data: { PORT: "4010", ADDRESS: "0.0.0.0:$(PORT)" } });
+  fromMap[2].spec.template.spec.containers[0].envFrom.push({ configMapRef: { name: "env" } });
+  const [mapped] = workloads(fromMap);
+  assert.equal(containerSpec({ objects: fromMap, workload: mapped, container: mapped.containers[0], fakes: {} }).env.ADDRESS, "0.0.0.0:$(PORT)");
   // A variable from an unreadable key is unknown by itself; a Secret with unlisted keys could set any.
   const [partial] = workloads(manifest({ env: [{ name: "FLAG", valueFrom: { configMapKeyRef: { name: "account-config", key: "absent" } } }] }));
   const unknown = containerSpec({ objects, workload: partial, container: partial.containers[0], fakes: {} });

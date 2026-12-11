@@ -89,8 +89,14 @@ export function judge({ events, logs = "", env = {}, ports = [], exited, elapsed
   };
   if (error && refusedIn(error)) return needsConnection(flatten(error).find((entry) => entry.refused || entry.message?.includes(REFUSED)).message);
   const tailText = String(logs).split("\n").slice(-80).join("\n");
-  // A process that caught the refusal and printed only its message.
-  if (!error && tailText.includes(REFUSED)) return needsConnection(tailText.split("\n").reverse().find((line) => line.includes(REFUSED)));
+  // A process that caught the refusal and printed only its message, unless
+  // what it printed after the refusal names a variable.
+  if (!error && tailText.includes(REFUSED)) {
+    const lines = tailText.split("\n");
+    const last = lines.findLastIndex((line) => line.includes(REFUSED));
+    const after = variablesOf(lines.slice(last + 1).join("\n"), { reads, env });
+    if (after.guessed || !after.variables.length) return needsConnection(lines[last]);
+  }
   const text = error ? flatten(error).map((entry) => entry.message).join("\n") : tailText;
   // Names in the error itself first; the log around it only when the error names none.
   let variables = variablesOf(text, { reads, env });
