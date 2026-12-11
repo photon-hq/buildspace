@@ -162,6 +162,14 @@ const isRegular = (type) => type === "0" || type === "\0";
 /** The regular files of a gzipped tar archive, such as a `.crate`, by path. */
 export const readArchive = (path) => archiveFiles(readFileSync(path), path);
 
+// A package's scripts: JavaScript and TypeScript sources, but not declarations.
+const SCRIPT = /\.(?:[cm]?[jt]s|[jt]sx)$/;
+const DECLARATION = /\.d\.(?:[^/]+\.)?[cm]?ts$/;
+
+/** The scripts a packed `.tgz` holds, each path with its source text. */
+export const packedScripts = (path) =>
+  [...readArchive(path)].filter(([name]) => SCRIPT.test(name) && !DECLARATION.test(name)).map(([name, body]) => [name, body.toString("utf8")]);
+
 function archiveFiles(gzipped, label) {
   return new Map([...regularFiles(gzipped, label)].map(({ name, body }) => [name, body]));
 }
@@ -278,9 +286,10 @@ const USAGE_PATH = "dist/proto-usage.json";
 
 /**
  * A packed package's files as a consumer installs them, less what every build
- * records anew: the version, the source commit (`gitHead`) and the version its
- * usage list names. Of a file's mode only whether it is executable counts, as
- * in Git: runners pack with different umasks and owners.
+ * records anew: the version, the source commit (`gitHead`), and the version its
+ * usage list names and the analyzer that made it. Of a file's mode only whether
+ * it is executable counts, as in Git: runners pack with different umasks and
+ * owners.
  */
 function installedFiles(gzipped, label) {
   const files = new Map(
@@ -294,7 +303,7 @@ function installedFiles(gzipped, label) {
     file.contents = Buffer.from(JSON.stringify(parsed));
   };
   without("package/package.json", ["version", "gitHead"]);
-  without(`package/${USAGE_PATH}`, ["package"]);
+  without(`package/${USAGE_PATH}`, ["package", "tool"]);
   return files;
 }
 

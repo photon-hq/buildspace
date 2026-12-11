@@ -135,12 +135,16 @@ test("a build that releases no new version keeps the usage list each package was
   assert.equal((await releasedUsage({ bump: { ...unchanged, level: "patch" }, directory, lookup, download })).size, 0);
 });
 
-test("a package holds the same files as its release whatever version, source commit and usage list version each records", () => {
-  const usage = (version, entries = ["photon.Api/Get"]) => ({ "package/dist/proto-usage.json": JSON.stringify({ format: 1, package: `@photon-hq/adapter-api@${version}`, entries }) });
+test("a package holds the same files as its release whatever version, source commit, usage list version and analyzer each records", () => {
+  const usage = (version, entries = ["photon.Api/Get"], tool = "proto-usage/1 typescript@6.0.3") =>
+    ({ "package/dist/proto-usage.json": JSON.stringify({ format: 1, tool, package: `@photon-hq/adapter-api@${version}`, entries }) });
   const manifest = (version, extra = {}) => ({ name: "@photon-hq/adapter-api", version, repository: { type: "git", url: "git+https://github.com/photon-hq/adapter.git" }, ...extra });
   const released = readFileSync(pack(join(root, "released"), manifest("1.1.0", { gitHead: "c".repeat(40) }), { extra: usage("1.1.0") }));
   const same = readFileSync(pack(join(root, "same"), manifest("1.2.0", { gitHead: HEAD }), { extra: usage("1.2.0") }));
   assert.equal(samePackage(same, released), true);
+  // A newer TypeScript in the analyzer that found the same uses is not a change.
+  const analyzer = readFileSync(pack(join(root, "analyzer"), manifest("1.2.0", { gitHead: HEAD }), { extra: usage("1.2.0", undefined, "proto-usage/1 typescript@6.1.0") }));
+  assert.equal(samePackage(analyzer, released), true);
   const changed = [
     pack(join(root, "types"), manifest("1.2.0", { gitHead: HEAD }), { extra: { ...usage("1.2.0"), "package/index.js": "export const field = 1;\n" } }),
     pack(join(root, "dependency"), manifest("1.2.0", { gitHead: HEAD, dependencies: { zod: "4.4.3" } }), { extra: usage("1.2.0") }),

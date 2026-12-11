@@ -1,11 +1,11 @@
-import { appendFile, readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { appendFile, readdir, readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import semver from "semver";
 import {
-  cached, collect, GITHUB_PACKAGES, keepRelease, NPMJS, registryMetadata, registryTarball, releasedAsPacked, releasedUsage, releaseNames,
-  reportedPackages, stagingVersion, stampSource, writeInArchive,
+  cached, collect, GITHUB_PACKAGES, keepRelease, NPMJS, packedScripts, readTarballManifest, registryMetadata, registryTarball, releasedAsPacked,
+  releasedUsage, releaseNames, reportedPackages, stagingVersion, stampSource, writeInArchive,
 } from "./package-artifacts.mjs";
 import { crateVersionFindings, releasedCrates, resolveCandidate } from "./package-promotion.mjs";
 import { crateTable, packageTable, publish, pullRequestMoved, releaseNotes, upsertComment, waitForCi } from "./package-publish.mjs";
@@ -76,14 +76,27 @@ async function outputs(values) {
 }
 
 /**
- * What the checkout's packages use of other services' APIs. A project that
- * cannot be analyzed costs only its own list; if the analysis cannot run at
- * all, the release goes on and every package is published without one.
+ * What the packages packed in `directory` use of other services' APIs. A
+ * package whose scripts run nothing, such as a service's API types, uses and
+ * provides nothing, whichever project of the checkout shares its name, so it
+ * gets the empty list; when every package is such, the checkout is not
+ * analyzed. A project that cannot be analyzed costs only its own list; if the
+ * analysis cannot run at all, the release goes on and every package is
+ * published without one.
  */
-async function usageLists(checkout) {
+async function usageLists(checkout, directory) {
   try {
-    const { packageManifests } = await import("../compat/proto-usage/proto-usage.mjs");
-    return packageManifests(checkout, { warn: (message) => console.log(`::warning::${message}`) });
+    const { emptyManifest, packageManifests, runsNothing } = await import("../compat/proto-usage/proto-usage.mjs");
+    const packages = (await readdir(directory)).filter((file) => file.endsWith(".tgz")).sort().map((file) => join(directory, file));
+    const idle = packages.filter((path) => packedScripts(path).every(([name, text]) => runsNothing(name, text)));
+    if (idle.length === packages.length) console.log("::notice::No package runs any code, so the checkout is not analyzed for usage lists");
+    const lists = idle.length === packages.length ? new Map() : packageManifests(checkout, { warn: (message) => console.log(`::warning::${message}`) });
+    for (const path of idle) {
+      const { name, version } = readTarballManifest(path);
+      console.log(`::notice::${name} runs no code, so it ships the empty usage list`);
+      lists.set(name, emptyManifest(name, version));
+    }
+    return lists;
   } catch (error) {
     console.log(`::warning::The usage lists (dist/proto-usage.json) could not be made: ${error.message}`);
     return new Map();
@@ -193,7 +206,7 @@ async function main() {
         console.log(`::notice::${name} is released with exactly these files; it is left as packed so it still matches its release`);
       let usage;
       if (values["proto-usage"]) {
-        usage = await usageLists(resolve(values["proto-usage"]));
+        usage = await usageLists(resolve(values["proto-usage"]), directory);
         // A version already released keeps the list it was released with, so the build still matches its release.
         for (const [name, list] of await releasedUsage({ bump, directory, lookup, download: registryTarball(values.registry) })) {
           console.log(`::notice::${name} is already released; it keeps the usage list it was released with${list ? "" : " (none)"}`);
