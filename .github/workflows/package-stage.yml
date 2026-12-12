@@ -12,7 +12,7 @@ on:
         default: ''
         type: string
       level-check:
-        description: Optional script, run after verify, that writes the lowest release the build needs (none, patch, minor or major) to $RELEASE_LEVEL_FILE; $RELEASE_FROM is the latest release tag, empty before the first. It can only raise the version
+        description: Optional script, run after verify, that writes the lowest release the build needs (none, patch, minor or major) to $RELEASE_LEVEL_FILE; $RELEASE_FROM is the latest release tag, empty before the first. It can only raise the version; with skip-unchanged, a build whose packages hold the latest release's files still releases nothing
         default: ''
         type: string
       install:
@@ -80,7 +80,7 @@ on:
         default: false
         type: boolean
       skip-unchanged:
-        description: Release nothing when every package holds the same files as the latest release apart from its version and source commit, such as a type package built from a whole service; not with crates or level-check
+        description: Release nothing when every package holds the same files as the latest release apart from its version and source commit, such as a type package built from a whole service; with level-check, the level sets the version of a build that changed; not with crates
         default: false
         type: boolean
     secrets:
@@ -183,16 +183,15 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       NODE_AUTH_TOKEN: ${{ github.token }}
     steps:
-      # Crates and a level check decide releases of their own. Checked first,
-      # so a caller that combines them with skip-unchanged builds nothing.
-      - name: Refuse skip-unchanged with crates or a level check
+      # Crates release on their own and skip-unchanged compares only the npm
+      # packages. Checked first, so a caller that combines them builds nothing.
+      - name: Refuse skip-unchanged with crates
         if: inputs.skip-unchanged
         env:
           CRATES: ${{ inputs.crates }}
-          LEVEL_CHECK: ${{ inputs.level-check }}
         run: |
-          if [[ -n "${CRATES//[[:space:]]/}" || -n "${LEVEL_CHECK//[[:space:]]/}" ]]; then
-            echo "::error::skip-unchanged compares packed files alone; it cannot be combined with crates or level-check" >&2
+          if [[ -n "${CRATES//[[:space:]]/}" ]]; then
+            echo "::error::skip-unchanged compares packed npm files alone; it cannot be combined with crates" >&2
             exit 1
           fi
       - *fetch-release-tools

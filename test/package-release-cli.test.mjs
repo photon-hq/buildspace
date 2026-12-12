@@ -267,6 +267,25 @@ test("unchanged CLI releases a Release-As above what the changes ask for, though
   assert.equal(tarballManifest(result.production).version, "0.2.0");
 });
 
+test("unchanged CLI compares a build the level check raised, keeping the release only when no file changed", () => {
+  // The titles asked for a patch, the level check for a minor: 0.1.0 would become 0.2.0.
+  const raised = {
+    ...KEPT_BUMP, required: "minor",
+    changes: [{ number: 8, title: "chore(openapi): sync the schema", level: "patch" }],
+    warnings: ["The level check requires a minor release, more than the pull request titles ask for"],
+  };
+  const kept = unchanged({ bump: raised });
+  assert.equal(kept.status, 0, kept.log);
+  const values = outputValues(kept.output);
+  assert.equal(values.unchanged, "true");
+  assert.deepEqual(JSON.parse(values.bump), { ...raised, version: "0.1.0", level: "none", unchanged: true });
+  assert.doesNotMatch(kept.log, /Release-As/);
+  const changed = unchanged({ bump: raised, contents: "export const field = 1;\n" });
+  assert.equal(changed.status, 0, changed.log);
+  assert.equal(changed.output, "unchanged=false\n");
+  assert.equal(tarballManifest(changed.production).version, "0.2.0");
+});
+
 const PULL = { number: 8, title: "feat: add a field", body: null, head: { sha: SHA } };
 const MINOR = { version: "0.2.0", from: "v0.1.0", level: "minor", total: 1, changes: [{ number: 8, title: "feat: add a field", level: "minor" }], warnings: [] };
 
@@ -344,6 +363,15 @@ test("comment CLI says merging publishes nothing when the build kept the latest 
   const wrong = comment({ kept: "yes" });
   assert.equal(wrong.status, 1, wrong.log);
   assert.match(wrong.log, /The build reported unchanged "yes"; report true or false/);
+});
+
+test("comment CLI takes the build's word that nothing changed over the level it reported", () => {
+  const kept = comment({ bump: { ...PATCH, from: "v1.4.2" }, level: "minor", kept: "true" });
+  assert.equal(kept.status, 0, kept.log);
+  assert.match(kept.calls.at(-1).pop(), /\nMerging publishes nothing: `@photon-hq\/adapter` would hold the same files as \[`v1\.4\.2`\]/);
+  const changed = comment({ bump: { ...PATCH, from: "v1.4.2" }, level: "minor", kept: "false" });
+  assert.equal(changed.status, 0, changed.log);
+  assert.match(changed.calls.at(-1).pop(), /\*\*1\.5\.0\*\*, a minor release after/);
 });
 
 test("comment CLI leaves the comment to the newer run of a pull request that moved on", () => {

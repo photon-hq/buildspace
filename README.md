@@ -655,10 +655,14 @@ source commit, and moves `latest`.
     whose promotion stopped before it moved `latest`. Of a file's mode
     only the executable bit counts. A `Release-As` above what the changes ask
     for releases even when no file changed, so a line can reach 1.0.0 that way.
-    It cannot be combined with `crates` or `level-check`; the build checks
-    that before anything else. Only the build job can compare, so later jobs take its word
-    only when the input is set, and promotion still checks that the files are
-    the release's.
+    With `level-check`, the level sets the version of a build whose files
+    changed; a build whose packages all hold the release's files still
+    releases nothing, whatever level the script wrote. That suits a generated
+    SDK, where the build finds out both whether anything changed and how much.
+    It cannot be combined with `crates`, which it does not compare; the build
+    checks that before anything else. Only the build job can compare, so later
+    jobs take its word only when the input is set, and promotion still checks
+    that the files are the release's.
 - **Moving to computed versions.** Builds staged before it keep the version
   their `package.json` gave them and still promote. A caller moving its pins
   grants `pull-requests: read` to the stage call, passes the paths its push
