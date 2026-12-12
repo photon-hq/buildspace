@@ -293,7 +293,8 @@ function inspectPnpmGraph({
   )) {
     for (const [key, entry] of Object.entries(catalog)) {
       // A lockfile catalog names an alias's target only in its specifier.
-      const [name] = aliasTarget(key, entry.specifier);
+      const [name, specified] = aliasTarget(key, entry.specifier);
+      buf(name, specified);
       buf(name, entry.version);
       if (!internal(name)) continue;
       add(name, baseVersion(entry.version));

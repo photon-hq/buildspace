@@ -73,7 +73,7 @@ test("Buf SDKs generated off the BSR main label fail where they are declared or 
   inputs.workspace.catalog[sdk] = main;
   inputs.lockfile.packages[`${sdk}@${main}`] = {};
   await checkProductionDependencies(inputs, metadata);
-  for (const place of ["catalog", "packages", "peer", "snapshot", "alias"]) {
+  for (const place of ["catalog", "packages", "peer", "snapshot", "alias", "lockfile catalog"]) {
     const inputs = fixture();
     if (place === "catalog") inputs.workspace.catalog[sdk] = off;
     if (place === "packages") inputs.lockfile.packages[`${sdk}@${off}`] = {};
@@ -82,6 +82,8 @@ test("Buf SDKs generated off the BSR main label fail where they are declared or 
     if (place === "snapshot")
       inputs.lockfile.snapshots[`${name}@1.0.0`].dependencies[sdk] = off;
     if (place === "alias") inputs.workspace.catalog.legacy = `npm:${sdk}@${off}`;
+    if (place === "lockfile catalog")
+      inputs.lockfile.catalogs.default[sdk] = { specifier: off, version: main };
     await assert.rejects(
       checkProductionDependencies(inputs, metadata),
       new RegExp(`${sdk}@${off}: is generated from a commit that is not on the BSR main label`)
