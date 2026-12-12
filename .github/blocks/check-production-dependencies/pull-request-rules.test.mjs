@@ -89,6 +89,14 @@ test("Buf SDKs generated off the BSR main label fail where they are declared or 
       new RegExp(`${sdk}@${off}: is generated from a commit that is not on the BSR main label`)
     );
   }
+  // A range bound off the main label fails even when main is locked.
+  const range = fixture();
+  range.workspace.catalog[sdk] = `>=${off} <3.0.0`;
+  range.lockfile.catalogs.default[sdk] = { specifier: `>=${off} <3.0.0`, version: main };
+  await assert.rejects(
+    checkProductionDependencies(range, metadata),
+    /is generated from a commit that is not on the BSR main label/
+  );
   // A toolchain declaration is checked even when its lockfile locks main.
   const tooling = fixture();
   tooling.workspace.configDependencies = { tool: `npm:${sdk}@${off}` };

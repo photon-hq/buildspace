@@ -68,10 +68,11 @@ const aliasTarget = (name, value) => {
   return alias ? [alias[1], alias[2] ?? "latest"] : [name, value];
 };
 // A Buf SDK generated from a commit that is not on the BSR main label has a
-// zero timestamp: 2.16.0-00000000000000-0123456789ab.1.
+// zero timestamp: 2.16.0-00000000000000-0123456789ab.1. It is matched anywhere
+// in a declaration, so a range bound counts too.
 const BUF_PREFIX = "@buf/photon-hq_";
 const offMainLabel = (version) =>
-  /-0{14}-[0-9a-f]+\.\d+$/.test(baseVersion(version));
+  /-0{14}-[0-9a-f]+\.\d+/.test(baseVersion(version));
 
 // Read a ref directly from Git: never check out or rewrite the caller's files.
 // A pull request check passes a commit with no workspace: it has nothing to
