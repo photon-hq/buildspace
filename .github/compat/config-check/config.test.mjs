@@ -381,6 +381,11 @@ test("reverse: a comparison the check cannot make is undecided, never a pass", a
   ctx.readFile = async (repository, sha, path) => ctx.git("show", `${sha}:${path}`);
   const prepare = (after) => config.prepare(ctx, { render: async (ref, environment) => environment === "production" ? new Map([["account", ref === "base" ? before : after]]) : new Map() });
 
+  // A repository listed as unanalyzed is never read: what the change does to it is undecided.
+  const listed = await config.prepare({ ...ctx, config: { ...ctx.config, unanalyzed: [REPO] }, runningCommits: async () => assert.fail("read an unanalyzed repository") },
+    { render: async (ref, environment) => environment === "production" ? new Map([["account", ref === "base" ? before : manifest()]]) : new Map() });
+  assert.deepEqual([listed.boots, listed.problems.map((problem) => [problem.kind, problem.repository])], [[], [["repository-unanalyzed", REPO]]]);
+
   // The change breaks the app's kustomize build.
   const unbuildable = await prepare({ error: "accumulating resources" });
   assert.deepEqual(unbuildable.problems.map((problem) => problem.kind), ["manifest-unbuildable"]);

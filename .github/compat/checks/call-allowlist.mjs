@@ -214,6 +214,11 @@ async function reverse(ctx, deps) {
           // A revision pinned by hand is its image: a new one is other code.
           !revisionCommit({ version }) && retained({ labels }) ? container.image : undefined])]), keys.map((key) => serviceFacts(index, key))]);
       if (fingerprint(indexBefore, factsBefore) === fingerprint(indexAfter, factsAfter)) continue;
+      // Code the analysis cannot read is never fetched: what it calls stays undecided.
+      if (ctx.config.unanalyzed?.includes(deployment.repository)) {
+        inconclusive.push({ kind: "usage-gap", key: `${deployment.repository}@${deployment.ref}/not-typescript/`, gap: "not-typescript", app, environment, sha: deployment.ref, location: undefined });
+        continue;
+      }
       // Every commit that may run: the declared ones, and retained Restate revisions.
       const running = await ctx.runningCommits(environment, app);
       if (running.previousUnknown)
