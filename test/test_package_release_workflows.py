@@ -252,6 +252,7 @@ class WorkflowTests(unittest.TestCase):
     def test_an_unchanged_build_keeps_the_latest_release_only_when_the_caller_asks(self):
         inputs = STAGE['on']['workflow_call']['inputs']
         self.assertEqual((inputs['skip-unchanged']['type'], inputs['skip-unchanged']['default']), ('boolean', 'false'))
+        self.assertEqual((inputs['version-files']['type'], inputs['version-files']['default']), ('string', ''))
         build = STAGE['jobs']['build']
         names = [s.get('name') for s in build['steps']]
         keep = step(build, 'Keep the latest release when no package changed')
@@ -263,9 +264,10 @@ class WorkflowTests(unittest.TestCase):
             'BUMP': '${{ steps.level.outputs.bump }}',
             'PRODUCTION_TAG_PREFIX': '${{ inputs.production-tag-prefix }}',
             'REGISTRY': '${{ inputs.registry }}',
+            'VERSION_FILES': '${{ inputs.version-files }}',
         })
         self.assertIn('unchanged --bump "$BUMP" --production-tag-prefix "$PRODUCTION_TAG_PREFIX"', keep['run'])
-        self.assertIn('--registry "$REGISTRY" --production "$RUNNER_TEMP/pack/production"', keep['run'])
+        self.assertIn('--registry "$REGISTRY" --production "$RUNNER_TEMP/pack/production" --version-files="$VERSION_FILES"', keep['run'])
         self.assertEqual(build['outputs']['unchanged'], '${{ steps.unchanged.outputs.unchanged }}')
         self.assertEqual(json.dumps(STAGE).count(UNCHANGED_GATE), 2)
         # Crates release on their own and the comparison reads only npm packages, so

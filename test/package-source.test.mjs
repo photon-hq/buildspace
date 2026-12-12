@@ -162,11 +162,16 @@ test("a package holds the same files as its release whatever version, source com
   const named = (version, text) => ({ ...usage(version), "package/dist/version.js": `export const VERSION = "${text}";\nexport const userAgent = "adapter-api/${text}";\n` });
   const namedRelease = (text) => readFileSync(pack(join(root, `named-release-${text}`), manifest("1.1.0", { gitHead: "c".repeat(40) }), { extra: named("1.1.0", text) }));
   const namedBuild = (text) => readFileSync(pack(join(root, `named-build-${text}`), manifest("1.2.0", { gitHead: HEAD }), { extra: named("1.2.0", text) }));
-  assert.equal(samePackage(namedBuild("1.2.0"), namedRelease("1.1.0")), true);
+  const versionFiles = ["dist/version.js"];
+  assert.equal(samePackage(namedBuild("1.2.0"), namedRelease("1.1.0"), { versionFiles }), true);
+  // Only in the files the caller names: elsewhere, such as a dependency pin
+  // that happens to match the versions, the version is contents like any other.
+  assert.equal(samePackage(namedBuild("1.2.0"), namedRelease("1.1.0")), false);
+  assert.equal(samePackage(namedBuild("1.2.0"), namedRelease("1.1.0"), { versionFiles: ["dist/other.js"] }), false);
   // Only the version standing alone: the release's version left in a build is
   // a change, and so is a longer version that holds it.
-  assert.equal(samePackage(namedBuild("1.1.0"), namedRelease("1.1.0")), false);
-  assert.equal(samePackage(namedBuild("11.2.0"), namedRelease("11.1.0")), false);
+  assert.equal(samePackage(namedBuild("1.1.0"), namedRelease("1.1.0"), { versionFiles }), false);
+  assert.equal(samePackage(namedBuild("11.2.0"), namedRelease("11.1.0"), { versionFiles }), false);
   const changed = [
     pack(join(root, "types"), manifest("1.2.0", { gitHead: HEAD }), { extra: { ...usage("1.2.0"), "package/index.js": "export const field = 1;\n" } }),
     pack(join(root, "dependency"), manifest("1.2.0", { gitHead: HEAD, dependencies: { zod: "4.4.3" } }), { extra: usage("1.2.0") }),

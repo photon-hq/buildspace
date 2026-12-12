@@ -97,8 +97,23 @@ test("a level check that leaves the version as it is raises only the level, with
   const first = releaseBump({ changes: [] });
   for (const [bump, base, version] of [[asked, "1.4.2", "3.0.0"], [feature, "0.39.0", "0.40.0"], [first, undefined, "0.1.0"]]) {
     assert.equal(bump.version, version);
-    assert.deepEqual(requireLevel(bump, "major", base), { ...bump, level: "major", required: "major" });
+    assert.deepEqual(requireLevel(bump, "major", base), { ...bump, level: "major", required: "major", releaseAsRaised: bump === asked });
   }
+});
+
+test("a Release-As above what the changes ask for still counts after a level check raises the level", () => {
+  const fix = (body) => releaseBump({ from: "v1.4.2", base: "1.4.2", changes: [change("fix: a", body, 3)] });
+  // The script's minor lands on the version the Release-As asked for.
+  const asked = requireLevel(fix("Release-As: 1.5.0"), "minor", "1.4.2");
+  assert.deepEqual([asked.version, asked.level], ["1.5.0", "minor"]);
+  assert.equal(releaseAsRaised(asked, "1.4.2"), true);
+  // A Release-As the changes already asked for is no Release-As above them,
+  // and neither is a version only the script raised.
+  for (const body of ["Release-As: 1.4.3", ""]) {
+    const raised = requireLevel(fix(body), "minor", "1.4.2");
+    assert.deepEqual([raised.version, releaseAsRaised(raised, "1.4.2")], ["1.5.0", false], body);
+  }
+  assert.equal(releaseAsRaised(requireLevel(releaseBump({ changes: [] }), "major", undefined), undefined), false, "a first release");
 });
 
 test("a release tag names its version only under the line's prefix", () => {

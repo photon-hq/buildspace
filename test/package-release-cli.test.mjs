@@ -213,7 +213,7 @@ const KEPT_BUMP = { version: "0.2.0", from: "adapter-v0.1.0", level: "minor", to
 const TARBALL = "https://npm.pkg.github.com/download/adapter/0.1.0/released";
 
 /** The unchanged CLI on a build packed at 0.2.0 whose files are `contents`, against a release at 0.1.0 holding `released`. */
-function unchanged({ bump = KEPT_BUMP, contents = "export {};\n", released = "export {};\n" } = {}) {
+function unchanged({ bump = KEPT_BUMP, contents = "export {};\n", released = "export {};\n", versionFiles = "" } = {}) {
   const build = (directory, version, index) => {
     const source = mkdtempSync(join(root, "package-"));
     mkdirSync(join(source, "package"));
@@ -228,7 +228,7 @@ function unchanged({ bump = KEPT_BUMP, contents = "export {};\n", released = "ex
   const release = readFileSync(build(join(root, "released"), "0.1.0", released));
   const result = command([
     "unchanged", "--bump", JSON.stringify(bump), "--production-tag-prefix", "adapter-v",
-    "--registry", "https://npm.pkg.github.com", "--production", join(root, "production"),
+    "--registry", "https://npm.pkg.github.com", "--production", join(root, "production"), `--version-files=${versionFiles}`,
   ], {
     packages: { adapter: { versions: { "0.1.0": { dist: { tarball: TARBALL, integrity: `sha512-${createHash("sha512").update(release).digest("base64")}` } } }, "dist-tags": { latest: "0.1.0" } } },
     tarballs: { [TARBALL]: release.toString("base64") },
@@ -267,10 +267,26 @@ test("unchanged CLI releases a Release-As above what the changes ask for, though
   assert.equal(tarballManifest(result.production).version, "0.2.0");
 });
 
+test("unchanged CLI reads the version as unchanged only in the files version-files names", () => {
+  const named = (version) => `export const VERSION = "${version}";\n`;
+  const kept = unchanged({ contents: named("0.2.0"), released: named("0.1.0"), versionFiles: "index.js" });
+  assert.equal(kept.status, 0, kept.log);
+  assert.equal(outputValues(kept.output).unchanged, "true");
+  // Anywhere else the version is a file's contents like any other.
+  const changed = unchanged({ contents: named("0.2.0"), released: named("0.1.0"), versionFiles: "dist/version.js" });
+  assert.equal(changed.status, 0, changed.log);
+  assert.equal(changed.output, "unchanged=false\n");
+  for (const outside of ["../index.js", "/package/index.js"]) {
+    const refused = unchanged({ versionFiles: outside });
+    assert.notEqual(refused.status, 0, outside);
+    assert.match(refused.log, /name a path inside the package/, outside);
+  }
+});
+
 test("unchanged CLI compares a build the level check raised, keeping the release only when no file changed", () => {
   // The titles asked for a patch, the level check for a minor: 0.1.0 would become 0.2.0.
   const raised = {
-    ...KEPT_BUMP, required: "minor",
+    ...KEPT_BUMP, required: "minor", releaseAsRaised: false,
     changes: [{ number: 8, title: "chore(openapi): sync the schema", level: "patch" }],
     warnings: ["The level check requires a minor release, more than the pull request titles ask for"],
   };
@@ -284,6 +300,12 @@ test("unchanged CLI compares a build the level check raised, keeping the release
   assert.equal(changed.status, 0, changed.log);
   assert.equal(changed.output, "unchanged=false\n");
   assert.equal(tarballManifest(changed.production).version, "0.2.0");
+  // A Release-As above the titles' patch releases whether or not any file
+  // changed, though the level check's minor reaches the same version.
+  const forced = unchanged({ bump: { ...raised, releaseAsRaised: true } });
+  assert.equal(forced.status, 0, forced.log);
+  assert.equal(forced.output, "unchanged=false\n");
+  assert.match(forced.log, /A Release-As asks for 0\.2\.0, more than the changes since adapter-v0\.1\.0/);
 });
 
 const PULL = { number: 8, title: "feat: add a field", body: null, head: { sha: SHA } };
@@ -322,6 +344,7 @@ test("require-level CLI raises the version job's bump to the level the build rep
     level: "major",
     warnings: ["The level check requires a major release, more than the pull request titles ask for"],
     required: "major",
+    releaseAsRaised: false,
   });
   assert.match(raised.log, /::warning::The level check requires a major release/);
   assert.match(readFileSync(join(root, "summary"), "utf8"), /^### Version `2\.0\.0`/);
@@ -468,6 +491,8 @@ test("publish CLI applies the level the build reports to the version job's bump"
     version: "0.2.0",
     level: "minor",
     warnings: ["The level check requires a minor release, more than the pull request titles ask for"],
+    // In the order requireLevel writes them: the publish job compares the JSON.
+    releaseAsRaised: false,
     required: "minor",
   };
   const collected = collect({ crateVersion: "0.2.0", bump: levelled });
