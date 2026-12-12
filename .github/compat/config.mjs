@@ -7,7 +7,7 @@ import { checkRule } from "./config-check/fakes.mjs";
 import { repositoryPath } from "./config-check/images.mjs";
 
 export const CONFIG_PATH = ".github/compat.yaml";
-const EMPTY = { version: 1, apps: {}, wrappers: [], fakes: {}, exemptions: [] };
+const EMPTY = { version: 1, apps: {}, wrappers: [], fakes: {}, exemptions: [], unanalyzed: [] };
 const DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 
 // A calendar date: 2027-02-31 is not one.
@@ -32,9 +32,9 @@ export function parseConfig(text, { apps, checks }) {
   const fail = (field, problem) => { throw new Error(`${CONFIG_PATH}: ${field} ${problem}`); };
   if (!object(config)) fail("the file", "must be a mapping");
   for (const key of Object.keys(config))
-    if (!["version", "apps", "wrappers", "fakes", "exemptions"].includes(key)) fail(key, "is not a known field");
+    if (!["version", "apps", "wrappers", "fakes", "exemptions", "unanalyzed"].includes(key)) fail(key, "is not a known field");
   if (config.version !== 1) fail("version", "must be 1");
-  const parsed = { version: 1, apps: config.apps ?? {}, wrappers: config.wrappers ?? [], fakes: config.fakes ?? {}, exemptions: config.exemptions ?? [] };
+  const parsed = { version: 1, apps: config.apps ?? {}, wrappers: config.wrappers ?? [], fakes: config.fakes ?? {}, exemptions: config.exemptions ?? [], unanalyzed: config.unanalyzed ?? [] };
   if (!object(parsed.apps)) fail("apps", "must be a mapping of app names");
   for (const [name, app] of Object.entries(parsed.apps)) {
     if (!apps.includes(name)) fail(`apps.${name}`, `is not an app this repository deploys (${apps.join(", ") || "none"})`);
@@ -58,6 +58,8 @@ export function parseConfig(text, { apps, checks }) {
       }
   }
   if (!strings(parsed.wrappers)) fail("wrappers", "must be a list of package names");
+  if (!strings(parsed.unanalyzed) || parsed.unanalyzed.some((name) => !/^[\w.-]+\/[\w.-]+$/.test(name)))
+    fail("unanalyzed", "must be a list of owner/name repositories");
   if (!object(parsed.fakes)) fail("fakes", "must be a mapping of variable names to fake-value rules");
   for (const [name, rule] of Object.entries(parsed.fakes)) {
     try {

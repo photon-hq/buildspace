@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { callAllowlist, evaluateApp, runs } from "./checks/call-allowlist.mjs";
 import { cacheKey, checkContext, s3Store } from "./compat.mjs";
@@ -211,8 +214,6 @@ ${extra}`))[0].containers[0];
   assert.deepEqual(pod([{ secretRef: { name: "anything" } }, { configMapRef: { name: "shared" } }]).env.A, { value: "http://right" });
   assert.deepEqual(Object.keys(pod([{ secretRef: { name: "merged" } }]).env).sort(), ["B", "D", "T"]);
   // No kustomize at all is the job's problem, not each app's.
-  const { mkdtemp, mkdir, writeFile } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
   const dir = await mkdtemp(`${tmpdir()}/render-`);
   await mkdir(`${dir}/root/app`, { recursive: true });
   await writeFile(`${dir}/root/app/kustomization.yaml`, "resources: []\n");
@@ -592,3 +593,43 @@ for (const [name, incident] of Object.entries(INCIDENTS)) {
     assert.deepEqual(result.findings.map((finding) => [finding.kind, finding.rpc, finding.sha]), running.map(() => ["still-called", rpc, sha]));
   });
 }
+
+test("a repository listed as unanalyzed is never fetched: its calls stay undecided", async () => {
+  const shop = shopApp([{ kind: "RestateDeployment", name: "shop" }]);
+  const manifests = { base: { shop, store: storeApp({ shop: ["GetItem", "ListItems"] }) }, head: { shop, store: storeApp({ shop: ["GetItem"] }) } };
+  const check = callAllowlist({
+    checkout: async (ctx, ref) => ref,
+    render: async (dir, environment) => environment === "staging" ? rendered(manifests[dir]) : new Map(),
+    usageOf: async () => assert.fail("fetched an unanalyzed repository"),
+  });
+  const result = await check.evaluate(fakeCtx({
+    repository: "photon-hq/application-manifest", apps: [], manifest: { base: "base", head: "head" },
+    deployments: { staging: { shop: { repository: "example-org/shop", ref: "e".repeat(40) } } },
+    config: { apps: {}, exemptions: [], unanalyzed: ["example-org/shop"] },
+    runningCommits: async () => assert.fail("read an unanalyzed repository's deployments"),
+    git: async () => "clusters/staging/store/authorization-policy.yaml\n",
+  }));
+  assert.deepEqual(result.findings, []);
+  assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.gap, finding.app]), [["usage-gap", "not-typescript", "shop"]]);
+});
+
+test("Produce skips the repositories application-manifest's config lists as unanalyzed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "produce-"));
+  await mkdir(join(dir, ".github"));
+  await writeFile(join(dir, ".github", "compat.yaml"), "version: 1\nunanalyzed: [photon-hq/example-shop]\n");
+  // deployment-ref.yaml only names repositories of the organization.
+  const api = async (path) => {
+    if (path.includes("deployment-ref.yaml")) return `deployment:\n  repoURL: https://github.com/photon-hq/example-shop\n  ref: ${"a".repeat(40)}\n`;
+    if (path.includes("photon-staging-usw2?")) return [{ type: "dir", name: "shop" }];
+    if (path.includes("photon-production-usw2?")) return [];
+    throw new Error(`unexpected ${path}`);
+  };
+  const logs = [];
+  const result = await produce({
+    api, git: async () => "", log: (line) => logs.push(line), checkout: async () => dir,
+    render: async () => new Map(),
+    usage: async () => assert.fail("fetched an unanalyzed repository"),
+  });
+  assert.deepEqual(result, { commits: 0, failed: 0 });
+  assert.match(logs.join("\n"), /staging\/shop: not analyzed/);
+});

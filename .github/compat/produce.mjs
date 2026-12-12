@@ -2,7 +2,11 @@
 // and production run, computed once and written to the S3 cache, so checks
 // read it instead of analyzing it. application-manifest runs it on every
 // push to main that changes what is deployed; entries already cached are skipped.
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { ENVIRONMENTS, readDeployments } from "../package-consumers/consumers.mjs";
+import { CHECKS } from "./checks/index.mjs";
+import { CONFIG_PATH, parseConfig } from "./config.mjs";
 import { checkContext } from "./compat.mjs";
 import { revisionCommit } from "./checks/call-allowlist.mjs";
 import { checkoutManifest, renderEnvironment, workloads } from "./manifest.mjs";
@@ -17,11 +21,17 @@ export async function produce({
   const context = { repository: MANIFEST, deployments, apps: [], config: { apps: {}, exemptions: [] } };
   const ctx = checkContext(context, { id: "produce" }, { api, git, store });
   const dir = await checkout(ctx, "main");
+  const text = await readFile(join(dir, CONFIG_PATH), "utf8").catch((error) => { if (error.code === "ENOENT") return ""; throw error; });
+  const unanalyzed = new Set(parseConfig(text, { apps: [], checks: CHECKS.map((check) => check.id) }).unanalyzed);
   const seen = new Set();
   let failed = 0;
   for (const [environment] of ENVIRONMENTS) {
     const rendered = await render(dir, environment);
     for (const [app, deployment] of Object.entries(deployments[environment] ?? {})) {
+      if (unanalyzed.has(deployment.repository)) {
+        log(`${environment}/${app}: not analyzed, ${CONFIG_PATH} lists ${deployment.repository} as unanalyzed`);
+        continue;
+      }
       const running = await ctx.runningCommits(environment, app)
         .catch((error) => ({ commits: [deployment.ref], previousUnknown: true, reason: error.message.split("\n")[0] }));
       // What else may still run is unknown: cache what is known, and the next run tries again.
