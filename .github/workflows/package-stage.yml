@@ -80,7 +80,7 @@ on:
         default: false
         type: boolean
       skip-unchanged:
-        description: Release nothing when every package holds the same files as the latest release apart from its version and source commit, such as a type package built from a whole service; with level-check, the level sets the version of a build that changed; not with crates
+        description: Release nothing when every package holds the same files as the latest release apart from its version (also where a file names it) and source commit, such as a type package built from a whole service; with level-check, the level sets the version of a build that changed; not with crates
         default: false
         type: boolean
     secrets:

@@ -289,7 +289,10 @@ const USAGE_PATH = "dist/proto-usage.json";
 /**
  * A packed package's files as a consumer installs them, less what every build
  * records anew: the version, the source commit (`gitHead`), and the version its
- * usage list names and the analyzer that made it. Of a file's mode only whether
+ * usage list names and the analyzer that made it. A package that writes its
+ * version into its own files, such as an SDK naming it in its User-Agent, has
+ * it read as a placeholder wherever it stands alone, so neither digits nor
+ * letters, dots, pluses or hyphens touch it. Of a file's mode only whether
  * it is executable counts, as in Git: runners pack with different umasks and
  * owners.
  */
@@ -297,6 +300,8 @@ function installedFiles(gzipped, label) {
   const files = new Map(
     [...regularFiles(gzipped, label)].map(({ name, body, mode }) => [name, { contents: body, executable: (mode & 0o111) !== 0 }])
   );
+  const manifest = files.get("package/package.json");
+  const { version } = manifest ? JSON.parse(manifest.contents.toString("utf8")) : {};
   const without = (path, fields) => {
     const file = files.get(path);
     if (!file) return;
@@ -306,6 +311,15 @@ function installedFiles(gzipped, label) {
   };
   without("package/package.json", ["version", "gitHead"]);
   without(`package/${USAGE_PATH}`, ["package", "tool"]);
+  if (typeof version === "string" && version !== "") {
+    const own = new RegExp(`(?<![0-9A-Za-z.+-])${version.replace(/[.+]/g, "\\$&")}(?![0-9A-Za-z.+-])`, "g");
+    for (const [path, file] of files) {
+      if (path === "package/package.json") continue;
+      // Latin-1 maps every byte to one character, so any file round-trips.
+      const text = file.contents.toString("latin1");
+      if (text.includes(version)) file.contents = Buffer.from(text.replace(own, "\0version\0"), "latin1");
+    }
+  }
   return files;
 }
 

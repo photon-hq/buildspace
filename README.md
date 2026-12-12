@@ -643,15 +643,17 @@ source commit, and moves `latest`.
     packages all hold the same files as the latest release releases nothing.
     The version, the source commit (`gitHead`), and the version the usage list
     names and the analyzer that made it are not compared, since every build
-    records them anew. The build carries the released packages at the released
+    records them anew. Nor is the version where a package writes it into its
+    own files, as an SDK does in its User-Agent: wherever it stands alone, with
+    no digit, letter, dot, plus or hyphen beside it, it counts as the same. The build carries the released packages at the released
     version, so promotion finds them published and publishes nothing, and the
     source commit stays the one that last changed them. Its changes still count
     toward the next release. It suits a package built from more than its own
     files, such as a service's API types, where most merges change the service
     and not the package. A
     package with no release at that version, or any changed file, releases
-    every package as usual; so does a pack that writes the version, or
-    anything else that differs per build, into another file, and a release
+    every package as usual; so does a pack that writes anything else that
+    differs per build, such as the build time, into a file, and a release
     whose promotion stopped before it moved `latest`. Of a file's mode
     only the executable bit counts. A `Release-As` above what the changes ask
     for releases even when no file changed, so a line can reach 1.0.0 that way.
