@@ -944,6 +944,8 @@ An organization ruleset requires it on pull requests. A repository's
   - `manifest`: application-manifest's `path` in `environment` contains `contains`.
   - `allowed`: `environment` lets `principal` call `rpc` on `service`.
   - `not-called`: no commit `environment` runs of `service` calls `rpc`.
+  - `not-running`: `environment` no longer runs `app` at `commit`, Restate
+    revisions included.
 - Reads the caller's code with git, except **Config boot**, which builds the
   commit's images and starts them in containers with no network (see Config
   check), and **Usage**, which installs its dependencies with scripts and
@@ -995,6 +997,35 @@ callee Services leaves it undecided.
   or publishes a package it does not run, map the code to workloads with `roles`
   in `.github/compat.yaml`. Code no role claims runs everywhere; code a role
   claims runs only in that role's workloads.
+
+#### Migration
+
+A drizzle PostgreSQL migration may drop a table, column, type or enum value only
+when no version staging or production runs still has it in its drizzle schema,
+and a migration a running version applied must not change. Migrations are what
+each folder's `meta/_journal.json` lists; a schema is the last drizzle-kit
+snapshot (version 7) at or before a version's last migration. SQL is read with
+Postgres's own parser (`.github/compat/migration`).
+
+- Running versions are the declared commits and every retained Restate revision
+  (its commit from the `app.kubernetes.io/version` label, a `sha-<commit>` tag or
+  a digest the current `deployment-ref.yaml` declares).
+- A pull request is checked for the migrations it adds, against staging and
+  production; a promotion for those the environment has not applied. A running
+  commit the promoted one does not contain (a rollback) is not compared.
+- A DROP an older version still uses is `still-used`, with a `not-running` unmet
+  condition per version; an edited or removed applied migration, or a changed
+  journal `when`, is `migration-edited`.
+- When nothing running uses what a DROP removes, the comment says so under
+  "Checked and safe". That vouches for the DROP alone: renames, type changes,
+  constraints and locks are the organization's Squawk check, and its
+  `allow-unsafe-migration` label waives all of its rules at once.
+- A running version is a whole repository commit: in a repository with several
+  apps, an app that does not use a folder's database still counts as a user of
+  its schema. This errs toward a finding.
+- Undecided: SQL built at run time, a file that does not parse, an unreadable
+  journal or snapshot (one version at a time), and any running version or
+  revision whose commit cannot be read. None of them is ever called safe.
 
 #### Cache
 
