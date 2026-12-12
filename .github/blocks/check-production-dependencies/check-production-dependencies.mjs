@@ -57,11 +57,12 @@ const stableRange = (range) =>
         !bound.prerelease?.length ||
         (operator === "<" && bound.prerelease.join(".") === "0")
     );
-// An npm alias installs an internal package under another name, such as an old
-// version kept next to the current one. pnpm writes the target as
+// An npm alias installs an internal package or Buf SDK under another name, such
+// as an old version kept next to the current one. pnpm writes the target as
 // "npm:<name>@<version>" in a specifier and "<name>@<version>" in an importer's
 // resolved version; the pin is the target's.
-const ALIAS = /^(?:npm:)?(@photon-hq\/[^@()/\s]+)(?:@(.+))?$/;
+const ALIAS =
+  /^(?:npm:)?(@photon-hq\/[^@()/\s]+|@buf\/photon-hq_[^@()/\s]+)(?:@(.+))?$/;
 const aliasTarget = (name, value) => {
   const alias = ALIAS.exec(String(value ?? ""));
   return alias ? [alias[1], alias[2] ?? "latest"] : [name, value];
@@ -313,7 +314,8 @@ function inspectPnpmGraph({
       if (!internal(name)) continue;
       add(name, version);
       const entry = lockfile.importers?.["."]?.configDependencies?.[key];
-      if (!entry || entry.specifier !== value || baseVersion(aliasTarget(key, entry.version)[1]) !== version)
+      const [lockedName, locked] = aliasTarget(key, entry?.version);
+      if (!entry || entry.specifier !== value || lockedName !== name || baseVersion(locked) !== version)
         errors.add(`${key}: toolchain config dependency does not match its workspace declaration`);
     }
   }

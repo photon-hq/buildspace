@@ -300,7 +300,7 @@ test("Buf SDKs generated off the BSR main label fail where they are declared or 
   inputs.workspace.catalog[sdk] = main;
   inputs.lockfile.packages[`${sdk}@${main}`] = {};
   await checkProductionDependencies(inputs, metadata);
-  for (const place of ["catalog", "packages", "peer", "snapshot"]) {
+  for (const place of ["catalog", "packages", "peer", "snapshot", "alias"]) {
     const inputs = fixture();
     if (place === "catalog") inputs.workspace.catalog[sdk] = off;
     if (place === "packages") inputs.lockfile.packages[`${sdk}@${off}`] = {};
@@ -308,6 +308,7 @@ test("Buf SDKs generated off the BSR main label fail where they are declared or 
       inputs.lockfile.snapshots[`public@1.0.0(${sdk}@${off})`] = {};
     if (place === "snapshot")
       inputs.lockfile.snapshots[`${name}@1.0.0`].dependencies[sdk] = off;
+    if (place === "alias") inputs.workspace.catalog.legacy = `npm:${sdk}@${off}`;
     await assert.rejects(
       checkProductionDependencies(inputs, metadata),
       new RegExp(`${sdk}@${off}: is generated from a commit that is not on the BSR main label`)
@@ -410,6 +411,27 @@ test("toolchain config dependencies must match stable workspace declarations, in
   await writeInputs(root, inputs);
   await writeLockfiles(root, [tools, inputs.lockfile]);
   await assert.rejects(checkProductionDependencies(await readProductionInputs(root), metadata), /indirect@2.0.0-staging.1/);
+});
+
+test("a toolchain config dependency's alias must resolve to the declared target", async () => {
+  const inputs = fixture();
+  inputs.workspace.configDependencies = { tool: `npm:${indirect}@1.0.0` };
+  const tools = toolchainFixture();
+  tools.importers["."].configDependencies.tool = {
+    specifier: `npm:${indirect}@1.0.0`,
+    version: `${indirect}@1.0.0`,
+  };
+  for (const pkg of [name, indirect]) {
+    tools.packages[`${pkg}@1.0.0`] = {};
+    tools.snapshots[`${pkg}@1.0.0`] = {};
+  }
+  inputs.toolchainLockfiles = [tools];
+  await checkProductionDependencies(inputs, metadata);
+  tools.importers["."].configDependencies.tool.version = `${name}@1.0.0`;
+  await assert.rejects(
+    checkProductionDependencies(inputs, metadata),
+    /tool: toolchain config dependency does not match its workspace declaration/
+  );
 });
 
 test("pnpm lockfile documents fail closed on malformed, incomplete, or unrecognized layouts", async (t) => {
