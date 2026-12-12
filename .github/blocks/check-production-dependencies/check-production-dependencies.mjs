@@ -57,9 +57,25 @@ const stableRange = (range) =>
         !bound.prerelease?.length ||
         (operator === "<" && bound.prerelease.join(".") === "0")
     );
+// An npm alias installs an internal package under another name, such as an old
+// version kept next to the current one. pnpm writes the target as
+// "npm:<name>@<version>" in a specifier and "<name>@<version>" in an importer's
+// resolved version; the pin is the target's.
+const ALIAS = /^(?:npm:)?(@photon-hq\/[^@()/\s]+)(?:@(.+))?$/;
+const aliasTarget = (name, value) => {
+  const alias = ALIAS.exec(String(value ?? ""));
+  return alias ? [alias[1], alias[2] ?? "latest"] : [name, value];
+};
+// A Buf SDK generated from a commit that is not on the BSR main label has a
+// zero timestamp: 2.16.0-00000000000000-4a9219c854b6.1.
+const BUF_PREFIX = "@buf/photon-hq_";
+const offMainLabel = (version) =>
+  /-0{14}-[0-9a-f]+\.\d+$/.test(baseVersion(version));
 
 // Read a ref directly from Git: never check out or rewrite the caller's files.
-export async function readProductionInputs(root, ref) {
+// A pull request check passes a commit with no workspace: it has nothing to
+// check. A release check refuses it.
+export async function readProductionInputs(root, ref, { pullRequest = false } = {}) {
   const git = async (...args) =>
     (await exec("git", args, { cwd: root, maxBuffer: 16 * 1024 * 1024 }))
       .stdout;
@@ -87,19 +103,23 @@ export async function readProductionInputs(root, ref) {
           () => false
         );
   const inputs = { source };
-  if (await exists("pnpm-workspace.yaml"))
-    Object.assign(inputs, await readPnpmInputs(root, read, tree));
+  // A single-package repository has a root pnpm-lock.yaml and no
+  // pnpm-workspace.yaml: its only importer is the root package.json.
+  const workspaceFile = await exists("pnpm-workspace.yaml");
+  if (workspaceFile || (await exists("pnpm-lock.yaml")))
+    Object.assign(inputs, await readPnpmInputs(root, read, tree, workspaceFile));
   if ((await exists("Cargo.toml")) || (await exists("Cargo.lock")))
     inputs.cargo = await readCargoInputs(root, read, tree);
-  if (!inputs.workspace && !inputs.cargo)
+  if (!inputs.workspace && !inputs.cargo && !pullRequest)
     throw new Error(
       `${source} has neither a pnpm workspace nor a Cargo workspace to check`
     );
   return inputs;
 }
 
-async function readPnpmInputs(root, read, tree) {
-  const workspace = parse(await read("pnpm-workspace.yaml"));
+async function readPnpmInputs(root, read, tree, workspaceFile) {
+  const workspace =
+    (workspaceFile && parse(await read("pnpm-workspace.yaml"))) || {};
   const patterns = workspace.packages ?? [];
   const included = (path) =>
     patterns.some(
@@ -220,37 +240,33 @@ function inspectPnpmGraph({
       );
     }
   };
-  const catalogs = { default: workspace.catalog ?? {}, ...workspace.catalogs };
-  const pin = (name, value) => {
-    const version =
-      typeof value === "string" && value.startsWith("catalog:")
-        ? catalogs[value.slice(8) || "default"]?.[name]
-        : value;
-    add(name, version);
-    return version;
-  };
-  const rejectAlias = (name, value) => {
-    if (!internal(name) && /^(?:npm:)?@photon-hq\//.test(String(value))) {
-      const target = /^(?:npm:)?(@photon-hq\/[^@()/\s]+)(?:@(.+))?$/.exec(
-        String(value)
-      );
-      if (target) add(target[1], baseVersion(target[2] || "latest"));
+  // A Buf SDK off the main label fails wherever it is declared or locked.
+  const buf = (name, version) => {
+    if (String(name).startsWith(BUF_PREFIX) && offMainLabel(version))
       errors.add(
-        `${name}: internal package aliases are not supported; use the @photon-hq package name`
+        `${name}@${baseVersion(version)}: is generated from a commit that is not on the BSR main label; use the version generated from main`
       );
-    }
   };
-  const resolved = (name, value) => {
-    rejectAlias(name, value);
+  const catalogs = { default: workspace.catalog ?? {}, ...workspace.catalogs };
+  // The package and version a declaration pins, through its catalog and alias.
+  const declared = (key, value) =>
+    aliasTarget(
+      key,
+      typeof value === "string" && value.startsWith("catalog:")
+        ? catalogs[value.slice(8) || "default"]?.[key]
+        : value
+    );
+  const resolved = (key, value) => {
+    const [name, version] = aliasTarget(key, value);
+    buf(name, version);
     if (!internal(name)) return;
-    const version = baseVersion(value);
-    add(name, version);
+    add(name, baseVersion(version));
     if (
-      !lockfile.packages?.[`${name}@${version}`] ||
-      !lockfile.snapshots?.[`${name}@${value}`]
+      !lockfile.packages?.[`${name}@${baseVersion(version)}`] ||
+      !lockfile.snapshots?.[`${name}@${version}`]
     ) {
       errors.add(
-        `${name}@${value}: missing lockfile package or snapshot record`
+        `${name}@${version}: missing lockfile package or snapshot record`
       );
     }
   };
@@ -265,79 +281,86 @@ function inspectPnpmGraph({
     );
   }
   for (const catalog of Object.values(catalogs)) {
-    for (const [name, version] of Object.entries(catalog)) {
-      rejectAlias(name, version);
+    for (const [key, value] of Object.entries(catalog)) {
+      const [name, version] = aliasTarget(key, value);
+      buf(name, version);
       if (internal(name)) add(name, version);
     }
   }
   for (const [catalogName, catalog] of Object.entries(
     lockfile.catalogs ?? {}
   )) {
-    for (const [name, entry] of Object.entries(catalog)) {
-      rejectAlias(name, entry.version);
+    for (const [key, entry] of Object.entries(catalog)) {
+      // A lockfile catalog names an alias's target only in its specifier.
+      const [name] = aliasTarget(key, entry.specifier);
+      buf(name, entry.version);
       if (!internal(name)) continue;
       add(name, baseVersion(entry.version));
+      const pin = catalogs[catalogName]?.[key];
       if (
-        entry.specifier !== catalogs[catalogName]?.[name] ||
-        baseVersion(entry.version) !== catalogs[catalogName]?.[name]
+        entry.specifier !== pin ||
+        baseVersion(entry.version) !== aliasTarget(key, pin)[1]
       ) {
         errors.add(
-          `${name}: lockfile catalog ${catalogName} does not match the declared pin`
+          `${key}: lockfile catalog ${catalogName} does not match the declared pin`
         );
       }
     }
   }
   if (toolchain) {
-    for (const [name, value] of Object.entries(workspace.configDependencies ?? {})) {
-      rejectAlias(name, value);
+    for (const [key, value] of Object.entries(workspace.configDependencies ?? {})) {
+      const [name, version] = declared(key, value);
       if (!internal(name)) continue;
-      const version = pin(name, value);
-      const entry = lockfile.importers?.["."]?.configDependencies?.[name];
-      if (!entry || entry.specifier !== value || baseVersion(entry.version) !== version)
-        errors.add(`${name}: toolchain config dependency does not match its workspace declaration`);
+      add(name, version);
+      const entry = lockfile.importers?.["."]?.configDependencies?.[key];
+      if (!entry || entry.specifier !== value || baseVersion(aliasTarget(key, entry.version)[1]) !== version)
+        errors.add(`${key}: toolchain config dependency does not match its workspace declaration`);
     }
   }
   for (const [path, manifest] of Object.entries(manifests)) {
     for (const field of FIELDS) {
-      for (const [name, value] of Object.entries(manifest[field] ?? {})) {
-        rejectAlias(name, value);
+      for (const [key, value] of Object.entries(manifest[field] ?? {})) {
+        const [name, version] = declared(key, value);
+        buf(name, version);
         if (!internal(name)) continue;
         const importer = lockfile.importers?.[path];
         // pnpm installs workspace peer dependencies as dependencies/devDependencies.
         const entry =
           field === "peerDependencies"
-            ? (importer?.dependencies?.[name] ??
-              importer?.devDependencies?.[name] ??
-              importer?.optionalDependencies?.[name])
-            : importer?.[field]?.[name];
+            ? (importer?.dependencies?.[key] ??
+              importer?.devDependencies?.[key] ??
+              importer?.optionalDependencies?.[key])
+            : importer?.[field]?.[key];
         if (
           String(value).startsWith("workspace:") &&
           entry?.specifier === value &&
           localLink(name, entry.version, path)
         ) continue;
+        const [lockedName, locked] = aliasTarget(key, entry?.version);
         // A peer range is what consumers may install. This workspace builds
         // with the version it locked, which the importer audit below pins.
         if (field === "peerDependencies" && stableRange(value)) {
-          if (!entry || !semver.satisfies(baseVersion(entry.version), value))
+          if (!entry || lockedName !== name || !semver.satisfies(baseVersion(locked), value))
             errors.add(
-              `${path}: ${name} lockfile importer ${entry?.version ?? "missing"} does not satisfy the peer range ${value}`
+              `${path}: ${key} lockfile importer ${entry?.version ?? "missing"} does not satisfy the peer range ${value}`
             );
           continue;
         }
-        const version = pin(name, value);
+        add(name, version);
         if (
           !entry ||
-          baseVersion(entry.version) !== version ||
+          lockedName !== name ||
+          baseVersion(locked) !== version ||
           entry.specifier !== value
         ) {
           errors.add(
-            `${path}: ${name} lockfile importer does not match ${value} (${version})`
+            `${path}: ${key} lockfile importer does not match ${value} (${version})`
           );
         }
         if (String(value).startsWith("catalog:")) {
           const catalogName = value.slice(8) || "default";
-          if (!lockfile.catalogs?.[catalogName]?.[name])
-            errors.add(`${name}: missing lockfile catalog ${catalogName}`);
+          if (!lockfile.catalogs?.[catalogName]?.[key])
+            errors.add(`${key}: missing lockfile catalog ${catalogName}`);
         }
       }
     }
@@ -345,15 +368,18 @@ function inspectPnpmGraph({
   for (const [path, importer] of Object.entries(lockfile.importers ?? {})) {
     const fields = toolchain ? ["configDependencies", "packageManagerDependencies"] : FIELDS;
     for (const field of fields) {
-      for (const [name, entry] of Object.entries(importer[field] ?? {})) {
-        if (toolchain && internal(name)) pin(name, entry.specifier);
-        if (!localLink(name, entry.version, path)) resolved(name, entry.version);
+      for (const [key, entry] of Object.entries(importer[field] ?? {})) {
+        if (toolchain) {
+          const [name, version] = declared(key, entry.specifier);
+          if (internal(name)) add(name, version);
+        }
+        if (!localLink(key, entry.version, path)) resolved(key, entry.version);
         if (
-          !toolchain && internal(name) &&
-          !FIELDS.some((key) => manifests[path]?.[key]?.[name])
+          !toolchain && internal(aliasTarget(key, entry.version)[0]) &&
+          !FIELDS.some((field) => manifests[path]?.[field]?.[key])
         ) {
           errors.add(
-            `${path}: ${name} lockfile importer has no manifest declaration`
+            `${path}: ${key} lockfile importer has no manifest declaration`
           );
         }
       }
@@ -375,6 +401,8 @@ function inspectPnpmGraph({
   }
   for (const section of ["packages", "snapshots"]) {
     for (const [key, entry] of Object.entries(lockfile[section] ?? {})) {
+      for (const match of key.matchAll(/(@buf\/photon-hq_[^@()/\s]+)@([^()]+)/g))
+        buf(match[1], match[2]);
       // Include peer contexts, including internal peers of third-party packages.
       // A peer resolved to a workspace package is that source package, like a
       // workspace: dependency; lockfile links are relative to the root.
@@ -403,26 +431,30 @@ function inspectPnpmGraph({
 
 /**
  * Return a full report even when some pins or lookups fail. Each ecosystem the
- * source has is audited: its pnpm workspace, its Cargo workspace, or both.
+ * source has is audited: its pnpm workspace, its Cargo workspace, or both. A
+ * pull request check applies the version rules only: it makes no registry or
+ * release lookups, which the release check still makes, and a source with
+ * neither workspace has nothing to check.
  */
 export async function auditProductionDependencies(
   inputs,
   loadMetadata = fetchPackageMetadata,
-  loadRelease = fetchCrateRelease
+  loadRelease = fetchCrateRelease,
+  { pullRequest = false } = {}
 ) {
   const errors = [];
-  const report = { source: inputs.source };
+  const report = { source: inputs.source, pullRequest };
   if (inputs.workspace) {
-    const audit = await auditPackages(inputs, loadMetadata);
+    const audit = await auditPackages(inputs, pullRequest ? null : loadMetadata);
     report.packages = audit.packages;
     errors.push(...audit.errors);
   }
   if (inputs.cargo) {
-    const audit = await auditCrates(inputs.cargo, loadRelease);
+    const audit = await auditCrates(inputs.cargo, pullRequest ? null : loadRelease);
     report.crates = audit.crates;
     errors.push(...audit.errors);
   }
-  if (!inputs.workspace && !inputs.cargo)
+  if (!inputs.workspace && !inputs.cargo && !pullRequest)
     errors.push("No pnpm workspace or Cargo workspace to check");
   return { ...report, errors: errors.sort() };
 }
@@ -444,6 +476,12 @@ async function auditPackages(inputs, loadMetadata) {
       (a, b) =>
         a.name.localeCompare(b.name) || a.version.localeCompare(b.version)
     );
+  if (!loadMetadata) {
+    for (const row of packages)
+      if (row.production === null)
+        Object.assign(row, { production: true, reason: "Exact stable version" });
+    return { packages, errors };
+  }
   // Verify stable rows even when other packages are on staging, so the PR
   // table reports each package independently without ever selecting new pins.
   await Promise.all(
@@ -510,7 +548,13 @@ const verdict = (production) =>
       ? "❌ No"
       : "❓ Unknown";
 
-export function renderProductionReport({ source, packages, crates, errors }) {
+export function renderProductionReport({
+  source,
+  packages,
+  crates,
+  errors,
+  pullRequest = false,
+}) {
   // A source that could not be read has no inventory; say so in the npm table.
   const tables = [];
   if (packages || !crates)
@@ -523,7 +567,9 @@ export function renderProductionReport({ source, packages, crates, errors }) {
       ),
       "",
       ...(packages?.length ? [] : ["No package inventory is available.", ""]),
-      "Prod means the exact version is stable, published, and not deprecated. Includes direct and transitive `@photon-hq/*` dependencies. Unknown means registry status could not be verified.",
+      pullRequest
+        ? "Prod means the exact version is stable. Includes direct and transitive `@photon-hq/*` dependencies. The release check also verifies that each version is published and not deprecated."
+        : "Prod means the exact version is stable, published, and not deprecated. Includes direct and transitive `@photon-hq/*` dependencies. Unknown means registry status could not be verified.",
       ""
     );
   if (crates)
@@ -536,7 +582,9 @@ export function renderProductionReport({ source, packages, crates, errors }) {
       ),
       "",
       ...(crates.length ? [] : ["Cargo.lock resolves no internal crates.", ""]),
-      "Prod means Cargo.lock resolves the crate at an exact stable version from a `vX.Y.Z` release tag of its repository, and that tag is a published release at the resolved commit. Includes direct and transitive crates fetched from the owner's GitHub repositories. Unknown means the release could not be verified.",
+      pullRequest
+        ? "Prod means Cargo.lock resolves the crate at an exact stable version from a `vX.Y.Z` release tag of its repository. Includes direct and transitive crates fetched from the owner's GitHub repositories. The release check also verifies that the tag is a published release at the resolved commit."
+        : "Prod means Cargo.lock resolves the crate at an exact stable version from a `vX.Y.Z` release tag of its repository, and that tag is a published release at the resolved commit. Includes direct and transitive crates fetched from the owner's GitHub repositories. Unknown means the release could not be verified.",
       ""
     );
   return [
@@ -568,17 +616,30 @@ if (
 ) {
   try {
     const { values } = parseArgs({
-      options: { ref: { type: "string" }, "report-file": { type: "string" } },
+      options: {
+        ref: { type: "string" },
+        "report-file": { type: "string" },
+        "pull-request": { type: "boolean" },
+      },
     });
+    const pullRequest = values["pull-request"] === true;
     let report;
     try {
-      const inputs = await readProductionInputs(process.cwd(), values.ref);
-      report = await auditProductionDependencies(inputs);
+      const inputs = await readProductionInputs(process.cwd(), values.ref, {
+        pullRequest,
+      });
+      report = await auditProductionDependencies(
+        inputs,
+        fetchPackageMetadata,
+        fetchCrateRelease,
+        { pullRequest }
+      );
     } catch (error) {
       report = {
         source: values.ref || "working tree",
         packages: [],
         errors: [error.message],
+        pullRequest,
       };
     }
     const body = renderProductionReport(report);
