@@ -80,6 +80,17 @@ const planFor = (f, overrides = {}) => plan({
   base: f.B, branch: "main", pr: 7, checks: [runningCommit], ...overrides,
 });
 
+test("plan awaits an applies that has to read something, and tells it the repository", async (t) => {
+  const f = await fixture(t);
+  const asked = [];
+  const reading = (id, answer) => ({ id, title: id, mode: "hint", guidance: {}, evaluate: async () => ({}),
+    applies: async (repo) => { asked.push(repo.repository); return answer; } });
+  const context = await planFor(f, { checks: [runningCommit, reading("reads-yes", true), reading("reads-no", false)] });
+  assert.deepEqual(context.checks.map((entry) => entry.id), ["running-commit", "reads-yes"]);
+  assert.deepEqual(context.skipped.map((entry) => entry.id), ["reads-no"]);
+  assert.deepEqual(asked, [REPO, REPO]);
+});
+
 test("Argo's status confirms a deployment only when every listed digest belongs to it", () => {
   assert.equal(deployedDigestsMatch(`Deployed ecr/x@sha256:${digest(1)}`, [digest(1)]), true);
   assert.equal(deployedDigestsMatch(`Deployed ${digest(1).slice(0, 12)}, ${digest(2).slice(0, 12)}`, [digest(1)]), false);

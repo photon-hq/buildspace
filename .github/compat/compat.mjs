@@ -106,7 +106,8 @@ export async function plan({ api, git, repository, target, commit, head = commit
   const paths = (await git("ls-tree", "-r", "--name-only", "-z", commit)).split("\0").filter(Boolean);
   for (const check of checks) {
     const entry = { id: check.id, title: check.title, required: check.mode === "required" };
-    (check.applies({ apps: context.apps, config: context.config, paths, manifest: context.manifest }) ? context.checks : context.skipped).push(entry);
+    // `applies` may be async: one that reads application-manifest to decide.
+    (await check.applies({ repository, apps: context.apps, config: context.config, paths, manifest: context.manifest }) ? context.checks : context.skipped).push(entry);
   }
   for (const entry of context.checks) {
     const check = checks.find((candidate) => candidate.id === entry.id);
