@@ -40,8 +40,9 @@ runs:
         SOURCE_REF: ${{ inputs.source-ref }}
         PULL_REQUEST: ${{ inputs.pull-request }}
         COMMIT: ${{ github.sha }}
-        NODE_AUTH_TOKEN: ${{ inputs.github-token }}
-        CRATES_TOKEN: ${{ inputs.crates-token || inputs.github-token }}
+        # A pull request check reads no registry, so it gets no token.
+        NODE_AUTH_TOKEN: ${{ inputs.pull-request != 'true' && inputs.github-token || '' }}
+        CRATES_TOKEN: ${{ inputs.pull-request != 'true' && (inputs.crates-token || inputs.github-token) || '' }}
       run: |
         set -euo pipefail
         if [[ "$PULL_REQUEST" == true ]]; then

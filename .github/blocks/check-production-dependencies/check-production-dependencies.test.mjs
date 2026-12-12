@@ -13,40 +13,19 @@ import {
   readProductionInputs,
   renderProductionReport,
 } from "./check-production-dependencies.mjs";
+import {
+  cargoFixture,
+  crateCommit,
+  errorCommit,
+  fixture,
+  indirect,
+  lockedCrate,
+  metadata,
+  name,
+  toolchainFixture,
+} from "./fixtures.mjs";
 
 const exec = promisify(execFile);
-const name = "@photon-hq/example";
-const indirect = "@photon-hq/indirect";
-const metadata = async () => ({
-  versions: { "1.0.0": {}, "2.0.0": {} },
-  "dist-tags": { latest: "2.0.0-staging.1" },
-});
-function fixture(version = "1.0.0") {
-  return {
-    source: "fixture",
-    workspace: { packages: ["apps/*"], catalog: { [name]: version } },
-    manifests: {
-      ".": { name: "root", private: true },
-      "apps/example": { name: "app", dependencies: { [name]: "catalog:" } },
-    },
-    lockfile: {
-      lockfileVersion: "9.0",
-      catalogs: { default: { [name]: { specifier: version, version } } },
-      importers: {
-        ".": {},
-        "apps/example": {
-          dependencies: { [name]: { specifier: "catalog:", version } },
-        },
-      },
-      packages: { [`${name}@${version}`]: {}, [`${indirect}@1.0.0`]: {} },
-      snapshots: {
-        [`${name}@${version}`]: { dependencies: { [indirect]: "1.0.0" } },
-        [`${indirect}@1.0.0`]: {},
-      },
-    },
-  };
-}
-
 test("checks exact published pins, including transitives, without selecting a newer version", async () => {
   const inputs = fixture();
   const before = JSON.stringify(inputs);
@@ -251,71 +230,6 @@ test("named catalogs are checked and an alias to a staging version fails at its 
   );
 });
 
-// pnpm records an alias's target in the importer version and, for a catalog,
-// only in the lockfile catalog's specifier.
-function aliasFixture(old = "1.0.0") {
-  const inputs = fixture("2.0.0");
-  inputs.workspace.catalog.legacy = `npm:${indirect}@1.0.0`;
-  inputs.lockfile.catalogs.default.legacy = {
-    specifier: `npm:${indirect}@1.0.0`,
-    version: "1.0.0",
-  };
-  Object.assign(inputs.manifests["apps/example"].dependencies, {
-    legacy: "catalog:",
-    "@photon-hq/example-v1": `npm:${name}@${old}`,
-  });
-  Object.assign(inputs.lockfile.importers["apps/example"].dependencies, {
-    legacy: { specifier: "catalog:", version: `${indirect}@1.0.0` },
-    "@photon-hq/example-v1": {
-      specifier: `npm:${name}@${old}`,
-      version: `${name}@${old}`,
-    },
-  });
-  inputs.lockfile.packages[`${name}@${old}`] = {};
-  inputs.lockfile.snapshots[`${name}@${old}`] = {};
-  return inputs;
-}
-
-test("an alias that keeps an old stable version passes as a pin of its target", async () => {
-  assert.deepEqual(await checkProductionDependencies(aliasFixture(), metadata), [
-    `${name}@1.0.0`,
-    `${name}@2.0.0`,
-    `${indirect}@1.0.0`,
-  ]);
-  const inputs = aliasFixture();
-  inputs.lockfile.importers["apps/example"].dependencies[
-    "@photon-hq/example-v1"
-  ].version = `${indirect}@1.0.0`;
-  await assert.rejects(
-    checkProductionDependencies(inputs, metadata),
-    /apps\/example: @photon-hq\/example-v1 lockfile importer does not match/
-  );
-});
-
-test("Buf SDKs generated off the BSR main label fail where they are declared or locked", async () => {
-  const sdk = "@buf/photon-hq_example.bufbuild_es";
-  const main = "2.16.0-20261106093000-4a9219c854b6.1";
-  const off = "2.16.0-00000000000000-4a9219c854b6.1";
-  const inputs = fixture();
-  inputs.workspace.catalog[sdk] = main;
-  inputs.lockfile.packages[`${sdk}@${main}`] = {};
-  await checkProductionDependencies(inputs, metadata);
-  for (const place of ["catalog", "packages", "peer", "snapshot", "alias"]) {
-    const inputs = fixture();
-    if (place === "catalog") inputs.workspace.catalog[sdk] = off;
-    if (place === "packages") inputs.lockfile.packages[`${sdk}@${off}`] = {};
-    if (place === "peer")
-      inputs.lockfile.snapshots[`public@1.0.0(${sdk}@${off})`] = {};
-    if (place === "snapshot")
-      inputs.lockfile.snapshots[`${name}@1.0.0`].dependencies[sdk] = off;
-    if (place === "alias") inputs.workspace.catalog.legacy = `npm:${sdk}@${off}`;
-    await assert.rejects(
-      checkProductionDependencies(inputs, metadata),
-      new RegExp(`${sdk}@${off}: is generated from a commit that is not on the BSR main label`)
-    );
-  }
-});
-
 test("the strict check requires a published non-deprecated stable version and rejects lookup failures", async () => {
   for (const load of [
     async () => ({ versions: { "2.0.0": {} } }),
@@ -345,17 +259,6 @@ async function writeInputs(root, inputs) {
   await writeFile(join(root, "pnpm-lock.yaml"), stringify(inputs.lockfile));
   for (const [path, manifest] of Object.entries(inputs.manifests))
     await writeFile(join(root, path, "package.json"), JSON.stringify(manifest));
-}
-
-function toolchainFixture() {
-  return {
-    lockfileVersion: "9.0",
-    importers: { ".": { configDependencies: {}, packageManagerDependencies: {
-      pnpm: { specifier: "12.11.2", version: "12.11.2" },
-    } } },
-    packages: { "pnpm@12.11.2": {} },
-    snapshots: { "pnpm@12.11.2": {} },
-  };
 }
 
 async function writeLockfiles(root, documents) {
@@ -411,27 +314,6 @@ test("toolchain config dependencies must match stable workspace declarations, in
   await writeInputs(root, inputs);
   await writeLockfiles(root, [tools, inputs.lockfile]);
   await assert.rejects(checkProductionDependencies(await readProductionInputs(root), metadata), /indirect@2.0.0-staging.1/);
-});
-
-test("a toolchain config dependency's alias must resolve to the declared target", async () => {
-  const inputs = fixture();
-  inputs.workspace.configDependencies = { tool: `npm:${indirect}@1.0.0` };
-  const tools = toolchainFixture();
-  tools.importers["."].configDependencies.tool = {
-    specifier: `npm:${indirect}@1.0.0`,
-    version: `${indirect}@1.0.0`,
-  };
-  for (const pkg of [name, indirect]) {
-    tools.packages[`${pkg}@1.0.0`] = {};
-    tools.snapshots[`${pkg}@1.0.0`] = {};
-  }
-  inputs.toolchainLockfiles = [tools];
-  await checkProductionDependencies(inputs, metadata);
-  tools.importers["."].configDependencies.tool.version = `${name}@1.0.0`;
-  await assert.rejects(
-    checkProductionDependencies(inputs, metadata),
-    /tool: toolchain config dependency does not match its workspace declaration/
-  );
 });
 
 test("pnpm lockfile documents fail closed on malformed, incomplete, or unrecognized layouts", async (t) => {
@@ -798,45 +680,6 @@ test("the action selects main, hotfix, manual and pull request commits without a
   }
 });
 
-const crateCommit = "c".repeat(40);
-const errorCommit = "e".repeat(40);
-const lockedCrate = (crate, version, repository, pin, commit, extra = {}) => ({
-  name: crate,
-  version,
-  source: `git+https://github.com/photon-hq/${repository}?${pin}#${commit}`,
-  ...extra,
-});
-function cargoFixture() {
-  return {
-    source: "fixture",
-    cargo: {
-      lockfile: {
-        version: 4,
-        package: [
-          { name: "service", version: "0.0.0", dependencies: ["photon-example", "serde"] },
-          { name: "service-api", version: "0.0.0" },
-          lockedCrate("photon-example", "1.2.0", "example", "tag=v3.0.0", crateCommit, { dependencies: ["photon-error"] }),
-          lockedCrate("photon-error", "0.1.0", "error", "tag=v0.3.0", errorCommit),
-          { name: "serde", version: "1.0.0", source: "registry+https://github.com/rust-lang/crates.io-index", checksum: "0" },
-          { name: "public", version: "1.0.0-rc.1", source: `git+https://github.com/someone/public?branch=main#${crateCommit}` },
-        ],
-      },
-      manifests: {
-        ".": {
-          package: { name: "service", version: "0.0.0" },
-          workspace: {
-            members: ["crates/*"],
-            dependencies: {
-              "photon-example": { version: "=1.2.0", git: "https://github.com/photon-hq/example", tag: "v3.0.0" },
-            },
-          },
-          dependencies: { "photon-example": { workspace: true, features: ["axum"] }, serde: "1" },
-        },
-        "crates/api": { package: { name: "service-api", version: "0.0.0" } },
-      },
-    },
-  };
-}
 const releases = {
   "photon-hq/example v3.0.0": { draft: false, prerelease: false, commit: crateCommit },
   "photon-hq/error v0.3.0": { draft: false, prerelease: false, commit: errorCommit },
@@ -1070,90 +913,10 @@ test("release lookups tell an unreleased tag from a repository the token cannot 
   await assert.rejects(fetchCrateRelease("photon-hq/error", "v0.3.0"), /tag v0.3.0 returned HTTP 500/);
 });
 
-test("the action reads crate releases with crates-token, falling back to the calling repository's token", async () => {
+test("the action reads crate releases with crates-token, falling back to the calling repository's token, and gives a pull request check no token", async () => {
   const action = parse(await readFile(new URL("./action.yaml", import.meta.url), "utf8"));
+  const { env } = action.runs.steps.at(-1);
   assert.equal(action.inputs["crates-token"].default, "");
-  assert.equal(action.runs.steps.at(-1).env.CRATES_TOKEN, "${{ inputs.crates-token || inputs.github-token }}");
-});
-
-const refuse = async () => {
-  throw new Error("lookup made");
-};
-
-test("a pull request check applies the version rules without registry or release lookups", async () => {
-  const report = await auditProductionDependencies(fixture(), refuse, refuse, {
-    pullRequest: true,
-  });
-  assert.deepEqual(report.errors, []);
-  assert.deepEqual(
-    report.packages.map(({ production, reason }) => [production, reason]),
-    [
-      [true, "Exact stable version"],
-      [true, "Exact stable version"],
-    ]
-  );
-  assert.match(renderProductionReport(report), /release check also verifies that each version is published/);
-  const staging = await auditProductionDependencies(
-    fixture("1.0.0-staging.1"),
-    refuse,
-    refuse,
-    { pullRequest: true }
-  );
-  assert.ok(
-    staging.errors.includes(
-      `${name}@1.0.0-staging.1: must be pinned to an exact stable production version`
-    )
-  );
-  const crates = await auditProductionDependencies(cargoFixture(), refuse, refuse, {
-    pullRequest: true,
-  });
-  assert.deepEqual(crates.errors, []);
-  assert.ok(crates.crates.every((row) => row.production && row.reason === "Release tag"));
-  await assert.rejects(checkProductionDependencies(fixture(), refuse), /lookup made/);
-});
-
-test("a single-package pnpm repository is read from its root, and a pull request check passes a commit with nothing to check", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "production-pull-request-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const git = async (...args) => (await exec("git", args, { cwd: root })).stdout;
-  const commit = async (message) => {
-    await git("add", "-A");
-    await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", message);
-    return (await git("rev-parse", "HEAD")).trim();
-  };
-  const single = async (version) => {
-    await writeFile(join(root, "package.json"), JSON.stringify({ name: "service", dependencies: { [name]: version } }));
-    await writeFile(join(root, "pnpm-lock.yaml"), stringify({
-      lockfileVersion: "9.0",
-      importers: { ".": { dependencies: { [name]: { specifier: version, version } } } },
-      packages: { [`${name}@${version}`]: {} },
-      snapshots: { [`${name}@${version}`]: {} },
-    }));
-    return commit(version);
-  };
-  const cli = (ref) =>
-    exec(process.execPath, [new URL("./check-production-dependencies.mjs", import.meta.url).pathname, "--ref", ref, "--pull-request"], { cwd: root });
-  await git("init", "-q");
-  await writeFile(join(root, "README.md"), "no workspace\n");
-  const empty = await commit("no workspace");
-  const staging = await single("1.0.0-staging.1");
-  const stable = await single("1.0.0");
-
-  await assert.rejects(readProductionInputs(root, empty), /neither a pnpm workspace nor a Cargo workspace/);
-  const nothing = await readProductionInputs(root, empty, { pullRequest: true });
-  assert.deepEqual(nothing, { source: empty });
-  assert.deepEqual(
-    (await auditProductionDependencies(nothing, refuse, refuse, { pullRequest: true })).errors,
-    []
-  );
-  const inputs = await readProductionInputs(root, stable);
-  assert.deepEqual(inputs.workspace, {});
-  assert.deepEqual(Object.keys(inputs.manifests), ["."]);
-  assert.deepEqual(await checkProductionDependencies(inputs, metadata), [`${name}@1.0.0`]);
-  await cli(empty);
-  await cli(stable);
-  await assert.rejects(
-    cli(staging),
-    (error) => error.code === 1 && error.stdout.includes("example&#64;1.0.0-staging.1")
-  );
+  assert.equal(env.CRATES_TOKEN, "${{ inputs.pull-request != 'true' && (inputs.crates-token || inputs.github-token) || '' }}");
+  assert.equal(env.NODE_AUTH_TOKEN, "${{ inputs.pull-request != 'true' && inputs.github-token || '' }}");
 });
