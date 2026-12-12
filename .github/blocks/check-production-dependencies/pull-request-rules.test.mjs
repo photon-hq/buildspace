@@ -87,6 +87,21 @@ test("Buf SDKs generated off the BSR main label fail where they are declared or 
       new RegExp(`${sdk}@${off}: is generated from a commit that is not on the BSR main label`)
     );
   }
+  // A toolchain declaration is checked even when its lockfile locks main.
+  const tooling = fixture();
+  tooling.workspace.configDependencies = { tool: `npm:${sdk}@${off}` };
+  const tools = toolchainFixture();
+  tools.importers["."].configDependencies.tool = {
+    specifier: `npm:${sdk}@${off}`,
+    version: `${sdk}@${main}`,
+  };
+  tools.packages[`${sdk}@${main}`] = {};
+  tools.snapshots[`${sdk}@${main}`] = {};
+  tooling.toolchainLockfiles = [tools];
+  await assert.rejects(
+    checkProductionDependencies(tooling, metadata),
+    new RegExp(`${sdk}@${off}: is generated from a commit that is not on the BSR main label`)
+  );
 });
 
 test("a toolchain config dependency's alias must resolve to the declared target", async () => {

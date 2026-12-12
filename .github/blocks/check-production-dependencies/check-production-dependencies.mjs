@@ -311,6 +311,7 @@ function inspectPnpmGraph({
   if (toolchain) {
     for (const [key, value] of Object.entries(workspace.configDependencies ?? {})) {
       const [name, version] = declared(key, value);
+      buf(name, version);
       if (!internal(name)) continue;
       add(name, version);
       const entry = lockfile.importers?.["."]?.configDependencies?.[key];
@@ -373,6 +374,7 @@ function inspectPnpmGraph({
       for (const [key, entry] of Object.entries(importer[field] ?? {})) {
         if (toolchain) {
           const [name, version] = declared(key, entry.specifier);
+          buf(name, version);
           if (internal(name)) add(name, version);
         }
         if (!localLink(key, entry.version, path)) resolved(key, entry.version);
