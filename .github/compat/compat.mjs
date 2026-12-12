@@ -463,4 +463,9 @@ async function main([command, id]) {
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) await main(process.argv.slice(2));
+// Not a top-level await: produce.mjs and usage.mjs import this module back, and
+// an import of a module still awaiting its own top-level code waits forever.
+if (process.argv[1] === fileURLToPath(import.meta.url)) main(process.argv.slice(2)).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

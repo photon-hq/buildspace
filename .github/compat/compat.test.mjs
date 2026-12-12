@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { CHECKS } from "./checks/index.mjs";
@@ -427,4 +428,15 @@ test("end to end: plan, run the sample check, report, then a push that merges th
   assert.match(second.body, /### Compatibility checks: passed\n\nPassed: Running commit\./);
   assert.equal(store.comments.length, 1);
   assert.equal(store.comments[0].body, second.body);
+});
+
+test("the command line can run produce, which imports this module back", async () => {
+  const offline = "data:text/javascript,globalThis.fetch = async () => { throw new Error('offline'); };";
+  const entry = fileURLToPath(new URL("./compat.mjs", import.meta.url));
+  const env = { ...process.env, COMPAT_CACHE_BUCKET: "bucket", COMPAT_CACHE_WRITE_ACCESS_KEY_ID: "key" };
+  const error = await promisify(execFile)(process.execPath, ["--import", offline, entry, "produce"], { env })
+    .then(() => assert.fail("produce finished offline"), (error) => error);
+  // Node exits with 13 when a top-level await never settles.
+  assert.equal(error.code, 1);
+  assert.match(error.stderr, /offline/);
 });
