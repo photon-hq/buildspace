@@ -1100,8 +1100,8 @@ repositories through `ctx.readFile` and `ctx.listFiles`, running commits through
 repository's code run declares `prepare(ctx)`, which runs in Plan; a job of its
 own (as Config boot) acts on `ctx.prepared` and uploads its results as a
 `compat-collect-*` artifact, which the check reads from `ctx.collect`.
-`checks/call-allowlist.mjs` replays five real fixes from
-`fixtures/call-allowlist/` (staging as rendered, and the caller's usage list).
+`call-allowlist.test.mjs` rebuilds, with made-up names, the incidents the call
+allowlist check was built for: a call its callee's policy did not allow yet.
 
 #### Release preflight
 

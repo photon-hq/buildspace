@@ -491,51 +491,104 @@ test("wrapper sources: repository names from package.json URLs, and where a vers
   }
 });
 
-// Replays of fixes application-manifest needed after a service shipped a call
-// its policy did not allow: the check fails before each fix and passes after,
-// and reverting the fix fails as breaking a running commit. The fixtures hold
-// staging as kustomize rendered it (the caller's and callees' apps) and the
-// caller's usage list at the commit that shipped the call.
-const REPLAYS = {
-  "6622-auth-organizations": "photon-hq/auth@786c0a8",
-  "7233-voice-aerial": "photon-hq/voice-service@ac5ede7",
-  "7047-imessage-aerial": "photon-hq/imessage-service@57ebedb",
-  "7048-imessage-aerial": "photon-hq/imessage-service@57ebedb",
-  "9215-imessage-platforms": "photon-hq/imessage-service@b5f4d23",
-};
-const replay = async (name) => {
-  const { gunzipSync } = await import("node:zlib");
-  const { readFileSync } = await import("node:fs");
-  return JSON.parse(gunzipSync(readFileSync(new URL(`./fixtures/call-allowlist/${name}.json.gz`, import.meta.url))));
+// The incidents this check was built for, rebuilt with made-up names: a service
+// shipped a call its callee's AuthorizationPolicy did not allow yet. Each fails
+// before application-manifest's fix and passes after, and reverting the fix
+// fails as breaking a commit that still runs.
+const STORE = "/example.store.v1.StoreService";
+const STORE_URL = "http://store-shop-rpc.store.svc.cluster.local:4010";
+
+/** The store app behind a waypoint, with one Service for shop and its allowed paths by shop's service account. */
+const storeApp = (allowed) => parseObjects(`
+kind: Namespace
+metadata: { name: store, labels: { istio.io/dataplane-mode: ambient } }
+---
+kind: Service
+metadata: { name: store-shop-rpc, namespace: store, labels: { istio.io/use-waypoint: waypoint } }
+spec: { selector: { app: store, role: direct }, ports: [{ name: grpc, port: 4010, targetPort: grpc }] }
+---
+kind: Deployment
+metadata: { name: store-api, namespace: store }
+spec: { template: { metadata: { labels: { app: store, role: direct } }, spec: { serviceAccountName: store-api, containers: [{ name: api, image: store, ports: [{ name: grpc, containerPort: 4010 }] }] } } }
+---
+kind: AuthorizationPolicy
+metadata: { name: store-default-deny, namespace: store }
+spec: {}
+---
+kind: AuthorizationPolicy
+metadata: { name: store-api-direct-allow, namespace: store }
+spec:
+  selector: { matchLabels: { app: store, role: direct } }
+  rules: [{ from: [{ source: { principals: [cluster.local/ns/store/sa/waypoint] } }], to: [{ operation: { ports: ["4010"] } }] }]
+---
+kind: AuthorizationPolicy
+metadata: { name: store-shop-rpc-allow, namespace: store }
+spec:
+  action: ALLOW
+  targetRefs: [{ group: "", kind: Service, name: store-shop-rpc }]
+  rules: ${JSON.stringify(Object.entries(allowed).map(([account, paths]) => ({
+    from: [{ source: { principals: [`cluster.local/ns/shop/sa/${account}`] } }],
+    to: [{ operation: { methods: ["POST"], ports: ["4010"], paths: paths.map((rpc) => `${STORE}/${rpc}`) } }],
+  })))}
+`);
+
+/** The shop app: each workload calls store through STORE_URL. */
+const shopApp = (list) => parseObjects(list.map(({ kind = "Deployment", name, account = name }) => `
+kind: ${kind}
+metadata: { name: ${name}, namespace: shop }
+spec: { template: { metadata: { labels: { app: shop } }, spec: { serviceAccountName: ${account}, containers: [{ name: s, image: shop, env: [{ name: STORE_URL, value: "${STORE_URL}" }] }] } } }
+`).join("---\n"));
+
+const INCIDENTS = {
+  // A Restate service calls a new RPC; a published package of the same repository calls another, which no workload runs.
+  "a Restate caller": {
+    workloads: [{ kind: "RestateDeployment", name: "shop" }],
+    appConfig: { workloads: { shop: { role: "service" } }, roles: { plugin: { paths: ["packages/plugin/**"] } } },
+    calls: [["ListItems", "apps/service/src/store.ts"], ["DeleteItem", "packages/plugin/src/store.ts"]],
+    before: { shop: ["GetItem"] },
+    after: { shop: ["GetItem", "ListItems"] },
+  },
+  // Two workloads run as different service accounts; only the one whose code makes the call needs it allowed.
+  "workloads with their own service accounts": {
+    workloads: [{ name: "shop-api" }, { kind: "RestateDeployment", name: "shop-worker" }],
+    appConfig: { workloads: { "shop-api": { role: "api" }, "shop-worker": { role: "worker" } }, roles: { api: { paths: ["apps/api/**"] }, worker: { paths: ["apps/worker/**"] } } },
+    calls: [["GetItem", "apps/api/src/store.ts"], ["ListItems", "apps/worker/src/store.ts"]],
+    before: { "shop-api": ["GetItem"], "shop-worker": ["GetItem"] },
+    after: { "shop-api": ["GetItem"], "shop-worker": ["GetItem", "ListItems"] },
+  },
 };
 
-for (const [name, caller] of Object.entries(REPLAYS)) {
-  test(`replay ${name}: ${caller}'s call fails before the fix and passes after`, async () => {
-    const fixture = await replay(name);
+for (const [name, incident] of Object.entries(INCIDENTS)) {
+  test(`incident, ${name}: the call fails before the fix and passes after`, async () => {
+    const rpc = `${STORE}/ListItems`;
+    const shop = shopApp(incident.workloads);
+    const manifests = { before: { shop, store: storeApp(incident.before) }, after: { shop, store: storeApp(incident.after) } };
+    const calls = usage(incident.calls.map(([method, file]) => [`${STORE}/${method}`, file]),
+      [{ service: "example.store.v1.StoreService", origin: { env: "STORE_URL" }, sites: [{ file: "apps/store-client.ts", line: 3 }] }]);
+    const deployments = { staging: { shop: { repository: "example-org/shop" } } };
     const forward = async (label) => (await callAllowlist({
-      loadUsage: () => fixture.usage, checkout: async () => label,
-      render: async (dir) => rendered(fixture.manifests[dir]),
-    }).evaluate(fakeCtx({ apps: [fixture.caller], deployments: { staging: { [fixture.caller]: { repository: caller.split("@")[0] } } }, config: { apps: { [fixture.caller]: fixture.appConfig }, exemptions: [] } }))).findings;
+      loadUsage: () => calls, checkout: async () => label,
+      render: async (dir) => rendered(manifests[dir]),
+    }).evaluate(fakeCtx({ apps: ["shop"], deployments, config: { apps: { shop: incident.appConfig }, exemptions: [] } }))).findings;
     const before = await forward("before");
     const after = await forward("after");
-    assert.ok(before.some((finding) => finding.kind === "not-allowed" && finding.rpc === fixture.rpc), JSON.stringify(before.map((f) => f.rpc)));
-    assert.deepEqual(after.filter((finding) => finding.rpc === fixture.rpc), []);
-    // Every other finding was there before the fix too: the fix only removed.
-    assert.deepEqual(after.filter((finding) => !before.some((old) => old.key === finding.key)), []);
+    // Only the workloads that run the calling code are reported, and never for the package's call.
+    const running = incident.workloads.filter(({ name: workload }) => incident.appConfig.workloads[workload].role !== "api").map(({ name: workload }) => `cluster.local/ns/shop/sa/${workload}`);
+    assert.deepEqual(before.map((finding) => [finding.kind, finding.rpc, finding.principal]), running.map((principal) => ["not-allowed", rpc, principal]));
+    assert.deepEqual(after, []);
 
-    // Reverting the fix, while the caller still runs that commit.
+    // Reverting the fix, while shop still runs that commit.
     const sha = "a".repeat(40);
     const result = await callAllowlist({
       checkout: async (ctx, ref) => ref,
-      render: async (dir, environment) => environment === "staging" ? rendered(fixture.manifests[dir]) : new Map(),
-      usageOf: async () => fixture.usage,
+      render: async (dir, environment) => environment === "staging" ? rendered(manifests[dir]) : new Map(),
+      usageOf: async () => calls,
     }).evaluate(fakeCtx({
-      repository: "photon-hq/application-manifest", apps: [], manifest: { base: "after", head: "before" },
-      deployments: { staging: { [fixture.caller]: { repository: caller.split("@")[0] } } },
+      repository: "photon-hq/application-manifest", apps: [], manifest: { base: "after", head: "before" }, deployments,
       runningCommits: async () => ({ commits: [sha], confirmation: "confirmed" }),
-      readFile: async () => JSON.stringify({ apps: { [fixture.caller]: fixture.appConfig } }),
-      git: async () => "clusters/photon-staging/x/authorization-policy.yaml\n",
+      readFile: async () => JSON.stringify({ apps: { shop: incident.appConfig } }),
+      git: async () => "clusters/staging/store/authorization-policy.yaml\n",
     }));
-    assert.deepEqual(result.findings.filter((finding) => finding.rpc === fixture.rpc).map((finding) => [finding.kind, finding.sha]), [["still-called", sha]]);
+    assert.deepEqual(result.findings.map((finding) => [finding.kind, finding.rpc, finding.sha]), running.map(() => ["still-called", rpc, sha]));
   });
 }
