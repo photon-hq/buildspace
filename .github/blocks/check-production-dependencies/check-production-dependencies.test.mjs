@@ -13,40 +13,19 @@ import {
   readProductionInputs,
   renderProductionReport,
 } from "./check-production-dependencies.mjs";
+import {
+  cargoFixture,
+  crateCommit,
+  errorCommit,
+  fixture,
+  indirect,
+  lockedCrate,
+  metadata,
+  name,
+  toolchainFixture,
+} from "./fixtures.mjs";
 
 const exec = promisify(execFile);
-const name = "@photon-hq/example";
-const indirect = "@photon-hq/indirect";
-const metadata = async () => ({
-  versions: { "1.0.0": {}, "2.0.0": {} },
-  "dist-tags": { latest: "2.0.0-staging.1" },
-});
-function fixture(version = "1.0.0") {
-  return {
-    source: "fixture",
-    workspace: { packages: ["apps/*"], catalog: { [name]: version } },
-    manifests: {
-      ".": { name: "root", private: true },
-      "apps/example": { name: "app", dependencies: { [name]: "catalog:" } },
-    },
-    lockfile: {
-      lockfileVersion: "9.0",
-      catalogs: { default: { [name]: { specifier: version, version } } },
-      importers: {
-        ".": {},
-        "apps/example": {
-          dependencies: { [name]: { specifier: "catalog:", version } },
-        },
-      },
-      packages: { [`${name}@${version}`]: {}, [`${indirect}@1.0.0`]: {} },
-      snapshots: {
-        [`${name}@${version}`]: { dependencies: { [indirect]: "1.0.0" } },
-        [`${indirect}@1.0.0`]: {},
-      },
-    },
-  };
-}
-
 test("checks exact published pins, including transitives, without selecting a newer version", async () => {
   const inputs = fixture();
   const before = JSON.stringify(inputs);
@@ -233,7 +212,7 @@ test("rejects stale catalogs/importers and missing lockfile records", async () =
   }
 });
 
-test("named catalogs are checked and internal package aliases fail closed", async () => {
+test("named catalogs are checked and an alias to a staging version fails at its target", async () => {
   const inputs = fixture();
   inputs.workspace.catalogs = { stable: inputs.workspace.catalog };
   inputs.workspace.catalog = {};
@@ -247,7 +226,7 @@ test("named catalogs are checked and internal package aliases fail closed", asyn
     `npm:${name}@1.0.0-staging.1`;
   await assert.rejects(
     checkProductionDependencies(inputs, metadata),
-    /internal package aliases/
+    /example@1.0.0-staging.1: must be pinned to an exact stable production version/
   );
 });
 
@@ -280,17 +259,6 @@ async function writeInputs(root, inputs) {
   await writeFile(join(root, "pnpm-lock.yaml"), stringify(inputs.lockfile));
   for (const [path, manifest] of Object.entries(inputs.manifests))
     await writeFile(join(root, path, "package.json"), JSON.stringify(manifest));
-}
-
-function toolchainFixture() {
-  return {
-    lockfileVersion: "9.0",
-    importers: { ".": { configDependencies: {}, packageManagerDependencies: {
-      pnpm: { specifier: "12.11.2", version: "12.11.2" },
-    } } },
-    packages: { "pnpm@12.11.2": {} },
-    snapshots: { "pnpm@12.11.2": {} },
-  };
 }
 
 async function writeLockfiles(root, documents) {
@@ -543,7 +511,7 @@ test("CLI writes a report on input failure and still exits nonzero", async (t) =
   assert.match(body, /No package inventory is available/);
 });
 
-test("internal aliases are included in the inventory even when the lockfile is incomplete", async () => {
+test("an alias's target is included in the inventory even when the lockfile is incomplete", async () => {
   const inputs = fixture();
   inputs.manifests["apps/example"].dependencies.alias =
     "npm:@photon-hq/hidden@1.0.0-staging.1";
@@ -557,7 +525,9 @@ test("internal aliases are included in the inventory even when the lockfile is i
     )
   );
   assert.ok(
-    report.errors.some((error) => error.includes("aliases are not supported"))
+    report.errors.includes(
+      "@photon-hq/hidden@1.0.0-staging.1: must be pinned to an exact stable production version"
+    )
   );
 });
 
@@ -690,7 +660,7 @@ test("workspace links must resolve to the declared package inside the reviewed w
   }
 });
 
-test("the action selects main, hotfix and manual commits without accepting malformed tags", async (t) => {
+test("the action selects main, hotfix, manual and pull request commits without accepting malformed tags", async (t) => {
   const action = parse(await readFile(new URL("./action.yaml", import.meta.url), "utf8"));
   const step = action.runs.steps.at(-1);
   const root = await mkdtemp(join(tmpdir(), "production-action-"));
@@ -698,54 +668,18 @@ test("the action selects main, hotfix and manual commits without accepting malfo
   // Stub the CLI so the real action shell can be exercised without registry calls.
   await writeFile(join(root, "check-production-dependencies.mjs"), "console.log(process.argv.slice(2).join(' '));\n");
   const sha = "a".repeat(40), baseline = "b".repeat(40);
+  const run = (tag, ref, pullRequest = "false") =>
+    exec("bash", ["-c", step.run], { env: { ...process.env, IMAGE_TAG: tag, SOURCE_REF: ref, PULL_REQUEST: pullRequest, COMMIT: sha, CHECKER_PATH: root } });
   for (const [tag, ref, expected] of [[`main-${sha}`, "", sha], [`hotfix-${baseline}-${sha}`, "", sha], ["", "main", "main"]]) {
-    const { stdout } = await exec("bash", ["-c", step.run], { env: { ...process.env, IMAGE_TAG: tag, SOURCE_REF: ref, CHECKER_PATH: root } });
+    const { stdout } = await run(tag, ref);
     assert.equal(stdout.trim(), `--ref ${expected}`);
   }
-  for (const [tag, ref] of [["", ""], ["latest", ""], ["main-abcd", ""], [`main-${sha}`, "main"], [`hotfix-bad-${sha}`, ""]]) {
-    await assert.rejects(exec("bash", ["-c", step.run], { env: { ...process.env, IMAGE_TAG: tag, SOURCE_REF: ref, CHECKER_PATH: root } }));
+  assert.equal((await run("", "", "true")).stdout.trim(), `--ref ${sha} --pull-request`);
+  for (const [tag, ref, pullRequest] of [["", ""], ["latest", ""], ["main-abcd", ""], [`main-${sha}`, "main"], [`hotfix-bad-${sha}`, ""], [`main-${sha}`, "", "true"], ["", "main", "true"]]) {
+    await assert.rejects(run(tag, ref, pullRequest));
   }
 });
 
-const crateCommit = "c".repeat(40);
-const errorCommit = "e".repeat(40);
-const lockedCrate = (crate, version, repository, pin, commit, extra = {}) => ({
-  name: crate,
-  version,
-  source: `git+https://github.com/photon-hq/${repository}?${pin}#${commit}`,
-  ...extra,
-});
-function cargoFixture() {
-  return {
-    source: "fixture",
-    cargo: {
-      lockfile: {
-        version: 4,
-        package: [
-          { name: "service", version: "0.0.0", dependencies: ["photon-example", "serde"] },
-          { name: "service-api", version: "0.0.0" },
-          lockedCrate("photon-example", "1.2.0", "example", "tag=v3.0.0", crateCommit, { dependencies: ["photon-error"] }),
-          lockedCrate("photon-error", "0.1.0", "error", "tag=v0.3.0", errorCommit),
-          { name: "serde", version: "1.0.0", source: "registry+https://github.com/rust-lang/crates.io-index", checksum: "0" },
-          { name: "public", version: "1.0.0-rc.1", source: `git+https://github.com/someone/public?branch=main#${crateCommit}` },
-        ],
-      },
-      manifests: {
-        ".": {
-          package: { name: "service", version: "0.0.0" },
-          workspace: {
-            members: ["crates/*"],
-            dependencies: {
-              "photon-example": { version: "=1.2.0", git: "https://github.com/photon-hq/example", tag: "v3.0.0" },
-            },
-          },
-          dependencies: { "photon-example": { workspace: true, features: ["axum"] }, serde: "1" },
-        },
-        "crates/api": { package: { name: "service-api", version: "0.0.0" } },
-      },
-    },
-  };
-}
 const releases = {
   "photon-hq/example v3.0.0": { draft: false, prerelease: false, commit: crateCommit },
   "photon-hq/error v0.3.0": { draft: false, prerelease: false, commit: errorCommit },
@@ -979,8 +913,10 @@ test("release lookups tell an unreleased tag from a repository the token cannot 
   await assert.rejects(fetchCrateRelease("photon-hq/error", "v0.3.0"), /tag v0.3.0 returned HTTP 500/);
 });
 
-test("the action reads crate releases with crates-token, falling back to the calling repository's token", async () => {
+test("the action reads crate releases with crates-token, falling back to the calling repository's token, and gives a pull request check no token", async () => {
   const action = parse(await readFile(new URL("./action.yaml", import.meta.url), "utf8"));
+  const { env } = action.runs.steps.at(-1);
   assert.equal(action.inputs["crates-token"].default, "");
-  assert.equal(action.runs.steps.at(-1).env.CRATES_TOKEN, "${{ inputs.crates-token || inputs.github-token }}");
+  assert.equal(env.CRATES_TOKEN, "${{ inputs.pull-request != 'true' && (inputs.crates-token || inputs.github-token) || '' }}");
+  assert.equal(env.NODE_AUTH_TOKEN, "${{ inputs.pull-request != 'true' && inputs.github-token || '' }}");
 });

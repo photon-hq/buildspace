@@ -1136,11 +1136,14 @@ Local tests: `node --test .github/compat/*.test.mjs .github/compat/config-check/
 
 **Action:** `.github/blocks/check-production-dependencies`
 
-- Shared by Kargo source-repository preflights and manual checks.
-- Pass `image-tag` (`main-<sha>` or `hotfix-<baseline>-<sha>`) or `source-ref`.
+- Shared by Kargo source-repository preflights, manual checks and pull requests.
+- Pass `image-tag` (`main-<sha>` or `hotfix-<baseline>-<sha>`), `source-ref`, or
+  `pull-request: true`.
 - Audits what that commit has at its root: a pnpm workspace
-  (`pnpm-workspace.yaml`), a Cargo workspace (`Cargo.toml` with its committed
-  `Cargo.lock`), or both. A commit with neither fails.
+  (`pnpm-workspace.yaml`, or a single package's root `pnpm-lock.yaml`), a Cargo
+  workspace (`Cargo.toml` with its committed `Cargo.lock`), or both. A commit
+  with neither fails a release check and passes a pull request check, so a
+  repository that installs with npm, yarn or bun passes it unaudited.
 - Reads the manifests and lockfiles from Git; never changes pins, installs
   service dependencies, or runs Cargo. Only the checker's locked public
   dependencies are installed, with lifecycle scripts disabled.
@@ -1157,6 +1160,13 @@ Local tests: `node --test .github/compat/*.test.mjs .github/compat/config-check/
   peer that pnpm resolved to a workspace package, which the lockfile names by
   an encoded path such as `packages+kit`: it counts as local only when the
   lockfile also links that package to its own directory inside the workspace.
+  An npm alias such as `npm:@photon-hq/example@1.0.0` is audited as a pin of
+  its target, so an alias that keeps an old stable version passes.
+- **Buf SDKs:** a `@buf/photon-hq_*` version generated from a commit that is
+  not on the BSR `main` label has the timestamp `00000000000000`, such as
+  `2.16.0-00000000000000-0123456789ab.1` (see Buf's
+  [version syntax](https://buf.build/docs/bsr/generated-sdks/npm/)). It fails
+  wherever it is declared or locked.
 - **Cargo:** internal crates are the ones fetched from the owner's GitHub
   repositories, and their release is a `vX.Y.Z` tag (see
   [Package Stage and Promote](#package-stage-and-promote)). Every such crate in
@@ -1178,6 +1188,11 @@ Local tests: `node --test .github/compat/*.test.mjs .github/compat/config-check/
 - Reports the package/version/results tables in the Actions summary and fails on
   blockers or unknown registry or release results. Kargo runs it once in
   production-ready.
+- **Pull requests:** `pull-request: true` checks the commit that started the
+  workflow (`github.sha`: a pull request's merge commit or a merge queue
+  commit) with the version rules only. It makes no registry or release
+  lookups, so it needs only `contents: read`; the release check still verifies
+  publication. An org ruleset can require it on every repository.
 
 ```yaml
 steps:
@@ -1206,6 +1221,24 @@ steps:
       image-tag: ${{ inputs.image-tag }}
       github-token: ${{ github.token }}
       crates-token: ${{ steps.crates.outputs.token }}
+```
+
+A pull request check:
+
+```yaml
+on:
+  pull_request:
+  merge_group:
+permissions:
+  contents: read
+jobs:
+  production-dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: photon-hq/buildspace/.github/blocks/check-production-dependencies@<reviewed-commit-sha>
+        with:
+          pull-request: true
+          github-token: ${{ github.token }}
 ```
 
 Pin the action to a reviewed commit. For manual checks, replace `image-tag` with

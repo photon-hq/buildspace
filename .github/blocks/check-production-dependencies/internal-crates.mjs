@@ -212,7 +212,10 @@ export async function fetchCrateRelease(repository, tag) {
   return { draft, prerelease, commit: (await commit.text()).trim() };
 }
 
-/** Return a full report even when some pins or release lookups fail. */
+/**
+ * Return a full report even when some pins or release lookups fail. Without a
+ * loader, as in a pull request check, a release tag pin passes unverified.
+ */
 export async function auditCrates(cargo, loadRelease = fetchCrateRelease) {
   const inspected = inspectCrates(cargo);
   const errors = new Set(inspected.errors);
@@ -222,6 +225,10 @@ export async function auditCrates(cargo, loadRelease = fetchCrateRelease) {
     inspected.crates
       .filter((row) => row.production === null)
       .map(async (row) => {
+        if (!loadRelease) {
+          Object.assign(row, { production: true, reason: "Release tag" });
+          return;
+        }
         const key = `${row.repository} ${row.tag}`;
         if (!releases.has(key))
           releases.set(key, loadRelease(row.repository, row.tag));
