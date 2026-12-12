@@ -78,7 +78,7 @@
         "additionalProperties": false,
         "required": ["check", "reason"],
         "properties": {
-          "check": { "enum": ["running-commit", "config", "call-allowlist", "provider-readiness"] },
+          "check": { "enum": ["running-commit", "config", "call-allowlist", "provider-readiness", "proto-compat"] },
           "key": { "type": "string" },
           "location": { "type": "string", "description": "A path glob" },
           "app": { "type": "string" },
