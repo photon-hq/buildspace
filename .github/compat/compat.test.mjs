@@ -164,7 +164,7 @@ test("until a deployment is confirmed, every commit declared since the last conf
 
 test("the config is optional, and a wrong field is named", () => {
   const known = { apps: ["svc"], checks: ["running-commit"] };
-  assert.deepEqual(parseConfig("", known), { version: 1, apps: {}, wrappers: [], fakes: {}, exemptions: [] });
+  assert.deepEqual(parseConfig("", known), { version: 1, apps: {}, wrappers: [], fakes: {}, exemptions: [], unanalyzed: [] });
   const config = parseConfig(`
 version: 1
 apps:
@@ -177,6 +177,7 @@ exemptions:
 `, known);
   assert.equal(config.apps.svc.workloads["svc-worker"].role, "worker");
   assert.equal(config.exemptions[0].expires, "2027-01-31");
+  assert.deepEqual(parseConfig("version: 1\nunanalyzed: [example-org/go-service]", known).unanalyzed, ["example-org/go-service"]);
   for (const [text, message] of [
     ["version: 2", /version must be 1/],
     ["version: 1\napps: { ghost: {} }", /apps\.ghost is not an app this repository deploys \(svc\)/],
@@ -185,6 +186,7 @@ exemptions:
     ["version: 1\nexemptions: [{ check: running-commit, reason: x, expires: soon }]", /expires must be a date/],
     ["version: 1\napps: { svc: { roles: { worker: { paths: src } } } }", /roles\.worker\.paths must be a list/],
     ["version: 1\nextra: true", /extra is not a known field/],
+    ["version: 1\nunanalyzed: [go-service]", /unanalyzed must be a list of owner\/name repositories/],
     ["version: 1\napps: { svc: { workloads: [] } }", /apps\.svc\.workloads must be a mapping/],
     ["version: 1\napps: { svc: { workloads: { svc-api: { role: api, port: 1 } } } }", /workloads\.svc-api must be a mapping with an optional role/],
     ["version: 1\nexemptions: [{ check: running-commit, reason: x, expires: 2027-02-31 }]", /expires must be a date/],
@@ -255,6 +257,27 @@ test("an exemption the base did not have is marked as added by this change", asy
   const head = await write(["old", "new"]);
   const context = await planFor(f, { commit: head, base });
   assert.deepEqual(context.config.exemptions.map((entry) => [entry.reason, Boolean(entry.added)]), [["old", false], ["new", true]]);
+});
+
+test("an unanalyzed repository the base did not list is named in the comment", async (t) => {
+  const f = await fixture(t);
+  await mkdir(join(f.dir, ".github"), { recursive: true });
+  const write = async (names) => {
+    await writeFile(join(f.dir, ".github/compat.yaml"), `version: 1\nunanalyzed: [${names.join(", ")}]\n`);
+    await f.git("add", ".github/compat.yaml");
+    await f.git("commit", "-qm", "config");
+    return (await f.git("rev-parse", "HEAD")).trim();
+  };
+  const base = await write(["example-org/old"]);
+  const head = await write(["example-org/old", "example-org/new"]);
+  const context = await planFor(f, { commit: head, base });
+  assert.deepEqual(context.config.unanalyzedAdded, ["example-org/new"]);
+  const record = collect(context, [], { target: "staging" });
+  assert.deepEqual(record.unanalyzedAdded, ["example-org/new"]);
+  assert.match(renderComment(record), /Listed as unanalyzed in this change[\s\S]*- `example-org\/new`/);
+  assert.doesNotMatch(renderComment(record), /example-org\/old/);
+  // Without a base (a promotion) nothing is new.
+  assert.equal((await planFor(f, { commit: head, base: undefined })).config.unanalyzedAdded, undefined);
 });
 
 test("the sample check finds a running commit the change does not contain", async (t) => {

@@ -1009,7 +1009,12 @@ application-manifest's main can assume), so the usage list of every running
 commit is already there; run it by hand to backfill. A run stops after an hour
 (the Compat App token's life), and the next run goes on. An analysis that could
 not read a wrapper is never stored. Without the variables a check computes what
-it needs, and **Produce** fails. The bucket and roles are in infra-tf
+it needs, and **Produce** fails. The Compat App must be installed on every
+deployed service's repository, except those application-manifest's
+`.github/compat.yaml` lists under `unanalyzed`: code the analysis cannot read
+(not TypeScript). Compat never fetches them, so what they call stays undecided,
+and the comment lists the ones a pull request adds. The field is read only from
+application-manifest. The bucket and roles are in infra-tf
 (`aws/photon-production-usw2/compat-cache.tf`).
 
 #### Per-repository config
@@ -1041,6 +1046,7 @@ exemptions:
     key: production/example@<sha>  # optional; so are location (a glob) and app
     reason: Rolled back by hand; the hotfix is being reverted
     expires: 2027-01-31            # optional
+unanalyzed: [example-org/go-service] # read only from application-manifest: services compat never fetches
 ```
 
 An exemption waives a failure, never a result the check could not decide. It is

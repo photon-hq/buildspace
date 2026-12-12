@@ -267,6 +267,11 @@ async function prepareReverse(ctx, render) {
         plan.problems.push({ kind: "revision-unknown", app, environment, workload: workload.name, location });
       const touched = all.filter(({ workload }) => !retained(workload));
       if (!touched.length) continue;
+      // Compat does not read a repository application-manifest lists as unanalyzed.
+      if (ctx.config.unanalyzed?.includes(deployment.repository)) {
+        plan.problems.push({ kind: "repository-unanalyzed", app, environment, location, repository: deployment.repository });
+        continue;
+      }
       const running = await ctx.runningCommits(environment, app);
       if (running.previousUnknown) plan.problems.push({ kind: "history-unavailable", app, environment, location, sha: running.commits[0] });
       for (const sha of running.commits) {
@@ -473,6 +478,10 @@ export default {
     "revision-unknown": (finding) => ({
       problem: `The change touches \`${finding.workload}\`, a retained Restate revision whose commit the manifest does not name, so it was not started`,
       action: "Check by hand that the revision starts without what this change removes",
+    }),
+    "repository-unanalyzed": (finding) => ({
+      problem: `The change touches ${finding.app}, whose repository \`${finding.repository}\` is listed as unanalyzed, so it was not started`,
+      action: "Check by hand that the app still starts with this change",
     }),
     "too-many": (finding) => ({
       problem: `The change needs ${finding.count} boots; only the first ${MAX_BOOTS} ran`,

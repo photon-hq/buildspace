@@ -94,14 +94,16 @@ export async function plan({ api, git, repository, target, commit, head = commit
     context.problems.push({ kind: "config-invalid", message: error.message });
     return context;
   }
-  // An exemption the base did not have is new in this change, and the comment says so.
-  let before = new Set();
+  // An exemption or unanalyzed repository the base did not have is new in this change, and the comment says so.
+  let baseConfig;
   try {
-    before = new Set(parseConfig(await configAt(base), { apps: [...own], checks: ids }).exemptions.map(exemptionId));
+    baseConfig = parseConfig(await configAt(base), { apps: [...own], checks: ids });
   } catch {
-    // The base's config was invalid: every exemption is new.
+    // The base's config was invalid: every entry is new.
   }
+  const before = new Set((baseConfig?.exemptions ?? []).map(exemptionId));
   for (const exemption of context.config.exemptions) if (base && !before.has(exemptionId(exemption))) exemption.added = true;
+  if (base) context.config.unanalyzedAdded = context.config.unanalyzed.filter((name) => !baseConfig?.unanalyzed.includes(name));
   context.apps = app ? [app] : [...own].sort();
   const paths = (await git("ls-tree", "-r", "--name-only", "-z", commit)).split("\0").filter(Boolean);
   for (const check of checks) {
@@ -301,6 +303,7 @@ export function collect(context, results, { target, checks = CHECKS }) {
     blocking: list.some((result) => result.blocking) || (anyRequired
       && problems.some((problem) => context.target === "production" || problem.kind === "config-invalid")),
     problems,
+    ...(context.config?.unanalyzedAdded?.length && { unanalyzedAdded: context.config.unanalyzedAdded }),
     checks: [...list, ...context.skipped.map(({ id, title, required }) => ({ id, title, mode: required ? "required" : "hint", status: "skipped" }))],
   };
 }
@@ -331,6 +334,9 @@ export function renderComment(record) {
   const added = exempted.filter((finding) => finding.added);
   if (added.length) lines.push("**Exemptions added in this change** — review the reasons:", "",
     ...added.map((finding) => `- ${finding.title} ${code(finding.key ?? finding.location)}: ${cell(finding.reason)}`), "");
+  // Compat stops reading a listed repository in this same run, so a new entry can hide what it calls.
+  if (record.unanalyzedAdded?.length) lines.push("**Listed as unanalyzed in this change** — compat no longer reads them, so what they call is undecided:", "",
+    ...record.unanalyzedAdded.map((name) => `- ${code(name)}`), "");
   const kept = exempted.length - added.length;
   if (kept) lines.push(`Exempted by ${CONFIG_PATH}: ${kept} finding${kept === 1 ? "" : "s"}.`, "");
   const passed = checks.filter((check) => check.status === "pass").map((check) => check.title);
