@@ -958,7 +958,7 @@ An organization ruleset requires it on pull requests. A repository's
   required.
 - Installs packages with `COMPAT_PACKAGES_READ_TOKEN` (GitHub Packages of every
   repository; without it, the job's token) and `BUF_TOKEN` (Buf's generated npm
-  packages).
+  packages, and modules `buf build` resolves; buf gets it for `buf.build` only).
 
 #### Call allowlist
 
@@ -995,6 +995,45 @@ callee Services leaves it undecided.
   or publishes a package it does not run, map the code to workloads with `roles`
   in `.github/compat.yaml`. Code no role claims runs everywhere; code a role
   claims runs only in that role's workloads.
+
+#### Provider readiness
+
+Everything the code uses from another service's proto module (RPCs, messages,
+fields, enum values, with their numbers) must be in that service's proto at
+every commit the target environment may run; every Restate handler it calls must
+be served there. **Usage** lists what the checked commit uses and from which
+SDK; the SDK names the buf module (`@buf/photon-hq_<module>.*` is
+`buf.build/photon-hq/<module>`), and the deployed repository whose `buf.yaml`
+declares the module is its provider. The check runs `buf build` on each running
+commit of the provider (`.github/compat/proto.mjs`, shared with the proto
+compatibility check). The code compiled against its SDK, so only what it uses
+and the provider lacks is reported: an SDK newer than the provider is fine
+while the new parts are unused.
+
+- Reported: a symbol the provider does not have (`rpc-missing`,
+  `message-missing`, `field-missing`, `enum-value-missing`), a field or enum
+  value it numbers differently (`field-renumbered`, `enum-value-renumbered`),
+  and a Restate handler missing from the running commit that defines the
+  service (`restate-handler-missing`). Uses through a wrapper package name it.
+- Not checked: a module the repository publishes itself (it ships with the
+  code), a module no deployed repository publishes (shared types only), a
+  module the deployed commits no longer declare (the provider renamed or
+  dropped it), generated code kept in the repository instead of a Buf SDK,
+  and SDKs not named `@buf/photon-hq_<module>.*` (the check cannot tell their
+  module).
+- Undecided: several deployed repositories declare the module, or one that
+  might could not be read; a provider app whose running commits could not be
+  listed (its declared commit is still checked); a running commit that does
+  not build; a field the analysis could not pin to one message; a Restate
+  service named by an env var or that no running app is seen to define (a
+  namespaced name, `*-orders`, matches only namespaced definitions); a Restate
+  call whose serving apps pass while some running usage lists or earlier
+  running commits could not be read; and gaps in the usage list. Restate
+  services are found in the usage lists of every running app, which needs the
+  S3 cache to be fast.
+- Cost: provider symbols are not cached yet. Check jobs only read the cache and
+  Produce does not compute them, so every run fetches and runs `buf build` on
+  each running provider commit, four at a time (usage lists likewise).
 
 #### Cache
 
