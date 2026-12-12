@@ -252,6 +252,7 @@ class WorkflowTests(unittest.TestCase):
     def test_an_unchanged_build_keeps_the_latest_release_only_when_the_caller_asks(self):
         inputs = STAGE['on']['workflow_call']['inputs']
         self.assertEqual((inputs['skip-unchanged']['type'], inputs['skip-unchanged']['default']), ('boolean', 'false'))
+        self.assertEqual((inputs['version-files']['type'], inputs['version-files']['default']), ('string', ''))
         build = STAGE['jobs']['build']
         names = [s.get('name') for s in build['steps']]
         keep = step(build, 'Keep the latest release when no package changed')
@@ -263,21 +264,24 @@ class WorkflowTests(unittest.TestCase):
             'BUMP': '${{ steps.level.outputs.bump }}',
             'PRODUCTION_TAG_PREFIX': '${{ inputs.production-tag-prefix }}',
             'REGISTRY': '${{ inputs.registry }}',
+            'VERSION_FILES': '${{ inputs.version-files }}',
         })
         self.assertIn('unchanged --bump "$BUMP" --production-tag-prefix "$PRODUCTION_TAG_PREFIX"', keep['run'])
-        self.assertIn('--registry "$REGISTRY" --production "$RUNNER_TEMP/pack/production"', keep['run'])
+        self.assertIn('--registry "$REGISTRY" --production "$RUNNER_TEMP/pack/production" --version-files="$VERSION_FILES"', keep['run'])
         self.assertEqual(build['outputs']['unchanged'], '${{ steps.unchanged.outputs.unchanged }}')
         self.assertEqual(json.dumps(STAGE).count(UNCHANGED_GATE), 2)
-        # Crates and a level check decide releases of their own, so neither combines
-        # with it; the build refuses them before it fetches or runs anything.
+        # Crates release on their own and the comparison reads only npm packages, so
+        # the build refuses them before it fetches or runs anything. A level check
+        # combines: it runs before the comparison, which takes its bump.
         refuse = build['steps'][0]
-        self.assertEqual((refuse['name'], refuse['if']), ('Refuse skip-unchanged with crates or a level check', 'inputs.skip-unchanged'))
-        self.assertEqual(refuse['env'], {'CRATES': '${{ inputs.crates }}', 'LEVEL_CHECK': '${{ inputs.level-check }}'})
-        for crates, level_check, refused in (('', '', False), (' ', '\n', False), ('adapter', '', True), ('', 'npm run api-check', True)):
-            result = subprocess.run(['bash', '-c', refuse['run']], env=dict(PATH=os.environ['PATH'], CRATES=crates, LEVEL_CHECK=level_check),
+        self.assertEqual((refuse['name'], refuse['if']), ('Refuse skip-unchanged with crates', 'inputs.skip-unchanged'))
+        self.assertEqual(refuse['env'], {'CRATES': '${{ inputs.crates }}'})
+        for crates, refused in (('', False), (' \n', False), ('adapter', True)):
+            result = subprocess.run(['bash', '-c', refuse['run']], env=dict(PATH=os.environ['PATH'], CRATES=crates, LEVEL_CHECK='npm run api-check'),
                                     capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode != 0, refused, (crates, level_check))
-            self.assertEqual('cannot be combined with crates or level-check' in result.stderr, refused, (crates, level_check))
+            self.assertEqual(result.returncode != 0, refused, crates)
+            self.assertEqual('cannot be combined with crates' in result.stderr, refused, crates)
+        self.assertLess(names.index('Check the release level'), names.index(keep['name']))
 
     def test_stage_packs_only_the_candidate_and_publishes_no_staging_package(self):
         inputs = STAGE['on']['workflow_call']['inputs']
