@@ -23,7 +23,7 @@ on:
         required: true
         type: string
       aws-region:
-        default: us-west-1
+        default: us-west-2
         type: string
       build-args:
         description: Newline-delimited non-secret build arguments (NAME=value); GIT_SHA is always the PR's head commit

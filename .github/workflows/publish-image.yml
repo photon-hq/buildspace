@@ -30,7 +30,7 @@ on:
         required: true
         type: string
       aws-region:
-        default: us-west-1
+        default: us-west-2
         type: string
       no-cache-filters:
         default: ''
