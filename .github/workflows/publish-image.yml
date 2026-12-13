@@ -179,7 +179,7 @@ jobs:
             echo "digest=$digest" >> "$GITHUB_OUTPUT"
           # A repository that does not exist yet is a miss too: the push below
           # creates it when the registry has a CREATE_ON_PUSH template.
-          elif ! grep -qE '(ImageNotFoundException|RepositoryNotFoundException)' "$RUNNER_TEMP/ecr-error"; then
+          elif ! grep -qE 'An error occurred \((ImageNotFoundException|RepositoryNotFoundException)\)' "$RUNNER_TEMP/ecr-error"; then
             cat "$RUNNER_TEMP/ecr-error" >&2
             exit 1
           fi
