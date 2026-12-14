@@ -15,8 +15,10 @@ import {
 } from "./check-production-dependencies.mjs";
 import {
   cargoFixture,
+  errorCommit,
   fixture,
   indirect,
+  lockedCrate,
   metadata,
   name,
   toolchainFixture,
@@ -169,6 +171,31 @@ test("a pull request check applies the version rules without registry or release
   assert.deepEqual(crates.errors, []);
   assert.ok(crates.crates.every((row) => row.production && row.reason === "Release tag"));
   await assert.rejects(checkProductionDependencies(fixture(), refuse), /lookup made/);
+});
+
+test("a pull request check still looks up a crate pinned to a commit on its repository's default branch", async () => {
+  const inputs = cargoFixture();
+  inputs.cargo.lockfile.package[3] = lockedCrate("photon-error", "0.1.0", "error", `rev=${errorCommit}`, errorCommit);
+  const looked = [];
+  const loadCommit = async (repository, commit) => {
+    looked.push(`${repository} ${commit}`);
+    return { branch: "main", merged: repository === "photon-hq/error" };
+  };
+  const report = await auditProductionDependencies(inputs, refuse, refuse, { pullRequest: true, loadCommit });
+  assert.deepEqual(report.errors, []);
+  assert.deepEqual(looked, [`photon-hq/error ${errorCommit}`]);
+  assert.deepEqual(
+    report.crates.map(({ name, production, reason }) => [name, production, reason]),
+    [
+      ["photon-error", true, "Commit on the default branch"],
+      ["photon-example", true, "Release tag"],
+    ]
+  );
+  const unmerged = await auditProductionDependencies(inputs, refuse, refuse, {
+    pullRequest: true,
+    loadCommit: async () => ({ branch: "main", merged: false }),
+  });
+  assert.deepEqual(unmerged.errors, [`photon-error@0.1.0: photon-hq/error commit ${errorCommit} is not on its default branch main`]);
 });
 
 test("a single-package pnpm repository is read from its root, and a pull request check passes a commit with nothing to check", async (t) => {
