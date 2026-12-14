@@ -997,6 +997,10 @@ test("commit lookups tell a merged commit from an unmerged one and from a reposi
     assert.deepEqual(await fetchCrateCommit("photon-hq/error", errorCommit), { branch: "master", merged: isMerged });
     assert.deepEqual(requested, [base, compare]);
   }
+  // A branch name may hold characters a URL reserves, such as # or /.
+  const encoded = `${base}/compare/release%2Fmain%23stable...${errorCommit}?per_page=1`;
+  serve({ [base]: [200, { default_branch: "release/main#stable" }], [encoded]: [200, { status: "behind" }] });
+  assert.deepEqual(await fetchCrateCommit("photon-hq/error", errorCommit), { branch: "release/main#stable", merged: true });
   serve({ [base]: [200, { default_branch: "master" }], [compare]: [404] });
   assert.deepEqual(await fetchCrateCommit("photon-hq/error", errorCommit), { branch: "master", merged: false });
   serve({ [base]: [404] });

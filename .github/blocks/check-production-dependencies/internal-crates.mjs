@@ -258,7 +258,9 @@ export async function fetchCrateCommit(repository, commit) {
   const { default_branch: branch } = await visible.json();
   // The commit is on the branch when the branch is identical to it or ahead
   // of it, which the comparison reports as the commit being behind.
-  const comparison = await get(`/compare/${branch}...${commit}?per_page=1`);
+  const comparison = await get(
+    `/compare/${encodeURIComponent(branch)}...${commit}?per_page=1`
+  );
   // A commit the repository does not have is not on its default branch.
   if (comparison.status === 404) return { branch, merged: false };
   if (!comparison.ok)
