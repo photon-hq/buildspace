@@ -1,0 +1,11 @@
+{
+  "name": "photon-compat-migration",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "libpg-query": "18.3.0"
+  }
+}

@@ -126,6 +126,19 @@ class CompatWorkflowTests(unittest.TestCase):
                                      {'permission-contents': 'read'} if name == 'config-boot' else {'permission-contents': 'read', 'permission-deployments': 'read'})
         self.assertNotIn('pull_request_target', WORKFLOW['on'])
 
+    def test_the_payload_gate_comes_from_application_manifest_main_and_never_fails_the_job(self):
+        steps = WORKFLOW['jobs']['check']['steps']
+        fetch = next(step for step in steps if step.get('name') == 'Fetch the payload gate from application-manifest')
+        self.assertEqual(fetch['if'], "matrix.check.id == 'aerial-payload'")
+        self.assertEqual(fetch['continue-on-error'], 'true')
+        self.assertIn('https://github.com/photon-hq/application-manifest main', fetch['run'])
+        self.assertIn('--ignore-scripts', fetch['run'])
+        self.assertIn('PAYLOAD_GATE_DIR=', fetch['run'])
+        # After the token it reads with, before the check that imports it.
+        names = [step.get('id') or step.get('name') for step in steps]
+        self.assertLess(names.index('token'), names.index(fetch['name']))
+        self.assertLess(names.index(fetch['name']), names.index('Run the check'))
+
     def test_the_schema_lists_the_checks_the_registry_has(self):
         schema = json.loads((ROOT / '.github/compat/compat.schema.json').read_text())
         index = (ROOT / '.github/compat/checks/index.mjs').read_text()

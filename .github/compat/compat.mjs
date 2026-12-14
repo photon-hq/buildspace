@@ -108,7 +108,8 @@ export async function plan({ api, git, repository, target, commit, head = commit
   const paths = (await git("ls-tree", "-r", "--name-only", "-z", commit)).split("\0").filter(Boolean);
   for (const check of checks) {
     const entry = { id: check.id, title: check.title, required: check.mode === "required" };
-    (check.applies({ apps: context.apps, config: context.config, paths, manifest: context.manifest }) ? context.checks : context.skipped).push(entry);
+    // `applies` may be async: one that reads application-manifest to decide.
+    (await check.applies({ repository, apps: context.apps, config: context.config, paths, manifest: context.manifest }) ? context.checks : context.skipped).push(entry);
   }
   for (const entry of context.checks) {
     const check = checks.find((candidate) => candidate.id === entry.id);
@@ -270,6 +271,8 @@ export async function runCheck(check, context, { api, git, collect, store, today
     id: check.id, title: check.title, mode: check.mode, status,
     blocking: isBlocking(check.mode, status, context.target),
     findings, inconclusive, exempted, unmet: outcome.unmet ?? [], running: ctx.looked,
+    // What the check confirmed safe, worth a reviewer's eye (e.g. a DROP no running version uses).
+    ...(outcome.passed?.length && { passed: outcome.passed }),
   };
 }
 
@@ -343,6 +346,8 @@ export function renderComment(record) {
   const skipped = record.checks.filter((check) => check.status === "skipped").map((check) => check.title);
   const summary = [passed.length && `Passed: ${passed.join(", ")}.`, skipped.length && `Skipped (nothing to check here): ${skipped.join(", ")}.`].filter(Boolean);
   if (summary.length) lines.push(summary.join(" "), "");
+  const confirmed = checks.flatMap((check) => (check.passed ?? []).map((entry) => `- ${check.title} ${code(entry.location)}: ${cell(entry.note)}`));
+  if (confirmed.length) lines.push("Checked and safe:", "", ...confirmed, "");
   const running = new Map();
   for (const check of checks)
     for (const entry of check.running ?? []) running.set(`${entry.service} ${entry.environment}`, entry);

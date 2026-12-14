@@ -945,6 +945,10 @@ An organization ruleset requires it on pull requests. A repository's
   - `manifest`: application-manifest's `path` in `environment` contains `contains`.
   - `allowed`: `environment` lets `principal` call `rpc` on `service`.
   - `not-called`: no commit `environment` runs of `service` calls `rpc`.
+  - `payload-read`: `app` (or, without it, some reader) running in `environment`
+    reads the Aerial marker `marker`.
+  - `not-running`: `environment` no longer runs `app` at `commit`, Restate
+    revisions included.
   - `routed`: `environment`'s Traefik sends `method` `path` (a Hono route) to `app`.
   - `authorized`: the authorizer `environment` runs admits `method` `path`.
 - Reads the caller's code with git, except **Config boot**, which builds the
@@ -1038,6 +1042,100 @@ while the new parts are unused.
 - Cost: provider symbols are not cached yet. Check jobs only read the cache and
   Produce does not compute them, so every run fetches and runs `buf build` on
   each running provider commit, four at a time (usage lists likewise).
+
+#### Proto compatibility
+
+A change to the repository's own buf modules must not break what runs. The
+check runs `buf breaking` with the `WIRE_JSON` rules, whatever the repository's
+`buf.yaml` says, against the module at every commit of the repository's apps
+in staging and production, and against every SDK version a running caller pins
+(read from the caller's lockfiles, the BSR commit found by the prefix in the
+version). `WIRE_JSON` does not report a deleted service, method or message, nor
+a field or enum value deleted with its number and name reserved, so a deleted
+symbol that a running caller's usage list still uses is reported as well
+(`still-used`), with the caller's file and line. Internal event messages live in
+the same modules and are covered alike.
+
+- On a pull request only what the change adds is reported: the base is checked
+  against the same and its results are left out, and a change that touches no
+  module is not checked. A promotion has no base, so everything counts, and a
+  deletion is measured against what runs.
+- Rules for authors: adding is always fine; a deletion waits until no running
+  caller uses the symbol (callers stop using it, that version reaches
+  production, then delete, reserving a field's number and name); a field's
+  number or type never changes.
+- The check gives `buf breaking` a copy of each `buf.yaml` cut to `version`,
+  `modules` (`path`, `name`, `excludes`), `deps` and the `WIRE_JSON` rules:
+  the pull request controls the file, so its `plugins`, `lint` and a module's
+  own `breaking` never reach buf, and a path that leaves the workspace is
+  refused.
+- A module the change deletes or renames is compared too, on a pull request:
+  a symbol of it that a running caller still uses is `still-used`. A workspace
+  a running commit or the base does not have yet is new, not an error.
+- Callers are found from `pnpm-lock.yaml` and `Cargo.lock` only. A caller with
+  a `package.json` or `Cargo.toml` and neither of those (Bun, npm) is
+  undecided; Go callers, and Rust callers that pin an SDK another way, are not
+  seen.
+- Undecided: a module or comparison that does not build, an SDK version with no
+  matching BSR commit, a caller with no lockfile the check reads or that cannot
+  be read, a caller's usage list that is not cached and cannot be computed, and
+  commits that may still run but could not be read.
+
+#### Aerial messages
+
+Runs application-manifest's payload gate (`scripts/payload-gate/`) on pull
+requests of the repositories its `payload-versioning/inventory.json` lists, so a
+writer that emits a marker no running reader reads, or a reader that stops
+reading a marker, is reported before merge instead of on the image's GitOps pull
+request. A hint for now.
+
+- The gate's code and inventory have one copy, on application-manifest's main.
+  For this check only, the check job fetches that main with the Compat App's
+  token and runs `npm ci --ignore-scripts` there, then imports the gate. The
+  gate reads the checked commit's lockfile, its committed schema declarations
+  and published package archives; it never runs the commit's code. If the fetch
+  fails, the check is undecided.
+- Running is the image main declares for each app in the cluster, and retained
+  callback Deployments count as running too. The checked commit's surface is
+  compared with that image, not with the pull request's base, so a change that
+  is merged but not yet deployed shows up on later pull requests too.
+- Findings: `reader-missing`, `no-reader`, `writer-unsupported` and
+  `read-dropped`; any other message from the gate is `incompatible`, with its
+  text. A `reader-missing` or `no-reader` adds a `payload-read` unmet condition.
+- Undecided: the gate cannot resolve an image (missing lockfile pin, unreadable
+  source, an image main cannot name), or the gate or its inventory cannot be
+  read. An unreadable inventory runs the check on every repository.
+- application-manifest pull requests are not checked here: they run the gate
+  themselves.
+
+#### Migration
+
+A drizzle PostgreSQL migration may drop a table, column, type or enum value only
+when no version staging or production runs still has it in its drizzle schema,
+and a migration a running version applied must not change. Migrations are what
+each folder's `meta/_journal.json` lists; a schema is the last drizzle-kit
+snapshot (version 7) at or before a version's last migration. SQL is read with
+Postgres's own parser (`.github/compat/migration`).
+
+- Running versions are the declared commits and every retained Restate revision
+  (its commit from the `app.kubernetes.io/version` label, a `sha-<commit>` tag or
+  a digest the current `deployment-ref.yaml` declares).
+- A pull request is checked for the migrations it adds, against staging and
+  production; a promotion for those the environment has not applied. A running
+  commit the promoted one does not contain (a rollback) is not compared.
+- A DROP an older version still uses is `still-used`, with a `not-running` unmet
+  condition per version; an edited or removed applied migration, or a changed
+  journal `when`, is `migration-edited`.
+- When nothing running uses what a DROP removes, the comment says so under
+  "Checked and safe". That vouches for the DROP alone: renames, type changes,
+  constraints and locks are the organization's Squawk check, and its
+  `allow-unsafe-migration` label waives all of its rules at once.
+- A running version is a whole repository commit: in a repository with several
+  apps, an app that does not use a folder's database still counts as a user of
+  its schema. This errs toward a finding.
+- Undecided: SQL built at run time, a file that does not parse, an unreadable
+  journal or snapshot (one version at a time), and any running version or
+  revision whose commit cannot be read. None of them is ever called safe.
 
 #### Public routes
 
