@@ -51,17 +51,19 @@ export function trace(gateway, doors, appName, route) {
       const result = pick(gateway, { host: entrance.host, method, path: entrance.prefix + path });
       if (result.rule?.app === appName) {
         // The app sees the route's path only when the winning rule strips this entrance's prefix.
-        if (entrance.prefix && !result.rule.strip.includes(entrance.prefix)) { undecided ??= { ingress: result.rule.ingress, host: entrance.host }; continue; }
+        if (entrance.prefix && !result.rule.strip.includes(entrance.prefix)) { undecided ??= { ingress: result.rule.ingress, host: entrance.host, guarded: guarded(result.rule) }; continue; }
         if (!found || (guarded(result.rule) && !guarded(found.rule))) reached.push((found = { entrance, rule: result.rule, path }));
         // An unguarded match keeps looking: another ID shape may reach a guarded rule the authorizer must admit.
         if (guarded(result.rule)) break;
         continue;
       }
       if (result.rule) elsewhere ??= { app: result.rule.app ?? "?", ingress: result.rule.ingress, host: entrance.host };
-      if (result.undecided) undecided ??= { ingress: result.undecided.ingress, host: entrance.host };
+      if (result.undecided) undecided ??= { ingress: result.undecided.ingress, host: entrance.host, guarded: guarded(result.undecided) };
     }
   }
-  return reached.length ? { reached, truncated: paths.truncated } : { elsewhere, undecided, truncated: paths.truncated };
+  // Reached, an undecided guarded rule still matters: the authorizer may answer there.
+  return reached.length ? { reached, undecided: undecided?.guarded ? undecided : undefined, truncated: paths.truncated }
+    : { elsewhere, undecided, truncated: paths.truncated };
 }
 
 /** authorizer's routes at every commit an environment may run: { versions: [{ sha, routes }] } or { error }. */
@@ -116,10 +118,12 @@ export function evaluateEnvironment({ environment, apps, gateway, policy, extrac
       if (!serves(app, source)) continue;
       const traced = source.routes.map((route) => ({ route, ...trace(gateway, doors, app, route) }));
       if (!traced.some((entry) => entry.reached)) {
-        // Not proven public, but a rule of the app's may match: say so, without findings.
-        for (const { route, undecided } of traced)
-          if (undecided) inconclusive.push({ kind: "rule-undecided", app, environment, method: route.method, path: route.path, location: route.location,
-            key: `${environment}/${app}/${route.method} ${route.path}`, ingress: undecided.ingress, host: undecided.host });
+        // Not proven public, but a rule of the app's may match, or untried ID shapes may: say so, without findings.
+        for (const { route, undecided, truncated } of traced) {
+          const where = { app, environment, method: route.method, path: route.path, location: route.location, key: `${environment}/${app}/${route.method} ${route.path}` };
+          if (undecided) inconclusive.push({ kind: "rule-undecided", ...where, ingress: undecided.ingress, host: undecided.host });
+          else if (truncated) inconclusive.push({ kind: "samples-incomplete", ...where });
+        }
         continue;
       }
       publicApps.add(source.location);
@@ -135,6 +139,7 @@ export function evaluateEnvironment({ environment, apps, gateway, policy, extrac
         const hosts = [...new Set(reached.filter((entry) => guarded(entry.rule)).map((entry) => entry.entrance.host))];
         // Only unguarded matches among the samples tried: an untried ID shape may still reach a guarded rule.
         if (!hosts.length && truncated) inconclusive.push({ kind: "samples-incomplete", ...where });
+        if (undecided) inconclusive.push({ kind: "rule-undecided", ...where, ingress: undecided.ingress, host: undecided.host });
         if (!hosts.length) continue;
         needsPolicy = true;
         if (!policy.versions) continue;

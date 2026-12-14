@@ -374,6 +374,19 @@ test("what the samples or the policy cannot settle is undecided, not passed or f
   const stream = { apps: [{ location: "src/app.ts:1", routes: [route("GET", "/stream")] }], unresolved: [] };
   const header = await checkWith(stream, rendered).evaluate(ctx(["stream"]));
   assert.deepEqual(header.inconclusive.map((finding) => [finding.kind, finding.path]), [["rule-undecided", "/stream"]]);
+  // No route proven reachable, but untried ID shapes might be.
+  const catalog = new Map([["catalog", [service("catalog", "catalog"), ingress("catalog", "catalog", [
+    { match: "Host(`api.x`) && PathRegexp(`^/catalog/[a-z]+$`)", services: [{ name: "catalog" }] },
+  ])]]]);
+  const kinds = { apps: [{ location: "src/app.ts:1", routes: [route("GET", "/catalog/:kind{[a-z]+}")] }], unresolved: [] };
+  assert.deepEqual((await checkWith(kinds, catalog).evaluate(ctx(["catalog"]))).inconclusive.map((finding) => finding.kind), ["samples-incomplete"]);
+  // Reached without a guard on one host, while a guarded rule on another depends on a header.
+  const live = new Map([["live", [service("live", "live"), ingress("live", "live", [
+    { match: "Host(`a.x`) && Path(`/live`)", services: [{ name: "live" }] },
+    { match: "Host(`b.x`) && Path(`/live`) && Header(`Upgrade`, `websocket`)", middlewares: guardedMw, services: [{ name: "live" }] },
+  ])]]]);
+  const both = await checkWith({ apps: [{ location: "src/app.ts:1", routes: [route("GET", "/live")] }], unresolved: [] }, live).evaluate(ctx(["live"]));
+  assert.deepEqual([both.findings, both.inconclusive.map((finding) => [finding.kind, finding.host])], [[], [["rule-undecided", "b.x"]]]);
   // A policy route this check cannot read leaves the policy unavailable instead of crashing.
   const plain = { apps: [{ location: "src/app.ts:1", routes: [route("GET", "/admin")] }], unresolved: [] };
   const broken = await checkWith(plain, rendered).evaluate(ctx(["web"], async () => "routes:\n  - name: odd\n    match: { methods: any }\n"));
