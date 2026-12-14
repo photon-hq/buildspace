@@ -69,21 +69,25 @@ export async function providers(ctx, environment, module) {
   const memo = scans.get(ctx);
   if (!memo.has(environment)) {
     memo.set(environment, (async () => {
+      // Apps of one repository may declare different commits: each is read, and the repository declares what any of them does.
       const byRepository = new Map();
       for (const [app, deployment] of Object.entries(ctx.deployments[environment] ?? {})) {
-        if (!byRepository.has(deployment.repository)) byRepository.set(deployment.repository, { ref: deployment.ref, apps: [] });
+        if (!byRepository.has(deployment.repository)) byRepository.set(deployment.repository, { refs: new Set(), apps: [] });
+        byRepository.get(deployment.repository).refs.add(deployment.ref);
         byRepository.get(deployment.repository).apps.push(app);
       }
-      const entries = [...byRepository];
-      const modules = await mapLimit(entries, 8, ([repository, { ref }]) =>
-        modulesAt(ctx, repository, ref).catch((error) => ({ error: error.message.split("\n")[0] })));
-      return entries.map(([repository, { apps }], i) => ({ repository, apps: apps.sort(), modules: modules[i] }));
+      const reads = [...byRepository].flatMap(([repository, { refs }]) => [...refs].map((ref) => ({ repository, ref })));
+      const found = await mapLimit(reads, 8, ({ repository, ref }) => modulesAt(ctx, repository, ref).catch(() => undefined));
+      return [...byRepository].map(([repository, { apps }]) => {
+        const mine = found.filter((_, i) => reads[i].repository === repository);
+        return { repository, apps: apps.sort(), modules: mine.flatMap((list) => list ?? []), unreadable: mine.includes(undefined) };
+      });
     })());
   }
   const scan = await memo.get(environment);
-  const owners = scan.filter((entry) => Array.isArray(entry.modules) && entry.modules.some((found) => found.name === module));
-  const unreadable = scan.filter((entry) => !Array.isArray(entry.modules)).map((entry) => entry.repository);
-  // An unreadable repository may declare it too, so one owner is unique only when every repository was read.
+  const owners = scan.filter((entry) => entry.modules.some((found) => found.name === module));
+  const unreadable = scan.filter((entry) => entry.unreadable).map((entry) => entry.repository);
+  // An unreadable repository or commit may declare it too, so one owner is unique only when every one was read.
   if (owners.length === 1 && !unreadable.length) return { repository: owners[0].repository, apps: owners[0].apps };
   if (owners.length === 1) return { unknown: `declared by ${owners[0].repository}; unreadable: ${unreadable.join(", ")}` };
   if (owners.length > 1) return { unknown: `declared by ${owners.map((entry) => entry.repository).join(", ")}` };

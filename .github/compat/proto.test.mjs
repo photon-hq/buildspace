@@ -132,6 +132,23 @@ test("buildModules builds each named module of a checkout, and records one that 
   }
 });
 
+test("providers: every commit a repository's apps declare is read; the repository declares what any of them does", async () => {
+  const yaml = "version: v2\nmodules:\n  - path: proto\n    name: buf.build/photon-hq/catalog\n";
+  const ctx = {
+    deployments: { staging: {
+      // The service still declares a commit without the module; the worker one with it.
+      "catalog-service": { repository: "photon-hq/catalog", ref: "a".repeat(40) },
+      "catalog-worker": { repository: "photon-hq/catalog", ref: "d".repeat(40) },
+    } },
+    listFiles: async (_repository, sha) => sha === "d".repeat(40) ? ["buf.yaml"] : ["package.json"],
+    readFile: async () => yaml,
+  };
+  assert.deepEqual(await providers(ctx, "staging", "buf.build/photon-hq/catalog"), { repository: "photon-hq/catalog", apps: ["catalog-service", "catalog-worker"] });
+  // One of its commits unreadable: the module may be there too.
+  const partly = { ...ctx, listFiles: async (_repository, sha) => { if (sha === "a".repeat(40)) throw new Error("cannot read"); return ["buf.yaml"]; } };
+  assert.deepEqual(await providers(partly, "staging", "buf.build/photon-hq/catalog"), { unknown: "declared by photon-hq/catalog; unreadable: photon-hq/catalog" });
+});
+
 const hasBuf = (() => {
   try {
     execFileSync(process.env.COMPAT_BUF ?? "buf", ["--version"], { stdio: "ignore" });
