@@ -7,15 +7,15 @@ import { migrationRemovals } from "./migration/sql.mjs";
 
 const SAFE = ". This vouches for the DROP alone: the `allow-unsafe-migration` label waives every Squawk rule";
 
-/** git over commits given as { sha: { path: content } }. */
+/** git over commits given as { sha: { path: content } }; null content is listed but cannot be read. */
 function repository(commits) {
-  const blob = (text) => createHash("sha1").update(text).digest("hex");
+  const blob = (text) => createHash("sha1").update(text ?? "unreadable").digest("hex");
   return async (...args) => {
     if (args[0] === "ls-tree") return Object.entries(commits[args[3]]).map(([path, text]) => `100644 blob ${blob(text)}\t${path}\0`).join("");
     if (args[0] === "show") {
       const [sha, path] = args[1].split(/:(.*)/);
       const text = commits[sha]?.[path];
-      if (text === undefined) throw new Error(`no ${args[1]}`);
+      if (text === undefined || text === null) throw new Error(`no ${args[1]}`);
       return text;
     }
     if (args[0] === "cat-file") return commits[args[2].replace("^{commit}", "")] ? "" : Promise.reject(new Error("missing"));
@@ -23,18 +23,21 @@ function repository(commits) {
   };
 }
 
-const workload = (name, { version, image = "registry/app@sha256:aa" } = {}) => ({
+const workload = (name, { version, image = "registry/app@sha256:aa", images = [image] } = {}) => ({
   kind: "Deployment", metadata: { name, namespace: "app", labels: version ? { "app.kubernetes.io/version": version } : {} },
-  spec: { template: { metadata: { labels: { "photon.codes/callback-revision": "x" } }, spec: { containers: [{ name: "service", image }] } } },
+  spec: { template: { metadata: { labels: { "photon.codes/callback-revision": "x" } }, spec: { containers: images.map((each, index) => ({ name: `c${index}`, image: each })) } } },
 });
 
-/** A check context: `running` maps an environment to its declared commits; `revisions` to its retained Restate revision workloads. */
-function context({ git, commit, base, running, revisions = {}, digests = [], isAncestor = async () => true }) {
+/**
+ * A check context: `running` maps an environment to its declared commits;
+ * `revisions` to its retained Restate revision workloads, or to a Map of each app's render.
+ */
+function context({ git, commit, base, running, revisions = {}, digests = [], isAncestor = async () => true, apps = ["app"] }) {
   const environments = Object.keys(running);
-  const check = migration({ render: async (_, environment) => new Map([["app", revisions[environment] ?? []]]) });
+  const check = migration({ render: async (_, environment) => revisions[environment] instanceof Map ? revisions[environment] : new Map([["app", revisions[environment] ?? []]]) });
   const ctx = {
-    commit, base, apps: ["app"], environments, git, isAncestor,
-    deployments: Object.fromEntries(environments.map((environment) => [environment, { app: { ref: running[environment][0], digests } }])),
+    commit, base, apps, environments, git, isAncestor,
+    deployments: Object.fromEntries(environments.map((environment) => [environment, Object.fromEntries(apps.map((app) => [app, { ref: running[environment][0], digests }]))])),
     runningCommits: async (environment) => ({ commits: running[environment] }),
     hasCommit: (sha) => git("cat-file", "-e", `${sha}^{commit}`).then(() => true, () => false),
   };
@@ -286,4 +289,62 @@ test("a journal that does not parse leaves only that version undecided", async (
   const result = await context({ git: repository({ now, broken, old }), commit: "now", running: { staging: ["old"], production: ["broken"] } });
   assert.deepEqual(result.findings.map((finding) => [finding.kind, finding.users.map((user) => user.sha)]), [["still-used", ["old"]]]);
   assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.sha]), [["snapshot-unreadable", "broken"]]);
+});
+
+test("a journal entry without a tag, a listed snapshot that cannot be read, and a version 7 snapshot without tables are unreadable", async () => {
+  const now = commit(["0000_a", "0001_b"], { "0001_b": "ALTER TABLE users DROP COLUMN legacy;" }, { "0001": snapshot(users("id")) });
+  const nullEntry = { ...commit(["0000_a"], {}, { "0000": snapshot(users("id")) }), [`${db}/meta/_journal.json`]: JSON.stringify({ dialect: "postgresql", entries: [null] }) };
+  // 0001 has a snapshot that cannot be read; 0000's lacks the column, so falling back would call the DROP safe.
+  const listed = commit(["0000_a", "0001_c"], {}, { "0000": snapshot(users("id")), "0001": null });
+  const later = commit(["0000_a", "0001_c", "0002_b"], { "0002_b": "ALTER TABLE users DROP COLUMN legacy;" }, { "0002": snapshot(users("id")) });
+  const partial = commit(["0000_a"], {}, { "0000": JSON.stringify({ version: "7", dialect: "postgresql" }) });
+  for (const [sha, running, candidate] of [["nullEntry", nullEntry, now], ["listed", listed, later], ["partial", partial, now]]) {
+    const result = await context({ git: repository({ now: candidate, [sha]: running }), commit: "now", running: { production: [sha] } });
+    assert.deepEqual([result.findings, result.passed, result.inconclusive.map((finding) => [finding.kind, finding.sha])], [[], [], [["snapshot-unreadable", sha]]], sha);
+  }
+});
+
+test("an app that does not render leaves its own revisions unread and keeps the others' findings", async () => {
+  const rendered = new Map([["one", [workload("one-old", { version: OLD })]], ["two", { error: "kustomize failed" }]]);
+  const result = await context({ git: dropRepo, commit: "dropped", running: { production: ["relaxed"] }, apps: ["one", "two"], revisions: { production: rendered } });
+  assert.deepEqual(result.findings[0].users.filter((user) => user.revision).map((user) => [user.app, user.sha]), [["one", OLD]]);
+  assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.app]), [["revisions-unreadable", "two"]]);
+});
+
+test("a retained revision without a version label counts every container's commit, not the first", async () => {
+  const sidecar = "d0".repeat(20);
+  const revision = workload("app-old", { images: [`registry/sidecar:sha-${sidecar}`, `registry/app:sha-${OLD}`] });
+  const result = await context({ git: dropRepo, commit: "dropped", running: { production: ["relaxed"] }, revisions: { production: [revision] } });
+  assert.deepEqual(result.findings[0].users.map((user) => user.sha), [OLD]);
+  assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.sha]), [["commit-unavailable", sidecar]]);
+});
+
+test("a running commit the candidate does not contain does not make an applied migration pending", async () => {
+  const applied = commit(dropTags, dropFiles, dropSnapshots);
+  const divergent = commit(dropTags.slice(0, 1), {}, dropSnapshots);
+  const git = repository({ dropped: applied, applied, divergent });
+  const result = await context({ git, commit: "dropped", running: { production: ["applied", "divergent"] }, isAncestor: async (sha) => sha !== "divergent" });
+  assert.deepEqual(result, { findings: [], inconclusive: [], unmet: [], passed: [] });
+});
+
+test("an unreadable enum snapshot does not decide an unrelated DROP, in either order", async () => {
+  const s = { "public.s": { name: "s", schema: "public", values: ["a", "b"] } };
+  const rebuild = `ALTER TYPE "s" RENAME TO "s_old";\nCREATE TYPE "s" AS ENUM('b');\nDROP TYPE "s_old";`;
+  const drop = "ALTER TABLE users DROP COLUMN legacy;";
+  const old = commit(["0000_a"], {}, { "0000": snapshot(users("id"), s) });
+  for (const tags of [["0000_a", "0001_enum", "0002_drop"], ["0000_a", "0001_drop", "0002_enum"]]) {
+    const enumPrefix = tags.find((tag) => tag.endsWith("_enum")).split("_")[0];
+    const now = commit(tags, { [tags.find((tag) => tag.endsWith("_enum"))]: rebuild, [tags.find((tag) => tag.endsWith("_drop"))]: drop },
+      { "0000": snapshot(users("id"), s), [enumPrefix]: snapshot(users("id"), s, "6") });
+    const result = await context({ git: repository({ old, now }), commit: "now", running: { production: ["old"] } });
+    assert.deepEqual(result.passed.map((entry) => entry.key), [`${db}/${tags.find((tag) => tag.endsWith("_drop"))}/users.legacy`], tags.join());
+  }
+});
+
+test("a journaled migration whose SQL file is missing is undecided", async () => {
+  const now = commit(["0000_a", "0001_b"], {}, { "0000": snapshot(users("id")) });
+  delete now[`${db}/0001_b.sql`];
+  const old = commit(["0000_a"], {}, { "0000": snapshot(users("id")) });
+  const result = await context({ git: repository({ old, now }), commit: "now", running: { production: ["old"] } });
+  assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.location]), [["sql-missing", `${db}/0001_b.sql`]]);
 });

@@ -55,7 +55,7 @@ function reader(ctx) {
           let journal;
           try {
             journal = JSON.parse(await show(sha, path));
-            if (!Array.isArray(journal.entries)) throw new Error("no entries");
+            if (!Array.isArray(journal.entries) || !journal.entries.every((entry) => typeof entry?.tag === "string")) throw new Error("bad entries");
           } catch {
             // Only this commit's folder is undecided, not the whole check.
             folders.set(folder, { unreadable: true, tags: [], when: new Map(), blob: () => undefined, path: (file) => `${prefix}${file}` });
@@ -77,17 +77,20 @@ function reader(ctx) {
     show,
     /**
      * The snapshot drizzle-kit wrote for `tag`, named after the tag's prefix;
-     * undefined when it wrote none, null when it cannot be read. Keys are
-     * version 7's (`public.<table>`): another version would never match, so it is unreadable.
+     * undefined when it wrote none, null when one it wrote cannot be read. Keys
+     * are version 7's (`public.<table>`): another version would never match, so it is unreadable.
      */
     async snapshot(sha, folder, tag) {
       const entry = (await this.folders(sha)).get(folder);
       if (!entry || !tag) return undefined;
-      const text = await show(sha, entry.path(`meta/${tag.split("_")[0]}_snapshot.json`));
-      if (text === undefined) return undefined;
+      const file = `meta/${tag.split("_")[0]}_snapshot.json`;
+      if (!entry.blob(file)) return undefined;
+      const text = await show(sha, entry.path(file));
+      if (text === undefined) return null;
+      const object = (value) => value !== null && typeof value === "object";
       try {
         const snapshot = JSON.parse(text);
-        return snapshot.version === "7" ? snapshot : null;
+        return snapshot.version === "7" && object(snapshot.tables) && object(snapshot.enums) ? snapshot : null;
       } catch {
         return null;
       }
@@ -176,25 +179,35 @@ export function stillHas(removal, running, { held = [], after }) {
 const label = (removal) => removal.op === "drop-column" ? `${bare(removal.table)}.${removal.column}`
   : removal.op === "drop-table" ? bare(removal.table) : bare(removal.type);
 
-/** Every retained Restate revision of the apps in `environment`: [{ app, revision, sha? , image }]. */
+/**
+ * Every retained Restate revision of the apps in `environment`: { found: [{ app,
+ * revision, sha?, image }], failed: [{ app, reason }] }. Without a version
+ * label, every container's commit counts: which container is the service is unknown.
+ */
 async function retainedRevisions(ctx, environment, deps) {
   const rendered = await deps.render(environment);
   const found = [];
+  const failed = [];
   for (const app of ctx.apps) {
     if (!ctx.deployments[environment]?.[app]) continue;
     const objects = rendered.get(app);
-    if (!Array.isArray(objects)) throw new Error(`${app} did not render in ${environment}: ${objects?.error ?? "not in application-manifest"}`);
+    if (!Array.isArray(objects)) {
+      failed.push({ app, reason: `${app} did not render in ${environment}: ${objects?.error ?? "not in application-manifest"}` });
+      continue;
+    }
     for (const workload of workloads(objects).filter(retained)) {
       const images = workload.containers.map((container) => container.image);
-      const sha = revisionCommit(workload) ?? images.map((image) => imageCommit(image, ctx.deployments[environment][app])).find(Boolean);
-      found.push({ app, revision: workload.name, sha, image: images[0] });
+      const labelled = revisionCommit(workload);
+      const shas = labelled ? [labelled] : [...new Set(images.map((image) => imageCommit(image, ctx.deployments[environment][app])).filter(Boolean))];
+      if (!shas.length) found.push({ app, revision: workload.name, image: images[0] });
+      for (const sha of shas) found.push({ app, revision: workload.name, sha, image: images[0] });
     }
   }
-  return found;
+  return { found, failed };
 }
 
-/** Undecided findings that leave a running version unread. */
-const UNREAD = new Set(["history-unavailable", "commit-unavailable", "revisions-unreadable", "revision-unknown", "snapshot-unreadable"]);
+/** Undecided findings that leave a running version unread for every removal; an unreadable snapshot counts per removal. */
+const UNREAD = new Set(["history-unavailable", "commit-unavailable", "revisions-unreadable", "revision-unknown"]);
 
 async function evaluate(ctx, deps) {
   const findings = [];
@@ -225,10 +238,12 @@ async function evaluate(ctx, deps) {
     if (!inconclusive.some((finding) => finding.key === key)) inconclusive.push({ kind: "snapshot-unreadable", key, folder, ...where });
   };
   for (const [folder, entry] of candidate) if (entry.unreadable) unreadable(folder, { sha: ctx.commit });
+  // A rollback runs a commit that lacks the running one's newer migrations; the running-commit check reports it.
+  const eligible = [];
+  for (const reference of references)
+    if (ctx.base || await ctx.isAncestor(reference.sha, ctx.commit)) eligible.push(reference);
   const edited = new Map();
-  for (const reference of references) {
-    // A rollback runs a commit that lacks the running one's newer migrations; the running-commit check reports it.
-    if (!ctx.base && !(await ctx.isAncestor(reference.sha, ctx.commit))) continue;
+  for (const reference of eligible) {
     for (const [folder, applied] of await read.folders(reference.sha)) {
       const now = candidate.get(folder);
       if (now?.unreadable) continue;
@@ -249,7 +264,7 @@ async function evaluate(ctx, deps) {
 
   const added = [];
   for (const [folder, entry] of candidate) {
-    const folders = await Promise.all(references.map(async (reference) => (await read.folders(reference.sha)).get(folder)));
+    const folders = await Promise.all(eligible.map(async (reference) => (await read.folders(reference.sha)).get(folder)));
     // What an unreadable journal applied is unknown: that version is undecided, the others still decide.
     const readable = folders.filter((found) => !found?.unreadable);
     if (folders.length && !readable.length) continue;
@@ -262,9 +277,14 @@ async function evaluate(ctx, deps) {
   const removals = [];
   for (const { folder, tag, index, entry } of added) {
     const location = entry.path(`${tag}.sql`);
+    const sql = await read.show(ctx.commit, location);
+    if (sql === undefined) {
+      inconclusive.push({ kind: "sql-missing", key: `${folder}/${tag}`, migration: tag, location });
+      continue;
+    }
     let found;
     try {
-      found = await deps.removals(await read.show(ctx.commit, location));
+      found = await deps.removals(sql);
     } catch (error) {
       inconclusive.push({ kind: "parse-failed", key: `${folder}/${tag}`, migration: tag, location, reason: error.message.split("\n")[0] });
       continue;
@@ -286,7 +306,9 @@ async function evaluate(ctx, deps) {
       inconclusive.push({ kind: "revisions-unreadable", key: `${environment}/revisions`, environment, reason: error.message.split("\n")[0] });
       continue;
     }
-    for (const revision of revisions) {
+    for (const { app, reason } of revisions.failed)
+      inconclusive.push({ kind: "revisions-unreadable", key: `${environment}/${app}/revisions`, environment, app, reason });
+    for (const revision of revisions.found) {
       const where = { environment, app: revision.app, revision: revision.revision };
       if (!revision.sha) inconclusive.push({ kind: "revision-unknown", key: `${environment}/${revision.revision}`, ...where, image: revision.image });
       else if (!(await ctx.hasCommit(revision.sha))) inconclusive.push({ kind: "commit-unavailable", key: `${environment}/${revision.app}@${revision.sha}`, ...where, sha: revision.sha });
@@ -350,6 +372,10 @@ const GUIDANCE = {
     problem: `\`${finding.migration}\` is ${finding.removed ? "no longer in meta/_journal.json" : "changed"}, but ${against(finding)} already has it`,
     action: "A database that applied it never runs it again: restore it as it was, and put the change in a new migration",
   }),
+  "sql-missing": (finding) => ({
+    problem: `\`${finding.migration}\` is in meta/_journal.json, but its SQL file is missing`,
+    action: "Add the file drizzle-kit wrote, or remove the entry; drizzle-kit migrate would fail on it too",
+  }),
   "parse-failed": (finding) => ({
     problem: `\`${finding.migration}\` does not parse as PostgreSQL: ${finding.reason}`,
     action: "Fix the SQL; drizzle-kit migrate would fail on it too",
@@ -381,7 +407,7 @@ const GUIDANCE = {
 };
 
 const DEFAULTS = {
-  removals: async (sql) => (await import("../migration/sql.mjs")).migrationRemovals(sql ?? ""),
+  removals: async (sql) => (await import("../migration/sql.mjs")).migrationRemovals(sql),
   // The manifest is read only when a migration removes something.
   render: async (ctx, environment) => renderEnvironment(await checkoutManifest(ctx, "main"), environment),
 };
