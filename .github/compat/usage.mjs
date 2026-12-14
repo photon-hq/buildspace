@@ -64,12 +64,12 @@ export function childEnv(extra = {}, env = process.env) {
 
 /**
  * One line saying why an install failed: the package manager's error code line
- * (ERR_PNPM_*, npm ERR!, error:) rather than only "Command failed: <command>",
+ * (ERR_PNPM_*, npm error, npm ERR!, error:) rather than only "Command failed: <command>",
  * which is all a caller logging the first line of the message would show.
  */
 export function installFailure(error) {
   const output = `${error.stdout ?? ""}\n${error.stderr ?? ""}`;
-  const reason = output.split("\n").map((line) => line.trim()).find((line) => /ERR_PNPM_|npm ERR!|^error:/i.test(line));
+  const reason = output.split("\n").map((line) => line.trim()).find((line) => /ERR_PNPM_|^npm (ERR!|error) |^error:/i.test(line));
   const command = String(error.message ?? "install failed").split("\n")[0];
   return reason ? `${reason.slice(0, 400)} (${command})` : command;
 }

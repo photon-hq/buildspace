@@ -483,6 +483,7 @@ test("a failed install names the package manager's error, not only the command",
     "ERR_PNPM_FETCH_404  GET https://registry.npmjs.org/@buf/x/-/x-1.tgz: Not Found - 404 (Command failed: corepack pnpm install --frozen-lockfile)",
   );
   assert.match(installFailure(failure("", "npm ERR! code E401\n")), /^npm ERR! code E401 \(Command failed/);
+  assert.match(installFailure(failure("", "npm error code E401\nnpm error Unable to authenticate\n")), /^npm error code E401 \(Command failed/);
   assert.equal(installFailure(failure("nothing useful")), "Command failed: corepack pnpm install --frozen-lockfile");
 });
 
