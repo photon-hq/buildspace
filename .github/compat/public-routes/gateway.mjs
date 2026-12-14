@@ -91,8 +91,8 @@ export function edge(rendered) {
           const match = route.match.trim();
           declared.push({
             ingress: object.metadata?.name, namespace: object.metadata?.namespace, match,
-            // Traefik's default priority is the rule's length.
-            priority: route.priority ?? match.length, test: compileRule(match),
+            // Traefik's default priority (unset or 0) is the rule's length.
+            priority: route.priority || match.length, test: compileRule(match),
             middlewares: route.middlewares ?? [], services: route.services ?? [],
           });
         }
@@ -100,20 +100,25 @@ export function edge(rendered) {
   }
   const rules = declared.map((rule) => {
     const stripOf = (middleware) => strips.get(`${middleware.namespace ?? rule.namespace}/${middleware.name}`);
-    const firstStrip = rule.middlewares.findIndex(stripOf);
     const firstGuard = rule.middlewares.findIndex((middleware) => guarded({ middlewares: [middleware] }));
     return {
       ...rule,
       app: rule.services.map((service) => owners.get(`${service.namespace ?? rule.namespace}/${service.name}`)).find(Boolean),
       strip: rule.middlewares.flatMap((middleware) => stripOf(middleware) ?? []),
-      // Middlewares run in order: a guard before the strip sends the authorizer the unstripped path.
-      guardBeforeStrip: firstGuard >= 0 && firstStrip >= 0 && firstGuard < firstStrip,
+      // Middlewares run in order: the authorizer sees the path only the strips before its guard changed.
+      guardStrips: firstGuard < 0 ? [] : rule.middlewares.slice(0, firstGuard).map(stripOf).filter(Boolean),
     };
   }).sort((a, b) => b.priority - a.priority);
   // TypeID prefixes the routes' patterns ask for: what a sample path segment tries.
   const prefixes = [...new Set(rules.flatMap((rule) => rule.match.match(/pho_[a-z]+_/g) ?? []))].sort();
   return { rules, prefixes };
 }
+
+/** The path a rule's guard sends the authorizer for a request path: each earlier stripPrefix removes its first matching prefix. */
+export const authorizerPath = (rule, path) => rule.guardStrips.reduce((current, prefixes) => {
+  const prefix = prefixes.find((entry) => current.startsWith(entry));
+  return prefix === undefined ? current : `/${current.slice(prefix.length).replace(/^\//, "")}`;
+}, path);
 
 /** Where an app's rules listen: { host, prefix } with the prefix Traefik strips before the app sees the path. */
 export function entrances({ rules }, app) {
@@ -144,7 +149,7 @@ export function samples(path, prefixes, limit = 20000) {
   const PARAM = /(?<=\/):[A-Za-z_][A-Za-z0-9_]*(\{[^}]*\})?\??/;
   let paths = [path.replace(/\*/g, "x")];
   while (PARAM.test(paths[0]) && paths.length < limit) paths = paths.flatMap((current) => values.map((value) => current.replace(PARAM, value)));
-  return paths.slice(0, limit).map((current) => current.replace(new RegExp(PARAM.source, "g"), "0"));
+  return Object.assign(paths.slice(0, limit).map((current) => current.replace(new RegExp(PARAM.source, "g"), "0")), { truncated: paths.length > limit || PARAM.test(paths[0]) });
 }
 
 /** authorizer's policy.yaml routes: [{ name, methods: "any" | [...], path, subtree, except }]. */

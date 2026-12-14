@@ -1009,11 +1009,14 @@ every commit the environment may run must admit the method and path.
 - A route is reported when Traefik sends it nowhere (`not-routed`), to another
   app (`routed-elsewhere`), or to the authorizer, which admits no route for it
   (`not-authorized`).
-- Undecided: a rule that matches on headers, query or client address, an app
-  whose rules name no `Host`, a path or router the reading cannot follow, an
-  app that did not render, and a `policy.yaml` that cannot be read.
+- Undecided: a rule that matches on headers, query or client address, a route
+  that reaches none of an app's hosts while one of its rules names no `Host`,
+  a route with more ID combinations than the 20000 sample paths, a path or
+  router the reading cannot follow (a `let` path included), an app that did
+  not render, and a `policy.yaml` that cannot be read.
 - Not checked: the policy's `subjects`. A route the authorizer admits only for
-  some subjects still answers 403 to the others.
+  some subjects still answers 403 to the others. An `.all()` route is checked
+  as `GET`.
 
 #### Cache
 

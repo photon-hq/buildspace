@@ -13,7 +13,7 @@
 // for some subjects still answers 403 to the others, and passes here.
 import { checkoutManifest, mapLimit, renderEnvironment } from "../manifest.mjs";
 import { ROOTS } from "../running.mjs";
-import { admits, edge, entrances, guarded, pick, policyRoutes, samples } from "../public-routes/gateway.mjs";
+import { admits, authorizerPath, edge, entrances, guarded, pick, policyRoutes, samples } from "../public-routes/gateway.mjs";
 
 export const AUTHORIZER = "authorizer";
 const POLICY_PATH = "policy.yaml";
@@ -23,14 +23,15 @@ const short = (sha) => (sha ?? "").slice(0, 7);
 async function candidateSources(ctx, commit = ctx.commit) {
   // Loaded when used: it needs TypeScript, which only this check's job installs.
   const { isSource } = await import("../public-routes/routes.mjs");
-  const paths = (await ctx.git("ls-tree", "-r", "--name-only", commit)).split("\n").filter(isSource);
+  const paths = (await ctx.git("ls-tree", "-r", "--name-only", "-z", commit)).split("\0").filter(isSource);
   const texts = await mapLimit(paths, 16, (path) => ctx.git("show", `${commit}:${path}`));
   return new Map(paths.map((path, i) => [path, texts[i]]));
 }
 
 /**
  * Where one route's requests go in an environment: { reached: [{ entrance, rule, path }] } on
- * this app, else { elsewhere: { app, ingress, host } } or { undecided: { ingress, host } } or {}.
+ * this app, else { elsewhere: { app, ingress, host } } or { undecided: { ingress, host } } or {}, with
+ * `truncated` when not every sample path was tried.
  */
 export function trace(gateway, doors, appName, route) {
   const method = route.method === "ALL" ? "GET" : route.method;
@@ -39,14 +40,22 @@ export function trace(gateway, doors, appName, route) {
   let undecided;
   const paths = samples(route.path, gateway.prefixes);
   for (const entrance of doors) {
+    let found;
     for (const path of paths) {
       const result = pick(gateway, { host: entrance.host, method, path: entrance.prefix + path });
-      if (result.rule?.app === appName) { reached.push({ entrance, rule: result.rule, path }); break; }
+      if (result.rule?.app === appName) {
+        // The app sees the route's path only when the winning rule strips this entrance's prefix.
+        if (entrance.prefix && !result.rule.strip.includes(entrance.prefix)) { undecided ??= { ingress: result.rule.ingress, host: entrance.host }; continue; }
+        if (!found || (guarded(result.rule) && !guarded(found.rule))) reached.push((found = { entrance, rule: result.rule, path }));
+        // An unguarded match keeps looking: another ID shape may reach a guarded rule the authorizer must admit.
+        if (guarded(result.rule)) break;
+        continue;
+      }
       if (result.rule) elsewhere ??= { app: result.rule.app ?? "?", ingress: result.rule.ingress, host: entrance.host };
       if (result.undecided) undecided ??= { ingress: result.undecided.ingress, host: entrance.host };
     }
   }
-  return reached.length ? { reached } : { elsewhere, undecided };
+  return reached.length ? { reached } : { elsewhere, undecided, truncated: paths.truncated };
 }
 
 /** authorizer's routes at every commit an environment may run: { versions: [{ sha, routes }] } or { error }. */
@@ -82,14 +91,18 @@ export function evaluateEnvironment({ environment, apps, gateway, policy, extrac
       if (rule) inconclusive.push({ kind: "entrance-unknown", key: `${environment}/${app}`, app, environment, ingress: rule.ingress });
       continue;
     }
+    // A rule of the app's that names no Host: a route that reaches none of the sampled entrances may still reach it there.
+    const hostless = gateway.rules.find((entry) => entry.app === app && !entry.test.hosts.length);
     for (const source of extracted.apps) {
       const traced = source.routes.map((route) => ({ route, ...trace(gateway, doors, app, route) }));
       if (!traced.some((entry) => entry.reached)) continue;
       publicApps.add(source.location);
-      for (const { route, reached, elsewhere, undecided } of traced) {
+      for (const { route, reached, elsewhere, undecided, truncated } of traced) {
         const where = { app, environment, method: route.method, path: route.path, location: route.location, key: `${environment}/${app}/${route.method} ${route.path}` };
         if (!reached) {
           if (undecided) inconclusive.push({ kind: "rule-undecided", ...where, ingress: undecided.ingress, host: undecided.host });
+          else if (hostless) inconclusive.push({ kind: "entrance-unknown", ...where, ingress: hostless.ingress });
+          else if (truncated) inconclusive.push({ kind: "samples-truncated", ...where });
           else findings.push(elsewhere ? { kind: "routed-elsewhere", ...where, to: elsewhere } : { kind: "not-routed", ...where });
           continue;
         }
@@ -99,7 +112,7 @@ export function evaluateEnvironment({ environment, apps, gateway, policy, extrac
         if (!policy.versions) continue;
         const method = route.method === "ALL" ? "GET" : route.method;
         const requests = reached.filter((entry) => guarded(entry.rule))
-          .map((entry) => ({ method, path: entry.rule.guardBeforeStrip ? entry.entrance.prefix + entry.path : entry.path }));
+          .map((entry) => ({ method, path: authorizerPath(entry.rule, entry.entrance.prefix + entry.path) }));
         const denied = policy.versions.filter((version) => requests.some((request) => !admits(version.routes, request))).map((version) => version.sha);
         if (denied.length) findings.push({ kind: "not-authorized", ...where, hosts, shas: denied });
       }
@@ -154,9 +167,11 @@ export function publicRoutes(overrides = {}) {
       }
       // A route this change adds to an app no environment routes to: internal, or public before its IngressRoute lands.
       if (ctx.base) {
-        const before = new Set((await deps.extract(await deps.sources(ctx, ctx.base))).apps.flatMap((app) => app.routes.map(signature)));
+        // Per app, by its file: a line shift is not a new route, and another app's route is not this one's.
+        const file = (app) => app.location.replace(/:\d+$/, "");
+        const before = new Set((await deps.extract(await deps.sources(ctx, ctx.base))).apps.flatMap((app) => app.routes.map((route) => `${file(app)} ${signature(route)}`)));
         for (const app of extracted.apps) {
-          const added = publicApps.has(app.location) ? [] : app.routes.map(signature).filter((route) => !before.has(route));
+          const added = publicApps.has(app.location) ? [] : app.routes.map(signature).filter((route) => !before.has(`${file(app)} ${route}`));
           if (added.length) inconclusive.push({ kind: "app-unrouted", key: `unrouted/${app.location}`, location: app.location, routes: added });
         }
       }
@@ -190,8 +205,12 @@ const GUIDANCE = {
     action: "Check the route by hand, or exempt this finding",
   }),
   "entrance-unknown": (finding) => ({
-    problem: `${finding.environment} Traefik sends requests to ${finding.app} (IngressRoute \`${finding.ingress}\`), but no rule names a \`Host\` to try them on`,
+    problem: `${finding.environment} Traefik sends requests to ${finding.app} through IngressRoute \`${finding.ingress}\`, whose rule names no \`Host\` to try ${finding.method ? request(finding) : "its routes"} on`,
     action: "Check the app's routes by hand, or exempt this entry",
+  }),
+  "samples-truncated": (finding) => ({
+    problem: `None of the sample paths tried for ${request(finding)} reach ${finding.app} in ${finding.environment}, and not every combination of its IDs was tried`,
+    action: "Check the route by hand, or exempt this finding",
   }),
   "app-unrouted": (finding) => ({
     problem: `This change adds ${(finding.routes ?? []).map((route) => `\`${route}\``).join(", ")} to an app no environment's Traefik routes to`,

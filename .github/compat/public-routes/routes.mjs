@@ -32,8 +32,18 @@ const isBasePath = (node) => ts.isCallExpression(node) && ts.isPropertyAccessExp
 /** A handler argument: what tells a Hono registration from an HTTP client's `.get(url, options)`. */
 const isHandler = (node) => node && (ts.isSpreadElement(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node));
 
-/** `/a/` + `/b` → `/a/b`; Hono treats a trailing slash on a mount as none. */
-export const joinPath = (prefix, path) => (`${prefix.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}`).replace(/(.)\/+$/, "$1");
+/** `/a/` + `/b` → `/a/b`: a mount's trailing slash is none, a route's own one stays (Hono is strict by default). */
+export const joinPath = (prefix, path) => {
+  const joined = `${prefix.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}`.replace(/(.)\/+$/, "$1");
+  return path.length > 1 && path.endsWith("/") ? `${joined}/` : joined;
+};
+
+/** Hono serves `/a/:b?` as `/a` and `/a/:b`. */
+const optional = (path) => (/\/:[^/]+\?$/.test(path) ? [path.replace(/\/:[^/]+\?$/, "") || "/", path.replace(/\?$/, "")] : [path]);
+
+/** A `const` binding: a `let` or `var` may hold another value by the time a route registers. */
+const isConst = (declaration) => ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
+  && Boolean(declaration.parent.flags & ts.NodeFlags.Const);
 
 /**
  * `files`: Map<path, text>. Returns { apps: [{ location, routes: [{ method, path, location }] }], unresolved: [{ location, reason, app? }] }.
@@ -143,11 +153,11 @@ export function extractRoutes(files) {
     if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
     if (ts.isIdentifier(node)) {
       const declaration = declarationOf(node);
-      return declaration && ts.isVariableDeclaration(declaration) ? stringOf(declaration.initializer, depth + 1) : undefined;
+      return declaration && isConst(declaration) ? stringOf(declaration.initializer, depth + 1) : undefined;
     }
     if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
       const declaration = declarationOf(node.expression);
-      const object = declaration && ts.isVariableDeclaration(declaration) ? unwrap(declaration.initializer) : undefined;
+      const object = declaration && isConst(declaration) ? unwrap(declaration.initializer) : undefined;
       const property = object && ts.isObjectLiteralExpression(object)
         && object.properties.find((entry) => ts.isPropertyAssignment(entry) && entry.name.getText() === node.name.text);
       return property ? stringOf(property.initializer, depth + 1) : undefined;
@@ -199,7 +209,9 @@ export function extractRoutes(files) {
         if ((name === "route" && args.length === 2) || (name === "basePath" && args.length === 1)) {
           const creation = creationOf(node.expression.expression);
           const prefix = stringOf(args[0]);
-          const mounted = name === "basePath" ? node : creationOf(args[1]);
+          // A basePath app shares its root's route table: mounting it mounts the root's routes, base paths included.
+          let mounted = name === "basePath" ? node : creationOf(args[1]);
+          for (let up; name === "route" && mounted && isBasePath(mounted) && (up = creationOf(mounted.expression.expression));) mounted = up;
           if (creation && mounted && prefix !== undefined) {
             router(creation).mounts.push({ prefix, router: mounted });
             router(mounted).mounted = true;
@@ -207,7 +219,9 @@ export function extractRoutes(files) {
         } else if (METHODS.has(name)) {
           const [methodArg, pathArg, ...rest] = name === "on" ? args : [undefined, ...args];
           const creation = rest.length ? creationOf(node.expression.expression) : undefined;
-          if (creation || isHandler(rest.at(-1))) {
+          // Two or more arguments after the path and no options object: middleware and a named handler, not an HTTP client.
+          const handlers = isHandler(rest.at(-1)) || (rest.length >= 2 && !rest.some((arg) => ts.isObjectLiteralExpression(arg)));
+          if (creation || handlers) {
             const paths = strings(pathArg);
             const methods = name === "on" ? strings(methodArg)?.map((method) => method.toUpperCase()) : [name.toUpperCase()];
             if (creation && paths && methods)
@@ -233,7 +247,7 @@ export function extractRoutes(files) {
       if (path.has(current)) return;
       path.add(current);
       const node = routers.get(current);
-      for (const route of node.routes) routes.push({ ...route, path: joinPath(prefix, route.path) });
+      for (const route of node.routes) for (const path of optional(joinPath(prefix, route.path))) routes.push({ ...route, path });
       for (const issue of node.unresolved) unresolved.push({ ...issue, app: entry.location });
       for (const mount of node.mounts) walk(mount.router, joinPath(prefix, mount.prefix));
       path.delete(current);

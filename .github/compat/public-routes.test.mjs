@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicRoutes } from "./checks/public-routes.mjs";
-import { admits, compileRule, edge, entrances, policyRoutes, samples } from "./public-routes/gateway.mjs";
+import { admits, authorizerPath, compileRule, edge, entrances, policyRoutes, samples } from "./public-routes/gateway.mjs";
 import { extractRoutes, isSource } from "./public-routes/routes.mjs";
 
 const routesOf = (files) => extractRoutes(new Map(Object.entries(files)));
@@ -40,7 +40,7 @@ test("routes are read across modules: chains, mounts, constants, templates and .
   assert.equal(apps[0].location, "apps/api/src/app.ts:7");
   assert.deepEqual(flat(apps[0]), [
     "DELETE /v1/workspaces/:id/users/:userId/name", "GET /v1/ping", "GET /v1/workspaces/:id/users",
-    "PATCH /v1/workspaces/:id/users/:userId", "POST /v1/workspaces/:id/spaces", "PUT /v1/workspaces/:id/users/:userId/name",
+    "PATCH /v1/workspaces/:id/users/:userId", "POST /v1/workspaces/:id/spaces/", "PUT /v1/workspaces/:id/users/:userId/name",
   ]);
   assert.equal(apps[0].routes.find((route) => route.method === "PATCH").location, "apps/api/src/users/routes.ts:8");
   // An HTTP client's `.get(url, options)` is no route, and nothing was left unread.
@@ -59,6 +59,21 @@ test("basePath prefixes what is registered on it; one router mounted twice serve
   });
   assert.equal(apps.length, 1);
   assert.deepEqual(flat(apps[0]), ["GET /health", "GET /v1/a/items", "GET /v1/b/items", "GET /v1/users"]);
+});
+
+test("optional params, a child's base path, const-only paths, and named handlers on an unknown router", () => {
+  const { apps, unresolved } = routesOf({
+    "src/app.ts": `
+      const child = new Hono().basePath("/v1").get("/users", (c) => c.text(""));
+      let path = "/old";
+      path = "/new";
+      const app = createApp().route("/api", child).get("/animals/:type?", (c) => c.text(""));
+      app.get(path, (c) => c.text(""));
+      export const register = (router) => router.get("/v1/x", auth, handler);
+      export const read = (http) => http.get("/v1/y", options);`,
+  });
+  assert.deepEqual(flat(apps[0]), ["GET /animals", "GET /animals/:type", "GET /api/v1/users"]);
+  assert.deepEqual(unresolved.map((issue) => [issue.location, issue.reason.split(" ")[0]]), [["src/app.ts:7", "registered"], ["src/app.ts:6", "path"]]);
 });
 
 test("what the reading cannot follow is unresolved, tied to its app when it has one", () => {
@@ -135,12 +150,26 @@ test("an app's entrances are the hosts and stripped prefixes of the rules sendin
   assert.equal(gateway.rules.find((rule) => rule.ingress === "oauth").priority, "Host(`oauth.x`) && Path(`/oauth2/register`)".length);
 });
 
+test("priority 0 is Traefik's default; the authorizer sees the path only the strips before its guard changed", () => {
+  const strip = (name, prefix) => ({ kind: "Middleware", metadata: { namespace: "web", name }, spec: { stripPrefix: { prefixes: [prefix] } } });
+  const gateway = edge(new Map([["web", [service("web", "web"), strip("api", "/api"), strip("edge", "/edge"), ingress("web", "web", [
+    { match: "Host(`a.x`) && PathPrefix(`/api/edge/x`)", priority: 0, middlewares: [{ name: "api" }, ...guardedMw, { name: "edge" }], services: [{ name: "web" }] },
+    { match: "Host(`a.x`) && PathPrefix(`/`)", priority: 1, services: [{ name: "web" }] },
+  ])]]]));
+  assert.equal(gateway.rules[0].priority, "Host(`a.x`) && PathPrefix(`/api/edge/x`)".length);
+  assert.equal(authorizerPath(gateway.rules[0], "/api/edge/x"), "/edge/x");
+  assert.equal(authorizerPath(gateway.rules[1], "/api/edge/x"), "/api/edge/x");
+});
+
 test("sample paths try every ID shape a pattern may ask for", () => {
   assert.deepEqual(samples("/v1/:a/x/:b{[0-9]+}/*", ["pho_team_"]).slice(0, 3), ["/v1/0/x/0/x", `/v1/0/x/pho_team_${"0".repeat(26)}/x`, `/v1/0/x/pho_team_${"0".repeat(64)}/x`]);
   assert.equal(samples("/v1/:a/:b/:c", ["pho_a_", "pho_b_"], 10).length, 10);
   assert.ok(samples("/v1/:a/:b/:c", ["pho_a_", "pho_b_"], 10).every((path) => !path.includes(":")));
   // Hono reads a parameter only at a segment's start.
-  assert.deepEqual(samples("/v1/:id/members:batchGet", []), ["/v1/0/members:batchGet"]);
+  assert.deepEqual([...samples("/v1/:id/members:batchGet", [])], ["/v1/0/members:batchGet"]);
+  // Past the limit the rest is untried, and says so.
+  assert.equal(samples("/v1/:a/:b/:c", ["pho_a_", "pho_b_"], 10).truncated, true);
+  assert.equal(samples("/v1/:a", ["pho_a_"]).truncated, false);
 });
 
 test("authorizer policy: methods, one-segment params, subtrees and their exceptions", () => {
@@ -256,6 +285,32 @@ test("every host of a Host matcher is an entrance; rules without one are undecid
   assert.ok(check.guidance["entrance-unknown"](result.inconclusive[0]).problem);
 });
 
+test("a route no sampled entrance reaches stays undecided while the app has a rule without a Host", async () => {
+  const rendered = new Map([["web", [service("web", "web"), ingress("web", "web", [
+    { match: "Host(`api.x`) && Path(`/health`)", services: [{ name: "web" }] },
+    { match: "HostRegexp(`^r\\..+$`) && Path(`/report`)", services: [{ name: "web" }] },
+  ])]]]);
+  const extracted = { apps: [{ location: "src/app.ts:1", routes: [route("GET", "/health"), route("GET", "/report")] }], unresolved: [] };
+  const result = await checkWith(extracted, rendered).evaluate(fakeCtx({ apps: ["web"], deployments: { staging: { web: {} } } }));
+  assert.deepEqual(result.findings, []);
+  assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.path]), [["entrance-unknown", "/report"]]);
+});
+
+test("an unguarded match keeps looking for a guarded one; a winning rule that keeps the entrance's prefix is undecided", async () => {
+  const rendered = new Map([["web", [service("web", "web"),
+    { kind: "Middleware", metadata: { namespace: "web", name: "strip-api" }, spec: { stripPrefix: { prefixes: ["/api"] } } },
+    ingress("web", "web", [
+      { match: "Host(`api.x`) && PathRegexp(`^/items/pho_item_[0-9]+$`)", priority: 200, middlewares: guardedMw, services: [{ name: "web" }] },
+      { match: "Host(`api.x`) && PathPrefix(`/items`)", priority: 100, services: [{ name: "web" }] },
+      { match: "Host(`app.x`) && PathPrefix(`/api`)", priority: 100, middlewares: [{ name: "strip-api" }], services: [{ name: "web" }] },
+      { match: "Host(`app.x`) && PathPrefix(`/api/reports`)", priority: 300, services: [{ name: "web" }] },
+    ])]]]);
+  const extracted = { apps: [{ location: "src/app.ts:1", routes: [route("GET", "/items/:id"), route("GET", "/reports")] }], unresolved: [] };
+  const result = await checkWith(extracted, rendered).evaluate(fakeCtx({ apps: ["web"], deployments: { staging: { web: {}, authorizer: { repository: "example/authorizer" } } }, readFile: async () => "routes: []\n" }));
+  assert.deepEqual(result.findings.map((finding) => [finding.kind, finding.path, finding.hosts]), [["not-authorized", "/items/:id", ["api.x"]]]);
+  assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.path, finding.host]), [["rule-undecided", "/reports", "app.x"]]);
+});
+
 test("a guard before the strip makes the authorizer judge the unstripped path", async () => {
   const rendered = environment();
   const browser = rendered.get("messages")[2].spec.routes[1];
@@ -268,14 +323,17 @@ test("a guard before the strip makes the authorizer judge the unstripped path", 
 
 test("a pull request's new routes in an app no environment routes to are reported", async () => {
   const base = "b".repeat(40);
-  const internal = (...routes) => ({ apps: [{ location: "apps/worker/src/app.ts:5", routes }], unresolved: [] });
-  const before = internal(route("POST", "/internal/run"));
+  const internal = (...routes) => ({ apps: [{ location: "apps/worker/src/app.ts:5", routes }, { location: "apps/cron/src/app.ts:3", routes: [route("GET", "/status")] }], unresolved: [] });
+  // A route another app already had is still new in this one.
+  const before = { apps: [{ location: "apps/worker/src/app.ts:2", routes: [route("POST", "/internal/run"), route("GET", "/status")] }], unresolved: [] };
   const after = internal(route("POST", "/internal/run"), route("GET", "/v1/reports"));
   const check = publicRoutes({ sources: async (ctx, commit = ctx.commit) => commit, extract: async (commit) => (commit === base ? before : after),
     checkout: async () => "manifest", render: async () => environment() });
   const result = await check.evaluate(fakeCtx({ base }));
   assert.deepEqual(result.findings, []);
-  assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.routes]), [["app-unrouted", ["GET /v1/reports"]]]);
+  assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.location, finding.routes]), [
+    ["app-unrouted", "apps/worker/src/app.ts:5", ["GET /v1/reports"]], ["app-unrouted", "apps/cron/src/app.ts:3", ["GET /status"]],
+  ]);
   assert.match(check.guidance["app-unrouted"](result.inconclusive[0]).problem, /`GET \/v1\/reports`/);
   // A promotion has no base: nothing is new.
   assert.deepEqual((await check.evaluate(fakeCtx())).inconclusive, []);
