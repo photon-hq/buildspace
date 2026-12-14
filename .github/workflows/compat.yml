@@ -538,10 +538,11 @@ jobs:
       contents: read
       packages: read
       id-token: write
-    # One at a time: a later run finds what an earlier one stored.
+    # One at a time: a later run finds what an earlier one stored. Each run
+    # reads what is deployed now, so only the newest waiting run is kept;
+    # queueing every deploy's run falls hours behind.
     concurrency:
       group: compat-produce
-      queue: max
     steps:
       - name: Fetch the tools of this workflow's commit
         timeout-minutes: 2
