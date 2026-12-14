@@ -1178,20 +1178,26 @@ Local tests: `node --test .github/compat/*.test.mjs .github/compat/config-check/
   repositories, and their release is a `vX.Y.Z` tag (see
   [Package Stage and Promote](#package-stage-and-promote)). Every such crate in
   `Cargo.lock`, transitive ones included, must resolve from a `vX.Y.Z` tag at an
-  exact stable version; a `rev`, a branch or a staging tag fails. The tag must
-  be a published release, not a draft or prerelease, and must still point at
-  the commit `Cargo.lock` resolved. Each workspace package's own declarations
-  (normal, dev, build and target dependencies, inherited ones included) must
-  pin that tag with an exact `=X.Y.Z` version, the line the release notes
-  print. Path dependencies are source in the same commit; their dependencies
-  are still audited.
+  exact stable version; a branch, a short `rev` or a staging tag fails. The tag
+  must be a published release, not a draft or prerelease, and must still point
+  at the commit `Cargo.lock` resolved. Each workspace package's own
+  declarations (normal, dev, build and target dependencies, inherited ones
+  included) must pin that tag with an exact `=X.Y.Z` version, the line the
+  release notes print. Path dependencies are source in the same commit; their
+  dependencies are still audited.
+- **Cargo commit pins:** a crate may instead be pinned to a full 40-character
+  commit SHA, for a repository that publishes no release tags:
+  `rev = "<sha>"` with no `tag` or `branch`, and no version requirement. It
+  passes only when that commit is on its repository's default branch, so a
+  commit that exists only on a pull request branch fails. The crate's own
+  version must still be stable.
 - Uses the caller's token with `contents: read` and `packages: read`. The calling
   repository needs read access to its internal packages. No Buf or AWS token.
-- Verifying a crate's release reads its repository, which the job token cannot
-  do for another private repository. Pass `crates-token`, a token with
-  `contents: read` in the repositories the internal crates come from. Without
-  it those crates are reported as Unknown and the check fails. A source with no
-  internal crates needs no such token.
+- Verifying a crate's release or commit reads its repository, which the job
+  token cannot do for another private repository. Pass `crates-token`, a token
+  with `contents: read` in the repositories the internal crates come from.
+  Without it those crates are reported as Unknown and the check fails. A source
+  with no internal crates needs no such token.
 - Reports the package/version/results tables in the Actions summary and fails on
   blockers or unknown registry or release results. Kargo runs it once in
   production-ready.
@@ -1199,7 +1205,10 @@ Local tests: `node --test .github/compat/*.test.mjs .github/compat/config-check/
   workflow (`github.sha`: a pull request's merge commit or a merge queue
   commit) with the version rules only. It makes no registry or release
   lookups, so it needs only `contents: read`; the release check still verifies
-  publication. An org ruleset can require it on every repository.
+  publication. A crate pinned to a commit is still checked against its
+  repository's default branch, with `crates-token` or else `github-token`,
+  which reads public repositories. An org ruleset can require it on every
+  repository.
 
 ```yaml
 steps:

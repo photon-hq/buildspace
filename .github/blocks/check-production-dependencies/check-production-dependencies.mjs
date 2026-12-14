@@ -4,7 +4,7 @@ import { dirname, join, matchesGlob, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import semver from "semver";
-import { auditCrates, fetchCrateRelease } from "./internal-crates.mjs";
+import { auditCrates, fetchCrateCommit, fetchCrateRelease } from "./internal-crates.mjs";
 import { fetchPackageMetadata, INTERNAL_PREFIX } from "./internal-packages.mjs";
 import { parsePnpmLockfile, parseToml, parseYaml as parse } from "./lockfiles.mjs";
 
@@ -440,13 +440,14 @@ function inspectPnpmGraph({
  * source has is audited: its pnpm workspace, its Cargo workspace, or both. A
  * pull request check applies the version rules only: it makes no registry or
  * release lookups, which the release check still makes, and a source with
- * neither workspace has nothing to check.
+ * neither workspace has nothing to check. Both check that a crate pinned to a
+ * commit has that commit on its repository's default branch.
  */
 export async function auditProductionDependencies(
   inputs,
   loadMetadata = fetchPackageMetadata,
   loadRelease = fetchCrateRelease,
-  { pullRequest = false } = {}
+  { pullRequest = false, loadCommit = fetchCrateCommit } = {}
 ) {
   const errors = [];
   const report = { source: inputs.source, pullRequest };
@@ -456,7 +457,11 @@ export async function auditProductionDependencies(
     errors.push(...audit.errors);
   }
   if (inputs.cargo) {
-    const audit = await auditCrates(inputs.cargo, pullRequest ? null : loadRelease);
+    const audit = await auditCrates(
+      inputs.cargo,
+      pullRequest ? null : loadRelease,
+      loadCommit
+    );
     report.crates = audit.crates;
     errors.push(...audit.errors);
   }
@@ -523,12 +528,14 @@ async function auditPackages(inputs, loadMetadata) {
 export async function checkProductionDependencies(
   inputs,
   loadMetadata = fetchPackageMetadata,
-  loadRelease = fetchCrateRelease
+  loadRelease = fetchCrateRelease,
+  loadCommit = fetchCrateCommit
 ) {
   const report = await auditProductionDependencies(
     inputs,
     loadMetadata,
-    loadRelease
+    loadRelease,
+    { loadCommit }
   );
   if (report.errors.length)
     throw new Error(
@@ -589,8 +596,8 @@ export function renderProductionReport({
       "",
       ...(crates.length ? [] : ["Cargo.lock resolves no internal crates.", ""]),
       pullRequest
-        ? "Prod means Cargo.lock resolves the crate at an exact stable version from a `vX.Y.Z` release tag of its repository. Includes direct and transitive crates fetched from the owner's GitHub repositories. The release check also verifies that the tag is a published release at the resolved commit."
-        : "Prod means Cargo.lock resolves the crate at an exact stable version from a `vX.Y.Z` release tag of its repository, and that tag is a published release at the resolved commit. Includes direct and transitive crates fetched from the owner's GitHub repositories. Unknown means the release could not be verified.",
+        ? "Prod means Cargo.lock resolves the crate at an exact stable version from a `vX.Y.Z` release tag of its repository, or from a full commit SHA on its repository's default branch. Includes direct and transitive crates fetched from the owner's GitHub repositories. The release check also verifies that the tag is a published release at the resolved commit. Unknown means the commit could not be verified."
+        : "Prod means Cargo.lock resolves the crate at an exact stable version from a `vX.Y.Z` release tag of its repository, and that tag is a published release at the resolved commit, or from a full commit SHA on its repository's default branch. Includes direct and transitive crates fetched from the owner's GitHub repositories. Unknown means the release or commit could not be verified.",
       ""
     );
   return [

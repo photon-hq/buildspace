@@ -2,9 +2,12 @@ import { join } from "node:path/posix";
 import semver from "semver";
 
 // Internal crates have no registry: Cargo fetches them from the owner's GitHub
-// repositories, and a crate's release is a vX.Y.Z tag of its repository.
+// repositories, and a crate's release is a vX.Y.Z tag of its repository. A pin
+// to a full commit SHA is merged code once that commit is on the repository's
+// default branch, which covers a repository that publishes no release tags.
 export const INTERNAL_OWNER = "photon-hq";
 const RELEASE_TAG = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const COMMIT = /^[0-9a-f]{40}$/;
 const EXACT_STABLE = /^=(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const REPOSITORY = /^[a-z0-9-]+\/[a-z0-9._-]+$/;
 const TABLES = [
@@ -56,6 +59,7 @@ function lockedSource(source) {
   return {
     repository,
     tag: pin.rev == null && pin.branch == null ? pin.tag : undefined,
+    rev: pin.tag == null && pin.branch == null ? pin.rev : undefined,
     reference: reference(pin),
     commit: url.hash.slice(1),
   };
@@ -94,11 +98,13 @@ export function inspectCrates({ lockfile, manifests }) {
         `${row.name}@${row.version}: must be an exact stable production version`
       );
     }
-    if (!RELEASE_TAG.test(row.tag ?? "")) {
+    // Cargo.lock records a full rev pin as ?rev=<sha>#<sha>.
+    const committed = COMMIT.test(row.rev ?? "") && row.rev === row.commit;
+    if (!RELEASE_TAG.test(row.tag ?? "") && !committed) {
       row.production = false;
-      row.reason = "Not a release tag";
+      row.reason = "Not a release tag or commit";
       errors.add(
-        `${row.name}@${row.version}: Cargo.lock resolves ${row.repository} at ${row.reference}, not a release tag vX.Y.Z`
+        `${row.name}@${row.version}: Cargo.lock resolves ${row.repository} at ${row.reference}, not a release tag vX.Y.Z or a full commit SHA`
       );
     }
     crates.push(row);
@@ -136,10 +142,29 @@ export function inspectCrates({ lockfile, manifests }) {
               RELEASE_TAG.test(dependency.tag ?? "") &&
               dependency.rev === undefined &&
               dependency.branch === undefined;
+            // The commit fixes the code, so a commit pin needs no version.
+            const committed =
+              COMMIT.test(dependency.rev ?? "") &&
+              dependency.tag === undefined &&
+              dependency.branch === undefined;
+            if (committed) {
+              if (
+                !crates.some(
+                  (row) =>
+                    row.name === crate &&
+                    row.repository === repository &&
+                    row.rev === dependency.rev
+                )
+              )
+                errors.add(
+                  `${subject} at rev ${dependency.rev} has no matching Cargo.lock package`
+                );
+              continue;
+            }
             const exact = EXACT_STABLE.test(dependency.version ?? "");
             if (!pinned)
               errors.add(
-                `${subject} must pin a release tag vX.Y.Z of ${repository}, not ${reference(dependency)}`
+                `${subject} must pin a release tag vX.Y.Z or a full commit SHA of ${repository}, not ${reference(dependency)}`
               );
             if (!exact)
               errors.add(
@@ -167,18 +192,11 @@ export function inspectCrates({ lockfile, manifests }) {
   return { errors: [...errors].sort(), crates };
 }
 
-/**
- * The release a tag names, or null when the repository has none: whether it is
- * a draft or prerelease, and the commit its tag points at. Throws when the
- * repository cannot be read, so a missing permission never reads as unreleased.
- */
-export async function fetchCrateRelease(repository, tag) {
-  if (!REPOSITORY.test(repository) || !RELEASE_TAG.test(tag))
-    throw new Error(`Not an internal crate release: ${repository} ${tag}`);
+function repositoryReader(repository) {
   const token = process.env.CRATES_TOKEN;
   if (!token)
-    throw new Error("CRATES_TOKEN is required to read internal crate releases");
-  const get = (path, accept) =>
+    throw new Error("CRATES_TOKEN is required to read internal crate repositories");
+  return (path, accept = "application/vnd.github+json") =>
     fetch(
       `${process.env.GITHUB_API_URL || "https://api.github.com"}/repos/${repository}${path}`,
       {
@@ -192,14 +210,28 @@ export async function fetchCrateRelease(repository, tag) {
         signal: AbortSignal.timeout(30_000),
       }
     );
-  const release = await get(`/releases/tags/${tag}`, "application/vnd.github+json");
+}
+
+// GitHub also answers 404 for a private repository the token cannot read.
+const unreadable = (response) =>
+  new Error(
+    `repository returned HTTP ${response.status}; the token must be able to read its contents`
+  );
+
+/**
+ * The release a tag names, or null when the repository has none: whether it is
+ * a draft or prerelease, and the commit its tag points at. Throws when the
+ * repository cannot be read, so a missing permission never reads as unreleased.
+ */
+export async function fetchCrateRelease(repository, tag) {
+  if (!REPOSITORY.test(repository) || !RELEASE_TAG.test(tag))
+    throw new Error(`Not an internal crate release: ${repository} ${tag}`);
+  const get = repositoryReader(repository);
+  const release = await get(`/releases/tags/${tag}`);
   if (release.status === 404) {
-    // GitHub also answers 404 for a private repository the token cannot read.
-    const visible = await get("", "application/vnd.github+json");
+    const visible = await get("");
     if (visible.ok) return null;
-    throw new Error(
-      `repository returned HTTP ${visible.status}; the token must be able to read its contents`
-    );
+    throw unreadable(visible);
   }
   if (!release.ok)
     throw new Error(`release ${tag} returned HTTP ${release.status}`);
@@ -213,18 +245,67 @@ export async function fetchCrateRelease(repository, tag) {
 }
 
 /**
- * Return a full report even when some pins or release lookups fail. Without a
- * loader, as in a pull request check, a release tag pin passes unverified.
+ * Whether a commit is on its repository's default branch, and that branch's
+ * name. Throws when the repository cannot be read, so a missing permission
+ * never reads as unmerged.
  */
-export async function auditCrates(cargo, loadRelease = fetchCrateRelease) {
+export async function fetchCrateCommit(repository, commit) {
+  if (!REPOSITORY.test(repository) || !COMMIT.test(commit))
+    throw new Error(`Not an internal crate commit: ${repository} ${commit}`);
+  const get = repositoryReader(repository);
+  const visible = await get("");
+  if (!visible.ok) throw unreadable(visible);
+  const { default_branch: branch } = await visible.json();
+  // The commit is on the branch when the branch is identical to it or ahead
+  // of it, which the comparison reports as the commit being behind.
+  const comparison = await get(
+    `/compare/${encodeURIComponent(branch)}...${commit}?per_page=1`
+  );
+  // A commit the repository does not have is not on its default branch.
+  if (comparison.status === 404) return { branch, merged: false };
+  if (!comparison.ok)
+    throw new Error(`comparing ${commit} with ${branch} returned HTTP ${comparison.status}`);
+  const { status } = await comparison.json();
+  return { branch, merged: status === "identical" || status === "behind" };
+}
+
+/**
+ * Return a full report even when some pins or lookups fail. Without a release
+ * loader, as in a pull request check, a release tag pin passes unverified; a
+ * commit pin is always checked against its repository's default branch.
+ */
+export async function auditCrates(
+  cargo,
+  loadRelease = fetchCrateRelease,
+  loadCommit = fetchCrateCommit
+) {
   const inspected = inspectCrates(cargo);
   const errors = new Set(inspected.errors);
-  // One lookup per release, shared by every crate resolved from it.
+  // One lookup per release or commit, shared by every crate resolved from it.
   const releases = new Map();
+  const commits = new Map();
   await Promise.all(
     inspected.crates
       .filter((row) => row.production === null)
       .map(async (row) => {
+        if (row.rev) {
+          const key = `${row.repository} ${row.commit}`;
+          if (!commits.has(key))
+            commits.set(key, loadCommit(row.repository, row.commit));
+          try {
+            const { branch, merged } = await commits.get(key);
+            row.production = merged;
+            row.reason = merged ? "Commit on the default branch" : "Commit not merged";
+            if (!merged)
+              errors.add(
+                `${row.name}@${row.version}: ${row.repository} commit ${row.commit} is not on its default branch ${branch}`
+              );
+          } catch (error) {
+            row.reason = "Commit lookup failed";
+            errors.add(`${row.repository}: ${error.message}`);
+          }
+          return;
+        }
         if (!loadRelease) {
           Object.assign(row, { production: true, reason: "Release tag" });
           return;
@@ -257,7 +338,7 @@ export async function auditCrates(cargo, loadRelease = fetchCrateRelease) {
       })
   );
   const crates = inspected.crates
-    .map(({ tag, commit, ...row }) => row)
+    .map(({ tag, rev, commit, ...row }) => row)
     .sort(
       (a, b) =>
         a.name.localeCompare(b.name) ||
