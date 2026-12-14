@@ -37,7 +37,7 @@ async function candidateSources(ctx, commit = ctx.commit) {
 /**
  * Where one route's requests go in an environment: { reached: [{ entrance, rule, path }] } on
  * this app, else { elsewhere: { app, ingress, host } } or { undecided: { ingress, host } } or {}, with
- * `truncated` when not every sample path was tried.
+ * `truncated` when not every ID shape the route accepts was tried.
  */
 export function trace(gateway, doors, appName, route) {
   const method = route.method === "ALL" ? "GET" : route.method;
@@ -61,7 +61,7 @@ export function trace(gateway, doors, appName, route) {
       if (result.undecided) undecided ??= { ingress: result.undecided.ingress, host: entrance.host };
     }
   }
-  return reached.length ? { reached } : { elsewhere, undecided, truncated: paths.truncated };
+  return reached.length ? { reached, truncated: paths.truncated } : { elsewhere, undecided, truncated: paths.truncated };
 }
 
 /** authorizer's routes at every commit an environment may run: { versions: [{ sha, routes }] } or { error }. */
@@ -75,7 +75,10 @@ async function authorizerPolicy(ctx, environment) {
     for (const sha of commits) {
       const text = await ctx.readFile(deployment.repository, sha, POLICY_PATH);
       if (!text) return { error: `no ${POLICY_PATH} at \`${short(sha)}\`` };
-      versions.push({ sha, routes: policyRoutes(text) });
+      const routes = policyRoutes(text);
+      const bad = routes.find((route) => typeof route.path !== "string" || !(route.methods === "any" || (Array.isArray(route.methods) && route.methods.every((method) => typeof method === "string"))));
+      if (bad) return { error: `${POLICY_PATH} at \`${short(sha)}\` has a route (${bad.name ?? "unnamed"}) without a path or methods this check reads` };
+      versions.push({ sha, routes });
     }
     return { versions };
   } catch (error) {
@@ -87,8 +90,8 @@ async function authorizerPolicy(ctx, environment) {
 const fileOf = (location) => location.replace(/:\d+$/, "");
 
 /**
- * Which deployed apps run a Hono app's source: every one when the environment runs one app,
- * else those whose `roles` paths in the config cover its file (maybe none).
+ * Which of the repository's apps run a Hono app's source: its only app, else those whose
+ * `roles` paths in the config cover its file (maybe none).
  */
 export const servedBy = (apps, config, location) => (apps.length < 2 ? apps
   : apps.filter((app) => Object.values(config?.apps?.[app]?.roles ?? {}).some((role) => role.paths.some((glob) => matchesGlob(fileOf(location), glob)))));
@@ -108,22 +111,30 @@ export function evaluateEnvironment({ environment, apps, gateway, policy, extrac
       continue;
     }
     // A rule of the app's that names no Host: a route that reaches none of the sampled entrances may still reach it there.
-    const hostless = gateway.rules.find((entry) => entry.app === app && !entry.test.hosts.length);
+    const hostless = gateway.rules.find((entry) => entry.app === app && (!entry.test.hosts.length || entry.test.unsampled));
     for (const source of extracted.apps) {
       if (!serves(app, source)) continue;
       const traced = source.routes.map((route) => ({ route, ...trace(gateway, doors, app, route) }));
-      if (!traced.some((entry) => entry.reached)) continue;
+      if (!traced.some((entry) => entry.reached)) {
+        // Not proven public, but a rule of the app's may match: say so, without findings.
+        for (const { route, undecided } of traced)
+          if (undecided) inconclusive.push({ kind: "rule-undecided", app, environment, method: route.method, path: route.path, location: route.location,
+            key: `${environment}/${app}/${route.method} ${route.path}`, ingress: undecided.ingress, host: undecided.host });
+        continue;
+      }
       publicApps.add(source.location);
       for (const { route, reached, elsewhere, undecided, truncated } of traced) {
         const where = { app, environment, method: route.method, path: route.path, location: route.location, key: `${environment}/${app}/${route.method} ${route.path}` };
         if (!reached) {
           if (undecided) inconclusive.push({ kind: "rule-undecided", ...where, ingress: undecided.ingress, host: undecided.host });
           else if (hostless) inconclusive.push({ kind: "entrance-unknown", ...where, ingress: hostless.ingress });
-          else if (truncated) inconclusive.push({ kind: "samples-truncated", ...where });
+          else if (truncated) inconclusive.push({ kind: "samples-incomplete", ...where });
           else findings.push(elsewhere ? { kind: "routed-elsewhere", ...where, to: elsewhere } : { kind: "not-routed", ...where });
           continue;
         }
         const hosts = [...new Set(reached.filter((entry) => guarded(entry.rule)).map((entry) => entry.entrance.host))];
+        // Only unguarded matches among the samples tried: an untried ID shape may still reach a guarded rule.
+        if (!hosts.length && truncated) inconclusive.push({ kind: "samples-incomplete", ...where });
         if (!hosts.length) continue;
         needsPolicy = true;
         if (!policy.versions) continue;
@@ -175,13 +186,14 @@ export function publicRoutes(overrides = {}) {
             inconclusive.push({ kind: "app-unrendered", key: `${environment}/${app}`, app, environment, reason: objects?.error ?? "not in application-manifest" });
         }
         // Several apps: each Hono app is checked against the apps the config maps it to; one it maps to none is undecided.
-        const owners = new Map(extracted.apps.filter((source) => source.routes.length).map((source) => [source.location, servedBy(apps, ctx.config, source.location)]));
+        // Owners among all the repository's apps, then those this environment runs: an app absent here owns nothing here.
+        const owners = new Map(extracted.apps.filter((source) => source.routes.length).map((source) => [source.location, servedBy(ctx.apps, ctx.config, source.location)]));
         for (const [location, served] of owners)
-          if (!served.length && apps.length > 1 && !unmapped.has(location)) {
+          if (!served.length && ctx.apps.length > 1 && !unmapped.has(location)) {
             unmapped.add(location);
-            inconclusive.push({ kind: "app-unmapped", key: `unmapped/${location}`, environment, location, apps });
+            inconclusive.push({ kind: "app-unmapped", key: `unmapped/${location}`, environment, location, apps: ctx.apps });
           }
-        const serves = (app, source) => owners.get(source.location)?.includes(app) ?? false;
+        const serves = (app, source) => (owners.get(source.location)?.includes(app) ?? false) && apps.includes(app);
         const result = evaluateEnvironment({ environment, apps, gateway: edge(rendered), policy: await authorizerPolicy(ctx, environment), extracted, serves });
         findings.push(...result.findings);
         inconclusive.push(...result.inconclusive);
@@ -228,15 +240,15 @@ const GUIDANCE = {
   }),
   "rule-undecided": (finding) => ({
     problem: `Whether ${finding.environment} Traefik sends ${request(finding)} to ${finding.app} depends on a header, query or client matcher of IngressRoute \`${finding.ingress}\` on ${finding.host}`,
-    action: "Check the route by hand, or exempt this finding",
+    action: "Check the route by hand",
   }),
   "entrance-unknown": (finding) => ({
     problem: `${finding.environment} Traefik sends requests to ${finding.app} through IngressRoute \`${finding.ingress}\`, whose rule names no \`Host\` to try ${finding.method ? request(finding) : "its routes"} on`,
-    action: "Check the app's routes by hand, or exempt this entry",
+    action: "Check the app's routes by hand",
   }),
-  "samples-truncated": (finding) => ({
-    problem: `None of the sample paths tried for ${request(finding)} reach ${finding.app} in ${finding.environment}, and not every combination of its IDs was tried`,
-    action: "Check the route by hand, or exempt this finding",
+  "samples-incomplete": (finding) => ({
+    problem: `Not every ID shape ${request(finding)} accepts was tried in ${finding.environment}, and the samples tried do not settle whether it reaches ${finding.app}, or through the authorizer`,
+    action: "Check the route by hand",
   }),
   "app-unmapped": (finding) => ({
     problem: `This repository deploys ${(finding.apps ?? []).join(", ")} in ${finding.environment}, and no app's \`roles\` paths in ${CONFIG_PATH} cover this Hono app, so which one serves its routes is unknown`,
@@ -244,11 +256,11 @@ const GUIDANCE = {
   }),
   "app-unrouted": (finding) => ({
     problem: `This change adds ${(finding.routes ?? []).map((route) => `\`${route}\``).join(", ")} to an app no environment's Traefik routes to`,
-    action: "If the app is meant to be public, route it in application-manifest first; if it is internal, exempt this entry",
+    action: "If the app is meant to be public, route it in application-manifest first; an internal app needs nothing, as this shows only on the pull request that adds the route",
   }),
   "route-unresolved": (finding) => ({
     problem: `Cannot tell which route this registers: ${finding.reason}`,
-    action: "Register routes on a router this repository creates, with constant paths, or exempt this entry",
+    action: "Register routes on a router this repository creates, with constant paths, or check them by hand",
   }),
   "policy-unavailable": (finding) => ({
     problem: `Cannot read the authorizer's ${POLICY_PATH} that ${finding.environment} runs: ${finding.reason}`,

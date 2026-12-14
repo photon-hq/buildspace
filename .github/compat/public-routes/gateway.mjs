@@ -20,13 +20,17 @@ const regexp = (source) => { try { return new RegExp(source); } catch { return u
  */
 export function compileRule(rule) {
   const compiled = parse(rule);
-  return Object.assign((req) => compiled.test(req), { hosts: compiled.hosts });
+  return Object.assign((req) => compiled.test(req), { hosts: compiled.hosts, unsampled: compiled.unsampled });
 }
 
-/** { test, hosts }: hosts are those of the Host matchers no `!` negates, where the rule listens. */
+/**
+ * { test, hosts, unsampled }: hosts are those of the Host matchers no `!` negates, where the rule
+ * listens; `unsampled` when it may also listen on hosts no literal names (a HostRegexp).
+ */
 function parse(rule) {
-  const undecided = { test: () => null, hosts: [] };
+  const undecided = { test: () => null, hosts: [], unsampled: true };
   const hosts = [];
+  let unsampled = false;
   const tokens = [];
   let end = 0;
   for (let match; (TOKEN.lastIndex = end, match = TOKEN.exec(rule)); end = TOKEN.lastIndex) tokens.push(match[1]);
@@ -35,12 +39,18 @@ function parse(rule) {
     const kind = token.slice(0, token.indexOf("("));
     const args = [...token.matchAll(ARG)].map((arg) => arg[1] ?? arg[2]);
     const pattern = kind.endsWith("Regexp") ? regexp(args[0]) : undefined;
-    if (kind === "Host" && !negated) hosts.push(...args);
+    // Traefik v3's request matchers take one argument; v2's lists are a rule v3 does not load.
+    if (["Host", "HostRegexp", "Method", "Path", "PathPrefix", "PathRegexp"].includes(kind) && args.length !== 1) {
+      if (kind.startsWith("Host") && !negated) unsampled = true;
+      return () => null;
+    }
+    if (kind === "Host" && !negated) hosts.push(args[0]);
+    if (kind === "HostRegexp" && !negated) unsampled = true;
     switch (kind) {
-      case "Host": return (req) => args.some((host) => host.toLowerCase() === req.host.toLowerCase());
-      case "Method": return (req) => args.includes(req.method);
-      case "Path": return (req) => args.includes(req.path);
-      case "PathPrefix": return (req) => args.some((prefix) => req.path.startsWith(prefix));
+      case "Host": return (req) => args[0].toLowerCase() === req.host.toLowerCase();
+      case "Method": return (req) => args[0].toUpperCase() === req.method;
+      case "Path": return (req) => args[0] === req.path;
+      case "PathPrefix": return (req) => req.path.startsWith(args[0]);
       case "HostRegexp": return pattern ? (req) => pattern.test(req.host) : () => null;
       case "PathRegexp": return pattern ? (req) => pattern.test(req.path) : () => null;
       default: return () => null;
@@ -67,7 +77,7 @@ function parse(rule) {
     return left;
   };
   const test = either(false);
-  return i === tokens.length ? { test, hosts } : undecided;
+  return i === tokens.length ? { test, hosts, unsampled } : undecided;
 }
 
 /**
@@ -146,10 +156,27 @@ export function pick({ rules }, req) {
 export function samples(path, prefixes, limit = 20000) {
   const values = ["0", ...prefixes.flatMap((prefix) => [`${prefix}${"0".repeat(26)}`, `${prefix}${"0".repeat(64)}`])];
   // Hono reads a parameter only at a segment's start: `members:batchGet` is literal.
-  const PARAM = /(?<=\/):[A-Za-z_][A-Za-z0-9_]*(\{[^}]*\})?\??/;
-  let paths = [path.replace(/\*/g, "x")];
-  while (PARAM.test(paths[0]) && paths.length < limit) paths = paths.flatMap((current) => values.map((value) => current.replace(PARAM, value)));
-  return Object.assign(paths.slice(0, limit).map((current) => current.replace(new RegExp(PARAM.source, "g"), "0")), { truncated: paths.length > limit || PARAM.test(paths[0]) });
+  const PARAM = /(?<=\/):[A-Za-z_][A-Za-z0-9_]*(?:\{([^}]*)\})?\??/g;
+  const source = path.replace(/\*/g, "x");
+  let truncated = false;
+  let paths = [""];
+  let at = 0;
+  const append = (text) => { paths = paths.map((current) => current + text); };
+  for (const match of source.matchAll(PARAM)) {
+    append(source.slice(at, match.index));
+    at = match.index + match[0].length;
+    // A param's constraint keeps the values it accepts; none accepted leaves "0", and the samples incomplete.
+    const constraint = match[1] === undefined ? undefined : regexp(`^(?:${match[1]})$`);
+    let accepted = constraint ? values.filter((value) => constraint.test(value)) : values;
+    if (!accepted.length || (match[1] !== undefined && !constraint)) [accepted, truncated] = [["0"], true];
+    if (paths.length * accepted.length <= limit) { paths = paths.flatMap((current) => accepted.map((value) => current + value)); continue; }
+    // Past the limit: the first `limit` in order, and "0" for the params after.
+    if (paths.length < limit) paths = paths.flatMap((current) => accepted.map((value) => current + value)).slice(0, limit);
+    else append(accepted[0]);
+    truncated = true;
+  }
+  append(source.slice(at));
+  return Object.assign(paths, { truncated });
 }
 
 /** authorizer's policy.yaml routes: [{ name, methods: "any" | [...], path, subtree, except }]. */

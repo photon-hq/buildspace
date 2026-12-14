@@ -70,10 +70,12 @@ test("optional params, a child's base path, const-only paths, and named handlers
       const app = createApp().route("/api", child).get("/animals/:type?", (c) => c.text(""));
       app.get(path, (c) => c.text(""));
       export const register = (router) => router.get("/v1/x", auth, handler);
-      export const read = (http) => http.get("/v1/y", options);`,
+      export const read = (http) => http.get("/v1/y", options);
+      const at = "/old", second = "/old";
+      export const mount = ({ path: at }, [second]) => app.get(at, (c) => c.text("")).get(second, (c) => c.text(""));`,
   });
   assert.deepEqual(flat(apps[0]), ["GET /animals", "GET /animals/:type", "GET /api/v1/users"]);
-  assert.deepEqual(unresolved.map((issue) => [issue.location, issue.reason.split(" ")[0]]), [["src/app.ts:7", "registered"], ["src/app.ts:6", "path"]]);
+  assert.deepEqual(unresolved.map((issue) => [issue.location, issue.reason.split(" ")[0]]), [["src/app.ts:7", "registered"], ["src/app.ts:6", "path"], ["src/app.ts:10", "path"], ["src/app.ts:10", "path"]]);
 });
 
 test("what the reading cannot follow is unresolved, tied to its app when it has one", () => {
@@ -117,7 +119,14 @@ test("Traefik rules: boolean logic, regexps, and matchers a sample cannot satisf
   assert.equal(compileRule("Host(`a`) || QueryRegexp(`q`, `.*`)")({ host: "a", method: "GET", path: "/" }), true);
   assert.equal(compileRule("Host(`a`) && Unreadable(")({ host: "a", method: "GET", path: "/" }), null);
   // Where a rule listens: the hosts no `!` negates, however it is written.
-  assert.deepEqual(compileRule("Host(`a`, \"b\") && !Host(`c`) && ! Host(`d`) && !(Host(`e`) || !Host(`f`))").hosts, ["a", "b", "f"]);
+  assert.deepEqual(compileRule("(Host(`a`) || Host(\"b\")) && !Host(`c`) && ! Host(`d`) && !(Host(`e`) || !Host(`f`))").hosts, ["a", "b", "f"]);
+  // Traefik v3: a method is matched in upper case; a matcher with several arguments is v2 syntax v3 does not load.
+  assert.equal(compileRule("Host(`a`) && Method(`post`)")({ host: "a", method: "POST", path: "/" }), true);
+  const v2 = compileRule("Host(`a`, `b`) && PathPrefix(`/`)");
+  assert.equal(v2({ host: "a", method: "GET", path: "/" }), null);
+  assert.deepEqual([v2.hosts, v2.unsampled], [[], true]);
+  // A host branch no literal names: the rule may listen where no sample goes.
+  assert.equal(compileRule("(Host(`a`) && Path(`/h`)) || (HostRegexp(`^r[.]x$`) && Path(`/r`))").unsampled, true);
 });
 
 const ingress = (namespace, name, routes) => ({ kind: "IngressRoute", metadata: { namespace, name }, spec: { routes: routes.map((route) => ({ kind: "Rule", ...route })) } });
@@ -162,7 +171,14 @@ test("priority 0 is Traefik's default; the authorizer sees the path only the str
 });
 
 test("sample paths try every ID shape a pattern may ask for", () => {
-  assert.deepEqual(samples("/v1/:a/x/:b{[0-9]+}/*", ["pho_team_"]).slice(0, 3), ["/v1/0/x/0/x", `/v1/0/x/pho_team_${"0".repeat(26)}/x`, `/v1/0/x/pho_team_${"0".repeat(64)}/x`]);
+  assert.deepEqual([...samples("/v1/:a/x/:b/*", ["pho_team_"]).slice(0, 3)], ["/v1/0/x/0/x", `/v1/0/x/pho_team_${"0".repeat(26)}/x`, `/v1/0/x/pho_team_${"0".repeat(64)}/x`]);
+  // A constraint keeps only the values it accepts; none accepted makes the samples incomplete.
+  assert.deepEqual([...samples("/v1/:a/x/:b{[0-9]+}", ["pho_team_"])], ["/v1/0/x/0", `/v1/pho_team_${"0".repeat(26)}/x/0`, `/v1/pho_team_${"0".repeat(64)}/x/0`]);
+  assert.equal(samples("/items/:kind{[a-z]+}", []).truncated, true);
+  // The limit applies while expanding: 51 values for four params stop at 20000 within the third, the fourth is "0".
+  const many = Array.from({ length: 25 }, (_, i) => `pho_${String.fromCharCode(97 + i)}_`);
+  const capped = samples("/v1/:a/:b/:c/:d", many);
+  assert.deepEqual([capped.length, capped.truncated, capped[0], capped.at(-1).endsWith("/0")], [20000, true, "/v1/0/0/0/0", true]);
   assert.equal(samples("/v1/:a/:b/:c", ["pho_a_", "pho_b_"], 10).length, 10);
   assert.ok(samples("/v1/:a/:b/:c", ["pho_a_", "pho_b_"], 10).every((path) => !path.includes(":")));
   // Hono reads a parameter only at a segment's start.
@@ -275,7 +291,7 @@ test("a route reaches its app only with the TypeID each of its IDs asks for", as
 
 test("every host of a Host matcher is an entrance; rules without one are undecided", async () => {
   const rendered = new Map([["web", [service("web", "web"), ingress("web", "web", [
-    { match: "Host(`a.x`, \"b.x\") && !(Host(`c.x`)) && PathPrefix(`/v1`)", services: [{ name: "web" }] },
+    { match: "(Host(`a.x`) || Host(\"b.x\")) && !(Host(`c.x`)) && PathPrefix(`/v1`)", services: [{ name: "web" }] },
   ])]], ["edge", [service("edge", "edge"), ingress("edge", "edge", [{ match: "HostRegexp(`^.+\\.x$`)", services: [{ name: "edge" }] }])]]]);
   assert.deepEqual(entrances(edge(rendered), "web"), [{ host: "a.x", prefix: "" }, { host: "b.x", prefix: "" }]);
   const extracted = { apps: [{ location: "src/app.ts:1", routes: [route("GET", "/v1/x")] }], unresolved: [] };
@@ -338,6 +354,40 @@ test("with several deployed apps, each Hono app is checked only against the apps
   const none = await check.evaluate(ctx(undefined));
   assert.deepEqual(none.findings, []);
   assert.deepEqual(none.inconclusive.map((finding) => finding.kind), ["app-unmapped", "app-unmapped"]);
+});
+
+test("what the samples or the policy cannot settle is undecided, not passed or failed", async () => {
+  const rendered = new Map([["web", [service("web", "web"), ingress("web", "web", [
+    { match: "Host(`api.x`) && PathPrefix(`/items`)", services: [{ name: "web" }] },
+    { match: "Host(`api.x`) && PathRegexp(`^/items/[a-z]+$`)", priority: 500, middlewares: guardedMw, services: [{ name: "web" }] },
+    { match: "Host(`api.x`) && PathPrefix(`/admin`)", priority: 700, middlewares: guardedMw, services: [{ name: "web" }] },
+  ])]], ["stream", [service("stream", "stream"), ingress("stream", "stream", [
+    { match: "Host(`api.x`) && Path(`/stream`) && Header(`Upgrade`, `websocket`)", priority: 600, services: [{ name: "stream" }] },
+  ])]]]);
+  const ctx = (apps, readFile = async () => "routes: []\n") => fakeCtx({ apps, readFile,
+    deployments: { staging: Object.fromEntries([...apps.map((app) => [app, {}]), ["authorizer", { repository: "example/authorizer" }]]) } });
+  // `:kind{[a-z]+}` takes no sample value: only the unguarded rule is reached, which settles nothing about the guarded one.
+  const items = { apps: [{ location: "src/app.ts:1", routes: [route("GET", "/items/:kind{[a-z]+}")] }], unresolved: [] };
+  const incomplete = await checkWith(items, rendered).evaluate(ctx(["web"]));
+  assert.deepEqual([incomplete.findings, incomplete.inconclusive.map((finding) => finding.kind)], [[], ["samples-incomplete"]]);
+  // An app whose only route depends on a header: undecided, even with no route proven reachable.
+  const stream = { apps: [{ location: "src/app.ts:1", routes: [route("GET", "/stream")] }], unresolved: [] };
+  const header = await checkWith(stream, rendered).evaluate(ctx(["stream"]));
+  assert.deepEqual(header.inconclusive.map((finding) => [finding.kind, finding.path]), [["rule-undecided", "/stream"]]);
+  // A policy route this check cannot read leaves the policy unavailable instead of crashing.
+  const plain = { apps: [{ location: "src/app.ts:1", routes: [route("GET", "/admin")] }], unresolved: [] };
+  const broken = await checkWith(plain, rendered).evaluate(ctx(["web"], async () => "routes:\n  - name: odd\n    match: { methods: any }\n"));
+  assert.deepEqual(broken.inconclusive.map((finding) => [finding.kind, finding.reason]), [["policy-unavailable", "policy.yaml at `aaaaaaa` has a route (odd) without a path or methods this check reads"]]);
+});
+
+test("ownership is decided among all the repository's apps, then limited to those the environment runs", async () => {
+  const rendered = new Map([["web", [service("web", "web"), ingress("web", "web", [{ match: "Host(`web.x`) && PathPrefix(`/`)", middlewares: guardedMw, services: [{ name: "web" }] }])]]]);
+  const extracted = { apps: [{ location: "apps/admin/src/app.ts:3", routes: [route("GET", "/health")] }], unresolved: [] };
+  const config = { apps: { web: { roles: { web: { paths: ["apps/web/**"] } } }, admin: { roles: { admin: { paths: ["apps/admin/**"] } } } } };
+  // Staging runs only web: admin's code is not web's.
+  const result = await checkWith(extracted, rendered).evaluate(fakeCtx({ apps: ["web", "admin"], config, readFile: async () => "routes: []\n",
+    deployments: { staging: { web: {}, authorizer: { repository: "example/authorizer" } } } }));
+  assert.deepEqual(result, { findings: [], inconclusive: [], unmet: [] });
 });
 
 test("a guard before the strip makes the authorizer judge the unstripped path", async () => {

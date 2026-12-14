@@ -29,6 +29,11 @@ const isCreation = (node) =>
 
 const isBasePath = (node) => ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "basePath";
 
+/** Whether a binding name (an identifier, or a destructuring pattern) binds `name`. */
+const binds = (binding, name) => (ts.isIdentifier(binding) ? binding.text === name
+  : (ts.isObjectBindingPattern(binding) || ts.isArrayBindingPattern(binding))
+    && binding.elements.some((element) => !ts.isOmittedExpression(element) && binds(element.name, name)));
+
 /** A handler argument: what tells a Hono registration from an HTTP client's `.get(url, options)`. */
 const isHandler = (node) => node && (ts.isSpreadElement(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node));
 
@@ -101,7 +106,7 @@ export function extractRoutes(files) {
   const declarationOf = (identifier) => {
     const name = identifier.text;
     for (let node = identifier.parent; node; node = node.parent) {
-      if (ts.isFunctionLike(node) && node.parameters.some((parameter) => ts.isIdentifier(parameter.name) && parameter.name.text === name)) return undefined;
+      if (ts.isFunctionLike(node) && node.parameters.some((parameter) => binds(parameter.name, name))) return undefined;
       if (!ts.isBlock(node) && !ts.isSourceFile(node)) continue;
       for (const statement of node.statements) {
         if (ts.isFunctionDeclaration(statement) && statement.name?.text === name) return statement;
