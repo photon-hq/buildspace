@@ -117,6 +117,11 @@ export async function evaluatePayload({ gate, resolve, inventory, fileAt, ref, r
     const peers = await Promise.all(view.entries.map(current));
     const decision = gate.evaluateCompatibility(candidates, [...peers, ...candidates], peers);
     const peerErrors = new Set(peers.flatMap((peer) => (peer.errors ?? []).map((error) => `${peer.id}: ${error}`)));
+    // The model only reports a peer's errors when it reads or writes; one with
+    // neither (a stand-in for an image main does not name) is undecided here.
+    for (const peer of peers)
+      if (peer.errors?.length && !peer.reads && !peer.writes)
+        for (const message of peer.errors) inconclusive.push({ kind: "unresolved", app: peer.id, environment, message: first(message) });
     for (const failure of decision.failures) {
       const unknown = UNKNOWN_BASELINE.exec(failure)?.groups;
       if (peerErrors.has(failure) || unknown) {

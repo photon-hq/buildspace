@@ -145,7 +145,7 @@ test("every message the gate writes is classified; a running image's unknown sup
   ];
   const w = world({ [sender.id]: writer([V1, V2]) }, {
     gate: { evaluateCompatibility: () => ({ blocked: true, failures }) },
-    capabilities: { [`${webhook.id}@${sha(2)}`]: { errors: [failures[1].slice(webhook.id.length + 2)] } },
+    capabilities: { [`${webhook.id}@${sha(2)}`]: { reads: [], errors: [failures[1].slice(webhook.id.length + 2)] } },
   });
   const result = await run(w, sender.repository, ["staging"]);
   assert.deepEqual(result.findings.map((finding) => [finding.kind, finding.marker ?? finding.message]), [
@@ -155,6 +155,12 @@ test("every message the gate writes is classified; a running image's unknown sup
   assert.deepEqual(result.unmet, [{ type: "payload-read", environment: "staging", marker: V2 }]);
   assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.app]), [["unresolved", webhook.id], ["unresolved", sender.id]]);
   assert.match(aerialPayload().guidance.incompatible(result.findings[1]).problem, /^staging: sender: Application emits/);
+});
+
+test("a running peer known only by its errors is undecided, not passed", async () => {
+  const w = world({ [sender.id]: writer([V1, V2]) }, { capabilities: { [`${webhook.id}@${sha(2)}`]: { errors: ["registry read failed"] } } });
+  const result = await run(w, sender.repository, ["staging"]);
+  assert.deepEqual(result.inconclusive, [{ kind: "unresolved", app: webhook.id, environment: "staging", message: "registry read failed" }]);
 });
 
 test("without the gate the check is undecided", async () => {
