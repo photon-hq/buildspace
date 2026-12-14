@@ -29,7 +29,7 @@
             "additionalProperties": { "type": "string", "minLength": 1 }
           },
           "roles": {
-            "description": "Which code each role runs, when one image runs as several roles.",
+            "description": "Which code each role runs, when one image runs as several roles. Public routes also reads the paths of every role of an app as the code that app runs, when the repository deploys several apps.",
             "type": "object",
             "additionalProperties": {
               "type": "object",
@@ -83,7 +83,7 @@
         "additionalProperties": false,
         "required": ["check", "reason"],
         "properties": {
-          "check": { "enum": ["running-commit", "config", "call-allowlist", "provider-readiness", "proto-compat", "aerial-payload", "migration"] },
+          "check": { "enum": ["running-commit", "config", "call-allowlist", "provider-readiness", "proto-compat", "aerial-payload", "migration", "public-routes"] },
           "key": { "type": "string" },
           "location": { "type": "string", "description": "A path glob" },
           "app": { "type": "string" },

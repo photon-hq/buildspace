@@ -24,6 +24,7 @@ import config from "./config.mjs";
 import migration from "./migration.mjs";
 import protoCompat from "./proto-compat.mjs";
 import providerReadiness from "./provider-readiness.mjs";
+import publicRoutes from "./public-routes.mjs";
 import runningCommit from "./running-commit.mjs";
 
-export const CHECKS = [runningCommit, config, callAllowlist, providerReadiness, protoCompat, aerialPayload, migration];
+export const CHECKS = [runningCommit, config, callAllowlist, providerReadiness, protoCompat, aerialPayload, migration, publicRoutes];

@@ -949,6 +949,8 @@ An organization ruleset requires it on pull requests. A repository's
     reads the Aerial marker `marker`.
   - `not-running`: `environment` no longer runs `app` at `commit`, Restate
     revisions included.
+  - `routed`: `environment`'s Traefik sends `method` `path` (a Hono route) to `app`.
+  - `authorized`: the authorizer `environment` runs admits `method` `path`.
 - Reads the caller's code with git, except **Config boot**, which builds the
   commit's images and starts them in containers with no network (see Config
   check), and **Usage**, which installs its dependencies with scripts and
@@ -1134,6 +1136,50 @@ Postgres's own parser (`.github/compat/migration`).
 - Undecided: SQL built at run time, a file that does not parse, an unreadable
   journal or snapshot (one version at a time), and any running version or
   revision whose commit cannot be read. None of them is ever called safe.
+
+#### Public routes
+
+Every HTTP route the repository's Hono apps serve must reach them through the
+target environment's Traefik, and pass the authorizer when Traefik forwards it
+there. The check reads the routes from the source with the TypeScript parser
+(`.github/compat/public-routes`, its own `package.json`): `createApp()` or
+`new Hono()` apps, `createRouter()` chains, `.route()` mounts, `.basePath()`,
+and paths that are constants. It renders application-manifest with
+`kustomize build`, tries each route on every host and stripped prefix of the
+IngressRoutes that send to the app's Services (each `:param` tries `0` and the
+TypeID shapes the rules ask for, those its `{regexp}` accepts), and picks the
+rule as Traefik v3 does (highest priority; a rule's length when it sets none or
+0). A rule whose middlewares include
+an `ops/guarded-*` chain goes through the authorizer, whose `policy.yaml` at
+every commit the environment may run must admit the method and path.
+
+- When the repository deploys one app in the environment, all its Hono apps
+  are that app's. When it deploys several, map each one's directory with the
+  `roles` paths of the app that runs it in `.github/compat.yaml` (and that
+  app's workloads to the role, as the call allowlist reads it); a Hono app is
+  checked only against the apps whose paths cover it. One no app's paths cover
+  is undecided (`app-unmapped`) and gets no findings: which app serves it is
+  never guessed from where its routes land.
+- An app counts as public once one of its routes reaches it; the others are
+  internal and not checked. A pull request's new routes in an app no
+  environment routes to are reported as undecided (`app-unrouted`), in case
+  they are its first public ones; an internal app needs nothing, as it shows
+  only on the pull request that adds them.
+- A route is reported when Traefik sends it nowhere (`not-routed`), to another
+  app (`routed-elsewhere`), or to the authorizer, which admits no route for it
+  (`not-authorized`).
+- Undecided (a hint; exemptions do not apply to it): a rule that matches on
+  headers, query or client address, or uses a matcher with several arguments
+  (v2 syntax), a route that reaches none of an app's hosts while one of its
+  rules may listen on a host no `Host` names, a route whose samples do not
+  cover every ID shape it accepts (more than 20000 combinations, or a
+  `{regexp}` no sample value matches), a path or router the reading cannot
+  follow (a `let` path or a parameter included), an app that did not render,
+  and a `policy.yaml` that cannot be read or has a route without a path or
+  methods.
+- Not checked: the policy's `subjects`. A route the authorizer admits only for
+  some subjects still answers 403 to the others. An `.all()` route is checked
+  as `GET`.
 
 #### Cache
 

@@ -368,6 +368,10 @@ jobs:
           if [[ "$CHECK" == call-allowlist || "$CHECK" == provider-readiness || "$CHECK" == proto-compat ]]; then
             npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/proto-usage" --ignore-scripts --no-audit --no-fund
           fi
+          # Public routes parses the candidate's source with TypeScript.
+          if [[ "$CHECK" == public-routes ]]; then
+            npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/public-routes" --ignore-scripts --no-audit --no-fund
+          fi
           if [[ "$CHECK" == migration ]]; then
             npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/migration" --ignore-scripts --no-audit --no-fund
           fi
@@ -396,7 +400,7 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/compat/collect
       - name: Install checksum-pinned Kustomize
-        if: matrix.check.id == 'call-allowlist' || matrix.check.id == 'migration'
+        if: matrix.check.id == 'call-allowlist' || matrix.check.id == 'migration' || matrix.check.id == 'public-routes'
         timeout-minutes: 2
         run: |
           set -euo pipefail
