@@ -311,6 +311,35 @@ test("an unguarded match keeps looking for a guarded one; a winning rule that ke
   assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.path, finding.host]), [["rule-undecided", "/reports", "app.x"]]);
 });
 
+test("with several deployed apps, each Hono app is checked only against the apps its roles paths map it to", async () => {
+  // web has a guarded catch-all on its own host, which admin's /health would also reach.
+  const rendered = new Map([
+    ["web", [service("web", "web"), ingress("web", "web", [{ match: "Host(`web.x`) && PathPrefix(`/`)", middlewares: guardedMw, services: [{ name: "web" }] }])]],
+    ["admin", [service("admin", "admin"), ingress("admin", "admin", [{ match: "Host(`admin.x`) && PathPrefix(`/`)", services: [{ name: "admin" }] }])]],
+  ]);
+  const extracted = { apps: [
+    { location: "apps/admin/src/app.ts:3", routes: [route("GET", "/health", "apps/admin/src/app.ts:4")] },
+    { location: "apps/web/src/app.ts:3", routes: [route("GET", "/v1/items", "apps/web/src/app.ts:4")] },
+  ], unresolved: [] };
+  const policy = `routes:\n  - name: items\n    match: { methods: any, path: "/v1/items", subtree: true }\n`;
+  const ctx = (config) => fakeCtx({ apps: ["web", "admin"], config, readFile: async () => policy,
+    deployments: { staging: { web: {}, admin: {}, authorizer: { repository: "example/authorizer" } } } });
+  const check = checkWith(extracted, rendered);
+
+  const mapped = await check.evaluate(ctx({ apps: { web: { roles: { web: { paths: ["apps/web/**"] } } }, admin: { roles: { admin: { paths: ["apps/admin/**"] } } } } }));
+  assert.deepEqual(mapped, { findings: [], inconclusive: [], unmet: [] });
+
+  const unmapped = await check.evaluate(ctx({ apps: { web: { roles: { web: { paths: ["apps/web/**"] } } } } }));
+  assert.deepEqual(unmapped.findings, []);
+  assert.deepEqual(unmapped.inconclusive.map((finding) => [finding.kind, finding.location, finding.apps]), [["app-unmapped", "apps/admin/src/app.ts:3", ["web", "admin"]]]);
+  assert.match(check.guidance["app-unmapped"](unmapped.inconclusive[0]).action, /roles\.<role>\.paths/);
+
+  // No mapping at all: nothing is guessed from where routes land.
+  const none = await check.evaluate(ctx(undefined));
+  assert.deepEqual(none.findings, []);
+  assert.deepEqual(none.inconclusive.map((finding) => finding.kind), ["app-unmapped", "app-unmapped"]);
+});
+
 test("a guard before the strip makes the authorizer judge the unstripped path", async () => {
   const rendered = environment();
   const browser = rendered.get("messages")[2].spec.routes[1];

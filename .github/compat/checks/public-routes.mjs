@@ -9,8 +9,14 @@
 // internal and not checked, except that a pull request's new routes in it are
 // reported, in case they are its first public ones.
 //
+// A repository that deploys several apps maps its code to them with the paths
+// of each app's `roles` in .github/compat.yaml; a Hono app no mapping covers
+// is undecided, never matched to an app by where its routes happen to land.
+//
 // The authorizer's `subjects` are not read: a route its policy admits only
 // for some subjects still answers 403 to the others, and passes here.
+import { matchesGlob } from "node:path";
+import { CONFIG_PATH } from "../config.mjs";
 import { checkoutManifest, mapLimit, renderEnvironment } from "../manifest.mjs";
 import { ROOTS } from "../running.mjs";
 import { admits, authorizerPath, edge, entrances, guarded, pick, policyRoutes, samples } from "../public-routes/gateway.mjs";
@@ -77,8 +83,18 @@ async function authorizerPolicy(ctx, environment) {
   }
 }
 
-/** The findings for one environment's edge, given the candidate's apps of routes. */
-export function evaluateEnvironment({ environment, apps, gateway, policy, extracted }) {
+/** The file of a source location (`path:line`). */
+const fileOf = (location) => location.replace(/:\d+$/, "");
+
+/**
+ * Which deployed apps run a Hono app's source: every one when the environment runs one app,
+ * else those whose `roles` paths in the config cover its file (maybe none).
+ */
+export const servedBy = (apps, config, location) => (apps.length < 2 ? apps
+  : apps.filter((app) => Object.values(config?.apps?.[app]?.roles ?? {}).some((role) => role.paths.some((glob) => matchesGlob(fileOf(location), glob)))));
+
+/** The findings for one environment's edge, given the candidate's apps of routes and the deployed apps that run each. */
+export function evaluateEnvironment({ environment, apps, gateway, policy, extracted, serves = () => true }) {
   const findings = [];
   const inconclusive = [];
   const publicApps = new Set();
@@ -94,6 +110,7 @@ export function evaluateEnvironment({ environment, apps, gateway, policy, extrac
     // A rule of the app's that names no Host: a route that reaches none of the sampled entrances may still reach it there.
     const hostless = gateway.rules.find((entry) => entry.app === app && !entry.test.hosts.length);
     for (const source of extracted.apps) {
+      if (!serves(app, source)) continue;
       const traced = source.routes.map((route) => ({ route, ...trace(gateway, doors, app, route) }));
       if (!traced.some((entry) => entry.reached)) continue;
       publicApps.add(source.location);
@@ -147,6 +164,7 @@ export function publicRoutes(overrides = {}) {
       const inconclusive = [];
       const unmet = [];
       const publicApps = new Set();
+      const unmapped = new Set();
       const dir = await deps.checkout(ctx, "main");
       for (const environment of ctx.environments) {
         const rendered = await deps.render(dir, environment);
@@ -156,7 +174,15 @@ export function publicRoutes(overrides = {}) {
           if (!Array.isArray(objects))
             inconclusive.push({ kind: "app-unrendered", key: `${environment}/${app}`, app, environment, reason: objects?.error ?? "not in application-manifest" });
         }
-        const result = evaluateEnvironment({ environment, apps, gateway: edge(rendered), policy: await authorizerPolicy(ctx, environment), extracted });
+        // Several apps: each Hono app is checked against the apps the config maps it to; one it maps to none is undecided.
+        const owners = new Map(extracted.apps.filter((source) => source.routes.length).map((source) => [source.location, servedBy(apps, ctx.config, source.location)]));
+        for (const [location, served] of owners)
+          if (!served.length && apps.length > 1 && !unmapped.has(location)) {
+            unmapped.add(location);
+            inconclusive.push({ kind: "app-unmapped", key: `unmapped/${location}`, environment, location, apps });
+          }
+        const serves = (app, source) => owners.get(source.location)?.includes(app) ?? false;
+        const result = evaluateEnvironment({ environment, apps, gateway: edge(rendered), policy: await authorizerPolicy(ctx, environment), extracted, serves });
         findings.push(...result.findings);
         inconclusive.push(...result.inconclusive);
         for (const app of result.publicApps) publicApps.add(app);
@@ -168,10 +194,10 @@ export function publicRoutes(overrides = {}) {
       // A route this change adds to an app no environment routes to: internal, or public before its IngressRoute lands.
       if (ctx.base) {
         // Per app, by its file: a line shift is not a new route, and another app's route is not this one's.
-        const file = (app) => app.location.replace(/:\d+$/, "");
+        const file = (app) => fileOf(app.location);
         const before = new Set((await deps.extract(await deps.sources(ctx, ctx.base))).apps.flatMap((app) => app.routes.map((route) => `${file(app)} ${signature(route)}`)));
         for (const app of extracted.apps) {
-          const added = publicApps.has(app.location) ? [] : app.routes.map(signature).filter((route) => !before.has(`${file(app)} ${route}`));
+          const added = publicApps.has(app.location) || unmapped.has(app.location) ? [] : app.routes.map(signature).filter((route) => !before.has(`${file(app)} ${route}`));
           if (added.length) inconclusive.push({ kind: "app-unrouted", key: `unrouted/${app.location}`, location: app.location, routes: added });
         }
       }
@@ -211,6 +237,10 @@ const GUIDANCE = {
   "samples-truncated": (finding) => ({
     problem: `None of the sample paths tried for ${request(finding)} reach ${finding.app} in ${finding.environment}, and not every combination of its IDs was tried`,
     action: "Check the route by hand, or exempt this finding",
+  }),
+  "app-unmapped": (finding) => ({
+    problem: `This repository deploys ${(finding.apps ?? []).join(", ")} in ${finding.environment}, and no app's \`roles\` paths in ${CONFIG_PATH} cover this Hono app, so which one serves its routes is unknown`,
+    action: `Add its directory to \`apps.<app>.roles.<role>.paths\` of the app that runs it in ${CONFIG_PATH}, and give that app's workloads the role (\`apps.<app>.workloads.<deployment>.role\`), which the call allowlist reads too`,
   }),
   "app-unrouted": (finding) => ({
     problem: `This change adds ${(finding.routes ?? []).map((route) => `\`${route}\``).join(", ")} to an app no environment's Traefik routes to`,

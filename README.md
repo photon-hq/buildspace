@@ -1002,6 +1002,13 @@ priority; a rule's length when it sets none). A rule whose middlewares include
 an `ops/guarded-*` chain goes through the authorizer, whose `policy.yaml` at
 every commit the environment may run must admit the method and path.
 
+- When the repository deploys one app in the environment, all its Hono apps
+  are that app's. When it deploys several, map each one's directory with the
+  `roles` paths of the app that runs it in `.github/compat.yaml` (and that
+  app's workloads to the role, as the call allowlist reads it); a Hono app is
+  checked only against the apps whose paths cover it. One no app's paths cover
+  is undecided (`app-unmapped`) and gets no findings: which app serves it is
+  never guessed from where its routes land.
 - An app counts as public once one of its routes reaches it; the others are
   internal and not checked. A pull request's new routes in an app no
   environment routes to are reported as undecided (`app-unrouted`), in case
