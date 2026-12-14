@@ -4,7 +4,7 @@
 //     id, title,
 //     mode: "hint" | "required",   // rollout state, set here and nowhere else
 //     environments?: { staging: [...], production: [...] },  // default: the target alone
-//     applies(repo) -> boolean,    // repo: { apps, config, paths, manifest }; false lists it as skipped
+//     applies(repo) -> boolean | Promise<boolean>,  // repo: { repository, apps, config, paths, manifest }; false lists it as skipped
 //     prepare?(ctx) -> json,       // runs in plan; its answer is ctx.prepared (and the jobs' input)
 //     evaluate(ctx) -> { findings, inconclusive, unmet, passed? },
 //     guidance: { <kind>: (finding, ctx) => ({ problem, action }) },
@@ -18,10 +18,12 @@
 // that would change the result, { type, ...fields }, for M4 to re-run on.
 // `passed`, optional, holds what the check confirmed safe, { location, note,
 // key? }: the comment lists it under "Checked and safe".
+import aerialPayload from "./aerial-payload.mjs";
 import callAllowlist from "./call-allowlist.mjs";
 import config from "./config.mjs";
 import migration from "./migration.mjs";
+import protoCompat from "./proto-compat.mjs";
 import providerReadiness from "./provider-readiness.mjs";
 import runningCommit from "./running-commit.mjs";
 
-export const CHECKS = [runningCommit, config, callAllowlist, providerReadiness, migration];
+export const CHECKS = [runningCommit, config, callAllowlist, providerReadiness, protoCompat, aerialPayload, migration];

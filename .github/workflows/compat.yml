@@ -365,7 +365,7 @@ jobs:
           git -C "$RUNNER_TEMP/buildspace" checkout -q FETCH_HEAD
           npm ci --prefix "$RUNNER_TEMP/buildspace/.github/blocks/check-production-dependencies" --ignore-scripts --no-audit --no-fund
           # Only these analyze commits.
-          if [[ "$CHECK" == call-allowlist || "$CHECK" == provider-readiness ]]; then
+          if [[ "$CHECK" == call-allowlist || "$CHECK" == provider-readiness || "$CHECK" == proto-compat ]]; then
             npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/proto-usage" --ignore-scripts --no-audit --no-fund
           fi
           if [[ "$CHECK" == migration ]]; then
@@ -406,7 +406,7 @@ jobs:
           tar -xzf kustomize.tar.gz kustomize
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
       - name: Install checksum-pinned buf
-        if: matrix.check.id == 'provider-readiness'
+        if: matrix.check.id == 'provider-readiness' || matrix.check.id == 'proto-compat'
         timeout-minutes: 2
         run: |
           set -euo pipefail
@@ -417,7 +417,7 @@ jobs:
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
       # Checks only read the cache; Produce, after a deploy, writes it.
       - name: Assume the cache's read role
-        if: env.COMPAT_CACHE_BUCKET != '' && (matrix.check.id == 'call-allowlist' || matrix.check.id == 'provider-readiness')
+        if: env.COMPAT_CACHE_BUCKET != '' && (matrix.check.id == 'call-allowlist' || matrix.check.id == 'provider-readiness' || matrix.check.id == 'proto-compat')
         continue-on-error: true
         timeout-minutes: 1
         uses: aws-actions/configure-aws-credentials@633526dcc9c26211a4282d6d8de3d8b5cb7ad07b
@@ -436,6 +436,26 @@ jobs:
           owner: ${{ github.repository_owner }}
           permission-contents: read
           permission-deployments: read
+      # The Aerial payload gate's code and inventory live in application-manifest:
+      # its main, never the pull request's code. Without it the check is undecided.
+      - name: Fetch the payload gate from application-manifest
+        if: matrix.check.id == 'aerial-payload'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/payload-gate"
+          git init -q "$dir"
+          # Masked, and given to git in its environment, never on its command line.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git -C "$dir" fetch -q --depth 1 https://github.com/photon-hq/application-manifest main
+          git -C "$dir" checkout -q FETCH_HEAD
+          npm ci --prefix "$dir" --ignore-scripts --no-audit --no-fund
+          echo "PAYLOAD_GATE_DIR=$dir" >> "$GITHUB_ENV"
       - name: Run the check
         timeout-minutes: 30
         env:
