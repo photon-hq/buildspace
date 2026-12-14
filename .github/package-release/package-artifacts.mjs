@@ -289,14 +289,20 @@ const USAGE_PATH = "dist/proto-usage.json";
 /**
  * A packed package's files as a consumer installs them, less what every build
  * records anew: the version, the source commit (`gitHead`), and the version its
- * usage list names and the analyzer that made it. Of a file's mode only whether
- * it is executable counts, as in Git: runners pack with different umasks and
- * owners.
+ * usage list names and the analyzer that made it. In `versionFiles`, paths
+ * inside the package that name its version, such as the module an SDK sends
+ * in its User-Agent, the version reads as a placeholder wherever it stands
+ * alone, with no digit, letter, dot, plus or hyphen beside it. Every other
+ * file is compared as it is, so a dependency pin that happens to match the
+ * versions still counts. Of a file's mode only whether it is executable
+ * counts, as in Git: runners pack with different umasks and owners.
  */
-function installedFiles(gzipped, label) {
+function installedFiles(gzipped, label, versionFiles = []) {
   const files = new Map(
     [...regularFiles(gzipped, label)].map(({ name, body, mode }) => [name, { contents: body, executable: (mode & 0o111) !== 0 }])
   );
+  const manifest = files.get("package/package.json");
+  const { version } = manifest ? JSON.parse(manifest.contents.toString("utf8")) : {};
   const without = (path, fields) => {
     const file = files.get(path);
     if (!file) return;
@@ -306,13 +312,22 @@ function installedFiles(gzipped, label) {
   };
   without("package/package.json", ["version", "gitHead"]);
   without(`package/${USAGE_PATH}`, ["package", "tool"]);
+  if (typeof version === "string" && version !== "") {
+    const own = new RegExp(`(?<![0-9A-Za-z.+-])${version.replace(/[.+]/g, "\\$&")}(?![0-9A-Za-z.+-])`, "g");
+    for (const path of versionFiles) {
+      const file = files.get(`package/${path}`);
+      if (!file || path === "package.json") continue;
+      // Latin-1 maps every byte to one character, so any file round-trips.
+      file.contents = Buffer.from(file.contents.toString("latin1").replace(own, "\0version\0"), "latin1");
+    }
+  }
   return files;
 }
 
-/** Whether two packed packages hold the same files, apart from their version and source commit. */
-export function samePackage(packed, released) {
-  const left = installedFiles(packed, "the packed package");
-  const right = installedFiles(released, "the released package");
+/** Whether two packed packages hold the same files, apart from their version (also in `versionFiles`) and source commit. */
+export function samePackage(packed, released, { versionFiles = [] } = {}) {
+  const left = installedFiles(packed, "the packed package", versionFiles);
+  const right = installedFiles(released, "the released package", versionFiles);
   return left.size === right.size && [...left].every(([path, { contents, executable }]) => {
     const other = right.get(path);
     return other?.executable === executable && other.contents.equals(contents);
@@ -328,7 +343,7 @@ export function samePackage(packed, released) {
  * moved `latest`: its tag may name another commit, so this build could never
  * finish it.
  */
-export async function keepRelease({ directory, version, lookup, download }) {
+export async function keepRelease({ directory, version, lookup, download, versionFiles = [] }) {
   const releases = [];
   for (const file of (await readdir(directory)).filter((name) => name.endsWith(".tgz")).sort()) {
     const path = join(directory, file);
@@ -338,7 +353,7 @@ export async function keepRelease({ directory, version, lookup, download }) {
     const latest = metadata["dist-tags"]?.latest;
     if (!released?.dist?.tarball || !semver.valid(latest) || semver.lt(latest, version)) return false;
     const contents = await download(released.dist);
-    if (!samePackage(await readFile(path), contents)) return false;
+    if (!samePackage(await readFile(path), contents, { versionFiles })) return false;
     releases.push({ path, contents });
   }
   if (!releases.length) return false;
