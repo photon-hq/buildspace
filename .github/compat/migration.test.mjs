@@ -348,3 +348,11 @@ test("a journaled migration whose SQL file is missing is undecided", async () =>
   const result = await context({ git: repository({ old, now }), commit: "now", running: { production: ["old"] } });
   assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.location]), [["sql-missing", `${db}/0001_b.sql`]]);
 });
+
+test("an unlabelled revision with an image that names no commit is undecided, even when another container's image does", async () => {
+  const revision = workload("app-old", { images: [`registry/sidecar:sha-${"f".repeat(40)}`, "registry/app@sha256:ee"] });
+  // The resolved image is a commit this repository has and that lacks the column: alone it would call the DROP safe.
+  const git = repository({ ["f".repeat(40)]: commit(dropTags.slice(0, 2), dropFiles, dropSnapshots), relaxed: commit(dropTags.slice(0, 2), dropFiles, dropSnapshots), dropped: commit(dropTags, dropFiles, dropSnapshots) });
+  const result = await context({ git, commit: "dropped", running: { production: ["relaxed"] }, revisions: { production: [revision] } });
+  assert.deepEqual([result.passed, result.inconclusive.map((finding) => [finding.kind, finding.image])], [[], [["revision-unknown", "registry/app@sha256:ee"]]]);
+});

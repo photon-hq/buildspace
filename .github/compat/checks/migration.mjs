@@ -182,7 +182,7 @@ const label = (removal) => removal.op === "drop-column" ? `${bare(removal.table)
 /**
  * Every retained Restate revision of the apps in `environment`: { found: [{ app,
  * revision, sha?, image }], failed: [{ app, reason }] }. Without a version
- * label, every container's commit counts: which container is the service is unknown.
+ * label, every container's image counts, resolved or not: which one is the service is unknown.
  */
 async function retainedRevisions(ctx, environment, deps) {
   const rendered = await deps.render(environment);
@@ -198,9 +198,18 @@ async function retainedRevisions(ctx, environment, deps) {
     for (const workload of workloads(objects).filter(retained)) {
       const images = workload.containers.map((container) => container.image);
       const labelled = revisionCommit(workload);
-      const shas = labelled ? [labelled] : [...new Set(images.map((image) => imageCommit(image, ctx.deployments[environment][app])).filter(Boolean))];
-      if (!shas.length) found.push({ app, revision: workload.name, image: images[0] });
-      for (const sha of shas) found.push({ app, revision: workload.name, sha, image: images[0] });
+      if (labelled) {
+        found.push({ app, revision: workload.name, sha: labelled, image: images[0] });
+        continue;
+      }
+      // An image that names no commit may be the service's: it stays unknown beside the ones that do.
+      const seen = new Set();
+      for (const image of images) {
+        const sha = imageCommit(image, ctx.deployments[environment][app]);
+        if (sha && seen.has(sha)) continue;
+        if (sha) seen.add(sha);
+        found.push({ app, revision: workload.name, sha, image });
+      }
     }
   }
   return { found, failed };
