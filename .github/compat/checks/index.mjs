@@ -21,6 +21,7 @@
 import callAllowlist from "./call-allowlist.mjs";
 import config from "./config.mjs";
 import migration from "./migration.mjs";
+import providerReadiness from "./provider-readiness.mjs";
 import runningCommit from "./running-commit.mjs";
 
-export const CHECKS = [runningCommit, config, callAllowlist, migration];
+export const CHECKS = [runningCommit, config, callAllowlist, providerReadiness, migration];

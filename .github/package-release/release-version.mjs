@@ -206,18 +206,21 @@ export function releaseBump({ from, base, changes }) {
  * which it records. The script can only raise the version the changes asked
  * for, and a warning says when it does. A higher level that leaves the version
  * as it is, such as a major below 1.0.0 after a feature, is still the bump's
- * level, since a changed crate moves by it. `base` is the latest release's
- * version.
+ * level, since a changed crate moves by it. A raised bump records whether a
+ * Release-As asked for more than its changes before the level was raised, so
+ * the level never hides a Release-As nor passes for one. `base` is the latest
+ * release's version.
  */
 export function requireLevel(bump, required, base) {
   if (!required) return bump;
   if (!LEVELS.includes(required))
     throw new Error(`The level-check script reported "${String(required).slice(0, 40)}"; report none, patch, minor or major`);
   if (!higher(required, bump.level)) return { ...bump, required };
+  const asked = { ...bump, releaseAsRaised: Boolean(base) && releaseAsRaised(bump, base) };
   const raised = base ? semver.inc(base, releaseLevel(base, required)) : bump.version;
-  if (!semver.gt(raised, bump.version)) return { ...bump, level: required, required };
+  if (!semver.gt(raised, bump.version)) return { ...asked, level: required, required };
   return {
-    ...bump,
+    ...asked,
     version: raised,
     level: required,
     warnings: [...bump.warnings, `The level check requires a ${required} release, more than the pull request titles ask for`],
@@ -230,6 +233,8 @@ export function requireLevel(bump, required, base) {
  * latest release at `base`: the line moves to it even when no file changed.
  */
 export function releaseAsRaised(bump, base) {
+  // A bump the level check raised settled it from the changes alone.
+  if (typeof bump.releaseAsRaised === "boolean") return bump.releaseAsRaised;
   return bump.level !== "none" && semver.gt(bump.version, semver.inc(base, releaseLevel(base, bump.level)));
 }
 

@@ -422,7 +422,6 @@ jobs:
       # id-token: write  # required when registry: https://registry.npmjs.org
     with:
       staging-version: ${{ inputs.staging-version }}
-      downstream: api web
     secrets:
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
@@ -643,22 +642,31 @@ source commit, and moves `latest`.
     packages all hold the same files as the latest release releases nothing.
     The version, the source commit (`gitHead`), and the version the usage list
     names and the analyzer that made it are not compared, since every build
-    records them anew. The build carries the released packages at the released
+    records them anew. Nor is the version in the files `version-files` names,
+    paths inside each package such as the module an SDK sends in its
+    User-Agent: there it counts as the same wherever it stands alone, with no
+    digit, letter, dot, plus or hyphen beside it. Every other file is compared
+    as it is, so a dependency pin that matches the versions still counts. The build carries the released packages at the released
     version, so promotion finds them published and publishes nothing, and the
     source commit stays the one that last changed them. Its changes still count
     toward the next release. It suits a package built from more than its own
     files, such as a service's API types, where most merges change the service
     and not the package. A
     package with no release at that version, or any changed file, releases
-    every package as usual; so does a pack that writes the version, or
-    anything else that differs per build, into another file, and a release
+    every package as usual; so does a pack that writes the version into a file
+    `version-files` does not name, or anything else that differs per build
+    into any file, and a release
     whose promotion stopped before it moved `latest`. Of a file's mode
     only the executable bit counts. A `Release-As` above what the changes ask
     for releases even when no file changed, so a line can reach 1.0.0 that way.
-    It cannot be combined with `crates` or `level-check`; the build checks
-    that before anything else. Only the build job can compare, so later jobs take its word
-    only when the input is set, and promotion still checks that the files are
-    the release's.
+    With `level-check`, the level sets the version of a build whose files
+    changed; a build whose packages all hold the release's files still
+    releases nothing, whatever level the script wrote. That suits a generated
+    SDK, where the build finds out both whether anything changed and how much.
+    It cannot be combined with `crates`, which it does not compare; the build
+    checks that before anything else. Only the build job can compare, so later
+    jobs take its word only when the input is set, and promotion still checks
+    that the files are the release's.
 - **Moving to computed versions.** Builds staged before it keep the version
   their `package.json` gave them and still promote. A caller moving its pins
   grants `pull-requests: read` to the stage call, passes the paths its push
@@ -731,8 +739,10 @@ source commit, and moves `latest`.
   already released keeps the list it was released with. A package with no
   TypeScript project, or whose analysis fails, is published without one, with
   a warning; its consumers then report it as unknown, never as using nothing.
-- `downstream` repositories receive an `internal-package-published` dispatch after
-  each publication, using the `APP_ID` and `APP_PRIVATE_KEY` GitHub App.
+- Each publication sends `photon-hq/renovate` an `internal-package-published`
+  dispatch, so the repositories that use the package get their upgrade pull
+  requests without waiting for its 15-minute schedule. It needs the `APP_ID` and
+  `APP_PRIVATE_KEY` GitHub App; a caller without them relies on the schedule.
 
 Local validation: `node --test test/package-*.test.mjs test/release-version.test.mjs` (after
 `npm ci --prefix .github/package-release`) and `python3 -m unittest discover -s test`
@@ -951,7 +961,7 @@ An organization ruleset requires it on pull requests. A repository's
   required.
 - Installs packages with `COMPAT_PACKAGES_READ_TOKEN` (GitHub Packages of every
   repository; without it, the job's token) and `BUF_TOKEN` (Buf's generated npm
-  packages).
+  packages, and modules `buf build` resolves; buf gets it for `buf.build` only).
 
 #### Call allowlist
 
@@ -988,6 +998,46 @@ callee Services leaves it undecided.
   or publishes a package it does not run, map the code to workloads with `roles`
   in `.github/compat.yaml`. Code no role claims runs everywhere; code a role
   claims runs only in that role's workloads.
+
+#### Provider readiness
+
+Everything the code uses from another service's proto module (RPCs, messages,
+fields, enum values, with their numbers) must be in that service's proto at
+every commit the target environment may run; every Restate handler it calls must
+be served there. **Usage** lists what the checked commit uses and from which
+SDK; the SDK names the buf module (`@buf/photon-hq_<module>.*` is
+`buf.build/photon-hq/<module>`), and the deployed repository whose `buf.yaml`
+declares the module is its provider. The check runs `buf build` on each running
+commit of the provider (`.github/compat/proto.mjs`, shared with the proto
+compatibility check). The code compiled against its SDK, so only what it uses
+and the provider lacks is reported: an SDK newer than the provider is fine
+while the new parts are unused.
+
+- Reported: a symbol the provider does not have (`rpc-missing`,
+  `message-missing`, `field-missing`, `enum-value-missing`), a field or enum
+  value it numbers differently (`field-renumbered`, `enum-value-renumbered`),
+  and a Restate handler missing from the running commit that defines the
+  service (`restate-handler-missing`). Uses through a wrapper package name it.
+- Not checked: a module the repository publishes itself (it ships with the
+  code), a module no deployed repository publishes (shared types only), a
+  module the deployed commits no longer declare (the provider renamed or
+  dropped it), generated code kept in the repository instead of a Buf SDK,
+  and SDKs not named `@buf/photon-hq_<module>.*` (the check cannot tell their
+  module).
+- Undecided: several deployed repositories declare the module, or one that
+  might could not be read (every commit a repository's apps declare is read);
+  a provider app whose running commits could not be listed (its declared
+  commit is still checked); a running commit that does not build; a field the
+  analysis could not pin to one message; a Restate service named by an env var
+  or that no running app is seen to define (a namespaced name, `*-orders`,
+  matches only namespaced definitions); a generic Restate call whose handler
+  name the analysis cannot read; a Restate call whose serving apps pass while some running usage lists or earlier
+  running commits could not be read; and gaps in the usage list. Restate
+  services are found in the usage lists of every running app, which needs the
+  S3 cache to be fast.
+- Cost: provider symbols are not cached yet. Check jobs only read the cache and
+  Produce does not compute them, so every run fetches and runs `buf build` on
+  each running provider commit, four at a time (usage lists likewise).
 
 #### Migration
 
@@ -1031,7 +1081,12 @@ application-manifest's main can assume), so the usage list of every running
 commit is already there; run it by hand to backfill. A run stops after an hour
 (the Compat App token's life), and the next run goes on. An analysis that could
 not read a wrapper is never stored. Without the variables a check computes what
-it needs, and **Produce** fails. The bucket and roles are in infra-tf
+it needs, and **Produce** fails. The Compat App must be installed on every
+deployed service's repository, except those application-manifest's
+`.github/compat.yaml` lists under `unanalyzed`: code the analysis cannot read
+(not TypeScript). Compat never fetches them, so what they call stays undecided,
+and the comment lists the ones a pull request adds. The field is read only from
+application-manifest. The bucket and roles are in infra-tf
 (`aws/photon-production-usw2/compat-cache.tf`).
 
 #### Per-repository config
@@ -1063,6 +1118,7 @@ exemptions:
     key: production/example@<sha>  # optional; so are location (a glob) and app
     reason: Rolled back by hand; the hotfix is being reverted
     expires: 2027-01-31            # optional
+unanalyzed: [example-org/go-service] # read only from application-manifest: services compat never fetches
 ```
 
 An exemption waives a failure, never a result the check could not decide. It is
@@ -1122,8 +1178,8 @@ repositories through `ctx.readFile` and `ctx.listFiles`, running commits through
 repository's code run declares `prepare(ctx)`, which runs in Plan; a job of its
 own (as Config boot) acts on `ctx.prepared` and uploads its results as a
 `compat-collect-*` artifact, which the check reads from `ctx.collect`.
-`checks/call-allowlist.mjs` replays five real fixes from
-`fixtures/call-allowlist/` (staging as rendered, and the caller's usage list).
+`call-allowlist.test.mjs` rebuilds, with made-up names, the incidents the call
+allowlist check was built for: a call its callee's policy did not allow yet.
 
 #### Release preflight
 
@@ -1158,11 +1214,14 @@ Local tests: `node --test .github/compat/*.test.mjs .github/compat/config-check/
 
 **Action:** `.github/blocks/check-production-dependencies`
 
-- Shared by Kargo source-repository preflights and manual checks.
-- Pass `image-tag` (`main-<sha>` or `hotfix-<baseline>-<sha>`) or `source-ref`.
+- Shared by Kargo source-repository preflights, manual checks and pull requests.
+- Pass `image-tag` (`main-<sha>` or `hotfix-<baseline>-<sha>`), `source-ref`, or
+  `pull-request: true`.
 - Audits what that commit has at its root: a pnpm workspace
-  (`pnpm-workspace.yaml`), a Cargo workspace (`Cargo.toml` with its committed
-  `Cargo.lock`), or both. A commit with neither fails.
+  (`pnpm-workspace.yaml`, or a single package's root `pnpm-lock.yaml`), a Cargo
+  workspace (`Cargo.toml` with its committed `Cargo.lock`), or both. A commit
+  with neither fails a release check and passes a pull request check, so a
+  repository that installs with npm, yarn or bun passes it unaudited.
 - Reads the manifests and lockfiles from Git; never changes pins, installs
   service dependencies, or runs Cargo. Only the checker's locked public
   dependencies are installed, with lifecycle scripts disabled.
@@ -1179,27 +1238,48 @@ Local tests: `node --test .github/compat/*.test.mjs .github/compat/config-check/
   peer that pnpm resolved to a workspace package, which the lockfile names by
   an encoded path such as `packages+kit`: it counts as local only when the
   lockfile also links that package to its own directory inside the workspace.
+  An npm alias such as `npm:@photon-hq/example@1.0.0` is audited as a pin of
+  its target, so an alias that keeps an old stable version passes.
+- **Buf SDKs:** a `@buf/photon-hq_*` version generated from a commit that is
+  not on the BSR `main` label has the timestamp `00000000000000`, such as
+  `2.16.0-00000000000000-0123456789ab.1` (see Buf's
+  [version syntax](https://buf.build/docs/bsr/generated-sdks/npm/)). It fails
+  wherever it is declared or locked.
 - **Cargo:** internal crates are the ones fetched from the owner's GitHub
   repositories, and their release is a `vX.Y.Z` tag (see
   [Package Stage and Promote](#package-stage-and-promote)). Every such crate in
   `Cargo.lock`, transitive ones included, must resolve from a `vX.Y.Z` tag at an
-  exact stable version; a `rev`, a branch or a staging tag fails. The tag must
-  be a published release, not a draft or prerelease, and must still point at
-  the commit `Cargo.lock` resolved. Each workspace package's own declarations
-  (normal, dev, build and target dependencies, inherited ones included) must
-  pin that tag with an exact `=X.Y.Z` version, the line the release notes
-  print. Path dependencies are source in the same commit; their dependencies
-  are still audited.
+  exact stable version; a branch, a short `rev` or a staging tag fails. The tag
+  must be a published release, not a draft or prerelease, and must still point
+  at the commit `Cargo.lock` resolved. Each workspace package's own
+  declarations (normal, dev, build and target dependencies, inherited ones
+  included) must pin that tag with an exact `=X.Y.Z` version, the line the
+  release notes print. Path dependencies are source in the same commit; their
+  dependencies are still audited.
+- **Cargo commit pins:** a crate may instead be pinned to a full 40-character
+  commit SHA, for a repository that publishes no release tags:
+  `rev = "<sha>"` with no `tag` or `branch`, and no version requirement. It
+  passes only when that commit is on its repository's default branch, so a
+  commit that exists only on a pull request branch fails. The crate's own
+  version must still be stable.
 - Uses the caller's token with `contents: read` and `packages: read`. The calling
   repository needs read access to its internal packages. No Buf or AWS token.
-- Verifying a crate's release reads its repository, which the job token cannot
-  do for another private repository. Pass `crates-token`, a token with
-  `contents: read` in the repositories the internal crates come from. Without
-  it those crates are reported as Unknown and the check fails. A source with no
-  internal crates needs no such token.
+- Verifying a crate's release or commit reads its repository, which the job
+  token cannot do for another private repository. Pass `crates-token`, a token
+  with `contents: read` in the repositories the internal crates come from.
+  Without it those crates are reported as Unknown and the check fails. A source
+  with no internal crates needs no such token.
 - Reports the package/version/results tables in the Actions summary and fails on
   blockers or unknown registry or release results. Kargo runs it once in
   production-ready.
+- **Pull requests:** `pull-request: true` checks the commit that started the
+  workflow (`github.sha`: a pull request's merge commit or a merge queue
+  commit) with the version rules only. It makes no registry or release
+  lookups, so it needs only `contents: read`; the release check still verifies
+  publication. A crate pinned to a commit is still checked against its
+  repository's default branch, with `crates-token` or else `github-token`,
+  which reads public repositories. An org ruleset can require it on every
+  repository.
 
 ```yaml
 steps:
@@ -1228,6 +1308,24 @@ steps:
       image-tag: ${{ inputs.image-tag }}
       github-token: ${{ github.token }}
       crates-token: ${{ steps.crates.outputs.token }}
+```
+
+A pull request check:
+
+```yaml
+on:
+  pull_request:
+  merge_group:
+permissions:
+  contents: read
+jobs:
+  production-dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: photon-hq/buildspace/.github/blocks/check-production-dependencies@<reviewed-commit-sha>
+        with:
+          pull-request: true
+          github-token: ${{ github.token }}
 ```
 
 Pin the action to a reviewed commit. For manual checks, replace `image-tag` with
