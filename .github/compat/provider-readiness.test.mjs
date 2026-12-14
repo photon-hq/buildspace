@@ -129,6 +129,8 @@ test("Restate: a handler the running definition lacks fails; one it has passes; 
     ["restate-unread", "staging/restate/notify/send", [`catalog-service@${OLD.slice(0, 7)}`]],
     ["restate-service-unseen", "staging/restate/billing/charge", [`catalog-service@${OLD.slice(0, 7)}`]],
     ["restate-service-from-env", "staging/restate/WORKER_SERVICE/run", undefined],
+    // A generic call whose handler name the analysis cannot read.
+    ["restate-handler-unread", "staging/restate/notify/?/", undefined],
   ]);
   assert.match(check().guidance["restate-handler-missing"](result.findings[0]).problem, /serves notify without it \(`send`\)/);
 });

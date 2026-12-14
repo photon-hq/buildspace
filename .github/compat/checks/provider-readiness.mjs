@@ -125,8 +125,11 @@ async function restateFindings(ctx, deps, usage, environment, out) {
       out.inconclusive.push({ kind: "restate-service-from-env", key: `${environment}/restate/${call.serviceEnv}/${call.handler}`, ...where, variable: call.serviceEnv });
       continue;
     }
-    // A generic call whose method the analysis cannot read names no handler.
-    if (call.handler === null) continue;
+    // A generic call whose method the analysis cannot read names no handler to look for.
+    if (call.handler === null) {
+      out.inconclusive.push({ kind: "restate-handler-unread", key: `${environment}/restate/${call.namespaced ? "*-" : ""}${call.service}/?/${where.location ?? ""}`, ...where });
+      continue;
+    }
     // A namespaced name (`*-orders`) and a literal one (`orders`) are different services at runtime.
     const serving = definitions.filter((definition) => definition.service === call.service && !definition.namespaced === !call.namespaced);
     const key = `${environment}/restate/${call.namespaced ? "*-" : ""}${call.service}/${call.handler}`;
@@ -212,6 +215,10 @@ const GUIDANCE = {
   "restate-unread": (finding) => ({
     problem: `Every running app seen to define Restate service \`${finding.service}\` serves \`${finding.handler}\`, which the code calls; usage lists not read: ${(finding.unavailable ?? []).join(", ")}`,
     action: "Re-run once they can be read, or check by hand that those commits serve the handler",
+  }),
+  "restate-handler-unread": (finding) => ({
+    problem: `The code calls Restate service \`${finding.service}\`${via(finding)} with a handler name the analysis cannot read, so the check cannot tell whether ${finding.environment} serves it`,
+    action: "Check by hand that the running service has the handler, or name it with a literal",
   }),
   "restate-service-from-env": (finding) => ({
     problem: `The code calls Restate handler \`${finding.handler}\` of a service named by \`${finding.variable}\`, which the check does not resolve`,

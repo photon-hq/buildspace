@@ -1013,12 +1013,13 @@ while the new parts are unused.
   and SDKs not named `@buf/photon-hq_<module>.*` (the check cannot tell their
   module).
 - Undecided: several deployed repositories declare the module, or one that
-  might could not be read; a provider app whose running commits could not be
-  listed (its declared commit is still checked); a running commit that does
-  not build; a field the analysis could not pin to one message; a Restate
-  service named by an env var or that no running app is seen to define (a
-  namespaced name, `*-orders`, matches only namespaced definitions); a Restate
-  call whose serving apps pass while some running usage lists or earlier
+  might could not be read (every commit a repository's apps declare is read);
+  a provider app whose running commits could not be listed (its declared
+  commit is still checked); a running commit that does not build; a field the
+  analysis could not pin to one message; a Restate service named by an env var
+  or that no running app is seen to define (a namespaced name, `*-orders`,
+  matches only namespaced definitions); a generic Restate call whose handler
+  name the analysis cannot read; a Restate call whose serving apps pass while some running usage lists or earlier
   running commits could not be read; and gaps in the usage list. Restate
   services are found in the usage lists of every running app, which needs the
   S3 cache to be fast.
