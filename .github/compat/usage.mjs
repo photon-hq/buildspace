@@ -29,12 +29,16 @@ export function repositoryName(url) {
 }
 
 /**
- * A user npmrc holding only registry credentials, so a checkout's own .npmrc
- * decides where packages come from and the tokens never sit in the environment.
+ * A user npmrc holding registry credentials and the default scope registries,
+ * so a checkout's own .npmrc decides where packages come from and the tokens
+ * never sit in the environment. The scope lines are only a fallback: pnpm
+ * drops a project .npmrc that interpolates a variable this environment does
+ * not set (${NODE_AUTH_TOKEN}, ${BUF_TOKEN}), and without them its scopes
+ * would then resolve on the public registry.
  */
-async function writeNpmrc(dir, { packagesToken = process.env.PACKAGES_READ_TOKEN, bufToken = process.env.BUF_TOKEN } = {}) {
+export async function writeNpmrc(dir, { packagesToken = process.env.PACKAGES_READ_TOKEN, bufToken = process.env.BUF_TOKEN } = {}) {
   const path = join(dir, "compat.npmrc");
-  const lines = [];
+  const lines = ["@photon-hq:registry=https://npm.pkg.github.com", "@buf:registry=https://buf.build/gen/npm/v1"];
   if (packagesToken) lines.push(`//npm.pkg.github.com/:_authToken=${packagesToken}`);
   if (bufToken) lines.push(`//buf.build/gen/npm/v1/:_authToken=${bufToken}`);
   await writeFile(path, `${lines.join("\n")}\n`, { mode: 0o600 });
@@ -58,11 +62,25 @@ export function childEnv(extra = {}, env = process.env) {
   };
 }
 
+/**
+ * One line saying why an install failed: the package manager's error code line
+ * (ERR_PNPM_*, npm ERR!, error:) rather than only "Command failed: <command>",
+ * which is all a caller logging the first line of the message would show.
+ */
+export function installFailure(error) {
+  const output = `${error.stdout ?? ""}\n${error.stderr ?? ""}`;
+  const reason = output.split("\n").map((line) => line.trim()).find((line) => /ERR_PNPM_|npm ERR!|^error:/i.test(line));
+  const command = String(error.message ?? "install failed").split("\n")[0];
+  return reason ? `${reason.slice(0, 400)} (${command})` : command;
+}
+
 /** Install a checkout's dependencies from its lockfile; no lifecycle script and no pnpmfile runs. */
 export async function install(dir, npmrc) {
   if (!existsSync(join(dir, "package.json"))) return;
   const env = childEnv({ npm_config_userconfig: npmrc });
-  const run = (command, args) => exec(command, args, { cwd: dir, env, maxBuffer: BIG, timeout: 10 * 60_000 });
+  const run = (command, args) => exec(command, args, { cwd: dir, env, maxBuffer: BIG, timeout: 10 * 60_000 }).catch((error) => {
+    throw new Error(installFailure(error), { cause: error });
+  });
   // Corepack picks the pnpm the checkout's packageManager names; COMPAT_PNPM replaces it where there is none.
   const pnpm = process.env.COMPAT_PNPM ? [process.env.COMPAT_PNPM] : ["corepack", "pnpm"];
   if (existsSync(join(dir, "pnpm-lock.yaml")))
