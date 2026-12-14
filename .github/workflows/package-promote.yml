@@ -47,10 +47,6 @@ on:
         description: Publish a run started by a push to main without the environment, the reviewed merge being the approval, as a caller that promotes right after staging does; any other run still waits for the environment's reviewers
         default: false
         type: boolean
-      downstream:
-        description: Space-separated repositories of the same owner to notify after publishing
-        default: ''
-        type: string
     secrets:
       APP_ID:
         required: false
@@ -184,39 +180,35 @@ jobs:
             --package "$PACKAGE" --package-selection "$PACKAGE_SELECTION" --tag-prefix "$TAG_PREFIX" \
             --production-tag-prefix "$PRODUCTION_TAG_PREFIX" --registry "$REGISTRY"
 
-  notify-downstream:
+  # photon-hq/renovate upgrades the repositories that use the package. Telling
+  # it about the publication makes it run now, not at its next 15-minute
+  # schedule. A caller without the App credentials leaves it to the schedule.
+  notify-renovate:
     needs: publish
-    if: inputs.downstream != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     continue-on-error: true
     permissions: {}
+    env:
+      HAS_APP: ${{ secrets.APP_ID != '' }}
     steps:
-      - name: List downstream repositories
-        id: downstream
-        env:
-          DOWNSTREAM: ${{ inputs.downstream }}
-        run: echo "repositories=$(echo $DOWNSTREAM | tr ' ' ',')" >> "$GITHUB_OUTPUT"
       - name: Mint dispatch token
         id: app
+        if: env.HAS_APP == 'true'
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.downstream.outputs.repositories }}
+          repositories: renovate
           permission-contents: write
           permission-metadata: read
-      - name: Ask downstream repositories to check for updates
+      - name: Ask Renovate to check for updates
+        if: env.HAS_APP == 'true'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          DOWNSTREAM: ${{ inputs.downstream }}
         run: |
-          failed=0
-          for repo in $DOWNSTREAM; do
-            gh api "repos/$GITHUB_REPOSITORY_OWNER/$repo/dispatches" --method POST \
-              -f event_type=internal-package-published \
-              -f "client_payload[source]=$GITHUB_REPOSITORY" \
-              -f "client_payload[sha]=$GITHUB_SHA" || failed=1
-          done
-          exit "$failed"
+          gh api "repos/$GITHUB_REPOSITORY_OWNER/renovate/dispatches" --method POST \
+            -f event_type=internal-package-published \
+            -f "client_payload[source]=$GITHUB_REPOSITORY" \
+            -f "client_payload[sha]=$GITHUB_SHA"

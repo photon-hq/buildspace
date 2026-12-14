@@ -232,6 +232,20 @@ class WorkflowTests(unittest.TestCase):
         # Its declaration and the two expressions above: nothing else decides on it.
         self.assertEqual(yaml.dump(PROMOTE).count('merge-approves'), 3)
 
+    def test_each_publication_notifies_central_renovate_when_the_caller_has_the_app(self):
+        self.assertNotIn('downstream', PROMOTE['on']['workflow_call']['inputs'])
+        self.assertNotIn('notify-downstream', PROMOTE['jobs'])
+        notify = PROMOTE['jobs']['notify-renovate']
+        self.assertEqual((notify['needs'], notify['continue-on-error'], notify['permissions']), ('publish', 'true', {}))
+        self.assertNotIn('if', notify)
+        self.assertEqual(notify['env'], {'HAS_APP': "${{ secrets.APP_ID != '' }}"})
+        mint = step(notify, 'Mint dispatch token')
+        self.assertEqual(mint['with']['repositories'], 'renovate')
+        dispatch = step(notify, 'Ask Renovate to check for updates')
+        self.assertEqual((mint['if'], dispatch['if']), ("env.HAS_APP == 'true'",) * 2)
+        self.assertIn('repos/$GITHUB_REPOSITORY_OWNER/renovate/dispatches', dispatch['run'])
+        self.assertIn('event_type=internal-package-published', dispatch['run'])
+
     def test_every_package_records_its_source_and_usage_before_collection(self):
         build = STAGE['jobs']['build']
         names = [s.get('name') for s in build['steps']]
