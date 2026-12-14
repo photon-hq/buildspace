@@ -83,7 +83,7 @@
         "additionalProperties": false,
         "required": ["check", "reason"],
         "properties": {
-          "check": { "enum": ["running-commit", "config", "call-allowlist", "provider-readiness", "aerial-payload"] },
+          "check": { "enum": ["running-commit", "config", "call-allowlist", "provider-readiness", "proto-compat", "aerial-payload"] },
           "key": { "type": "string" },
           "location": { "type": "string", "description": "A path glob" },
           "app": { "type": "string" },

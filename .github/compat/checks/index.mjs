@@ -19,7 +19,8 @@
 import aerialPayload from "./aerial-payload.mjs";
 import callAllowlist from "./call-allowlist.mjs";
 import config from "./config.mjs";
+import protoCompat from "./proto-compat.mjs";
 import providerReadiness from "./provider-readiness.mjs";
 import runningCommit from "./running-commit.mjs";
 
-export const CHECKS = [runningCommit, config, callAllowlist, providerReadiness, aerialPayload];
+export const CHECKS = [runningCommit, config, callAllowlist, providerReadiness, protoCompat, aerialPayload];
