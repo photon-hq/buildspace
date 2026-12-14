@@ -13,40 +13,19 @@ import {
   readProductionInputs,
   renderProductionReport,
 } from "./check-production-dependencies.mjs";
+import {
+  cargoFixture,
+  crateCommit,
+  errorCommit,
+  fixture,
+  indirect,
+  lockedCrate,
+  metadata,
+  name,
+  toolchainFixture,
+} from "./fixtures.mjs";
 
 const exec = promisify(execFile);
-const name = "@photon-hq/example";
-const indirect = "@photon-hq/indirect";
-const metadata = async () => ({
-  versions: { "1.0.0": {}, "2.0.0": {} },
-  "dist-tags": { latest: "2.0.0-staging.1" },
-});
-function fixture(version = "1.0.0") {
-  return {
-    source: "fixture",
-    workspace: { packages: ["apps/*"], catalog: { [name]: version } },
-    manifests: {
-      ".": { name: "root", private: true },
-      "apps/example": { name: "app", dependencies: { [name]: "catalog:" } },
-    },
-    lockfile: {
-      lockfileVersion: "9.0",
-      catalogs: { default: { [name]: { specifier: version, version } } },
-      importers: {
-        ".": {},
-        "apps/example": {
-          dependencies: { [name]: { specifier: "catalog:", version } },
-        },
-      },
-      packages: { [`${name}@${version}`]: {}, [`${indirect}@1.0.0`]: {} },
-      snapshots: {
-        [`${name}@${version}`]: { dependencies: { [indirect]: "1.0.0" } },
-        [`${indirect}@1.0.0`]: {},
-      },
-    },
-  };
-}
-
 test("checks exact published pins, including transitives, without selecting a newer version", async () => {
   const inputs = fixture();
   const before = JSON.stringify(inputs);
@@ -233,7 +212,7 @@ test("rejects stale catalogs/importers and missing lockfile records", async () =
   }
 });
 
-test("named catalogs are checked and internal package aliases fail closed", async () => {
+test("named catalogs are checked and an alias to a staging version fails at its target", async () => {
   const inputs = fixture();
   inputs.workspace.catalogs = { stable: inputs.workspace.catalog };
   inputs.workspace.catalog = {};
@@ -247,7 +226,7 @@ test("named catalogs are checked and internal package aliases fail closed", asyn
     `npm:${name}@1.0.0-staging.1`;
   await assert.rejects(
     checkProductionDependencies(inputs, metadata),
-    /internal package aliases/
+    /example@1.0.0-staging.1: must be pinned to an exact stable production version/
   );
 });
 
@@ -280,17 +259,6 @@ async function writeInputs(root, inputs) {
   await writeFile(join(root, "pnpm-lock.yaml"), stringify(inputs.lockfile));
   for (const [path, manifest] of Object.entries(inputs.manifests))
     await writeFile(join(root, path, "package.json"), JSON.stringify(manifest));
-}
-
-function toolchainFixture() {
-  return {
-    lockfileVersion: "9.0",
-    importers: { ".": { configDependencies: {}, packageManagerDependencies: {
-      pnpm: { specifier: "12.11.2", version: "12.11.2" },
-    } } },
-    packages: { "pnpm@12.11.2": {} },
-    snapshots: { "pnpm@12.11.2": {} },
-  };
 }
 
 async function writeLockfiles(root, documents) {
@@ -543,7 +511,7 @@ test("CLI writes a report on input failure and still exits nonzero", async (t) =
   assert.match(body, /No package inventory is available/);
 });
 
-test("internal aliases are included in the inventory even when the lockfile is incomplete", async () => {
+test("an alias's target is included in the inventory even when the lockfile is incomplete", async () => {
   const inputs = fixture();
   inputs.manifests["apps/example"].dependencies.alias =
     "npm:@photon-hq/hidden@1.0.0-staging.1";
@@ -557,7 +525,9 @@ test("internal aliases are included in the inventory even when the lockfile is i
     )
   );
   assert.ok(
-    report.errors.some((error) => error.includes("aliases are not supported"))
+    report.errors.includes(
+      "@photon-hq/hidden@1.0.0-staging.1: must be pinned to an exact stable production version"
+    )
   );
 });
 
@@ -690,7 +660,7 @@ test("workspace links must resolve to the declared package inside the reviewed w
   }
 });
 
-test("the action selects main, hotfix and manual commits without accepting malformed tags", async (t) => {
+test("the action selects main, hotfix, manual and pull request commits without accepting malformed tags", async (t) => {
   const action = parse(await readFile(new URL("./action.yaml", import.meta.url), "utf8"));
   const step = action.runs.steps.at(-1);
   const root = await mkdtemp(join(tmpdir(), "production-action-"));
@@ -698,54 +668,18 @@ test("the action selects main, hotfix and manual commits without accepting malfo
   // Stub the CLI so the real action shell can be exercised without registry calls.
   await writeFile(join(root, "check-production-dependencies.mjs"), "console.log(process.argv.slice(2).join(' '));\n");
   const sha = "a".repeat(40), baseline = "b".repeat(40);
+  const run = (tag, ref, pullRequest = "false") =>
+    exec("bash", ["-c", step.run], { env: { ...process.env, IMAGE_TAG: tag, SOURCE_REF: ref, PULL_REQUEST: pullRequest, COMMIT: sha, CHECKER_PATH: root } });
   for (const [tag, ref, expected] of [[`main-${sha}`, "", sha], [`hotfix-${baseline}-${sha}`, "", sha], ["", "main", "main"]]) {
-    const { stdout } = await exec("bash", ["-c", step.run], { env: { ...process.env, IMAGE_TAG: tag, SOURCE_REF: ref, CHECKER_PATH: root } });
+    const { stdout } = await run(tag, ref);
     assert.equal(stdout.trim(), `--ref ${expected}`);
   }
-  for (const [tag, ref] of [["", ""], ["latest", ""], ["main-abcd", ""], [`main-${sha}`, "main"], [`hotfix-bad-${sha}`, ""]]) {
-    await assert.rejects(exec("bash", ["-c", step.run], { env: { ...process.env, IMAGE_TAG: tag, SOURCE_REF: ref, CHECKER_PATH: root } }));
+  assert.equal((await run("", "", "true")).stdout.trim(), `--ref ${sha} --pull-request`);
+  for (const [tag, ref, pullRequest] of [["", ""], ["latest", ""], ["main-abcd", ""], [`main-${sha}`, "main"], [`hotfix-bad-${sha}`, ""], [`main-${sha}`, "", "true"], ["", "main", "true"]]) {
+    await assert.rejects(run(tag, ref, pullRequest));
   }
 });
 
-const crateCommit = "c".repeat(40);
-const errorCommit = "e".repeat(40);
-const lockedCrate = (crate, version, repository, pin, commit, extra = {}) => ({
-  name: crate,
-  version,
-  source: `git+https://github.com/photon-hq/${repository}?${pin}#${commit}`,
-  ...extra,
-});
-function cargoFixture() {
-  return {
-    source: "fixture",
-    cargo: {
-      lockfile: {
-        version: 4,
-        package: [
-          { name: "service", version: "0.0.0", dependencies: ["photon-example", "serde"] },
-          { name: "service-api", version: "0.0.0" },
-          lockedCrate("photon-example", "1.2.0", "example", "tag=v3.0.0", crateCommit, { dependencies: ["photon-error"] }),
-          lockedCrate("photon-error", "0.1.0", "error", "tag=v0.3.0", errorCommit),
-          { name: "serde", version: "1.0.0", source: "registry+https://github.com/rust-lang/crates.io-index", checksum: "0" },
-          { name: "public", version: "1.0.0-rc.1", source: `git+https://github.com/someone/public?branch=main#${crateCommit}` },
-        ],
-      },
-      manifests: {
-        ".": {
-          package: { name: "service", version: "0.0.0" },
-          workspace: {
-            members: ["crates/*"],
-            dependencies: {
-              "photon-example": { version: "=1.2.0", git: "https://github.com/photon-hq/example", tag: "v3.0.0" },
-            },
-          },
-          dependencies: { "photon-example": { workspace: true, features: ["axum"] }, serde: "1" },
-        },
-        "crates/api": { package: { name: "service-api", version: "0.0.0" } },
-      },
-    },
-  };
-}
 const releases = {
   "photon-hq/example v3.0.0": { draft: false, prerelease: false, commit: crateCommit },
   "photon-hq/error v0.3.0": { draft: false, prerelease: false, commit: errorCommit },
@@ -754,6 +688,10 @@ const release = async (repository, tag) => releases[`${repository} ${tag}`] ?? n
 const noRegistry = async () => {
   throw new Error("a Cargo workspace has no registry packages");
 };
+const noCommit = async () => {
+  throw new Error("no crate is pinned to a commit");
+};
+const merged = async () => ({ branch: "main", merged: true });
 
 test("a Cargo workspace passes when every internal crate, transitive ones included, resolves from a published release tag", async () => {
   const inputs = cargoFixture();
@@ -770,9 +708,11 @@ test("a Cargo workspace passes when every internal crate, transitive ones includ
   assert.equal(JSON.stringify(inputs), before);
 });
 
-test("crates resolved from a rev, branch, default branch, staging tag or prerelease version fail without a release lookup", async () => {
+test("crates resolved from a short or mismatched rev, branch, default branch, staging tag or prerelease version fail without a lookup", async () => {
   for (const [pin, version, expected] of [
-    [`rev=${errorCommit}`, "0.1.0", /at rev e{40}, not a release tag/],
+    ["rev=eeeeeee", "0.1.0", /at rev eeeeeee, not a release tag vX.Y.Z or a full commit SHA/],
+    [`rev=${crateCommit}`, "0.1.0", /at rev c{40}, not a release tag/],
+    [`rev=${errorCommit}`, "0.1.0-rc.1", /photon-error@0.1.0-rc.1: must be an exact stable production version/],
     ["branch=main", "0.1.0", /at branch main, not a release tag/],
     ["", "0.1.0", /at its default branch, not a release tag/],
     ["tag=error-staging-0.3.0-staging.1.1", "0.1.0", /at tag error-staging-0.3.0-staging.1.1, not a release tag/],
@@ -785,27 +725,68 @@ test("crates resolved from a rev, branch, default branch, staging tag or prerele
       checkProductionDependencies(inputs, noRegistry, async (repository, tag) => {
         checked.push(repository);
         return release(repository, tag);
-      }),
+      }, noCommit),
       expected
     );
     assert.deepEqual(checked, ["photon-hq/example"]);
   }
 });
 
-test("declared internal crates must pin a release tag and an exact version that Cargo.lock resolves", async () => {
+test("declared internal crates must pin a release tag and an exact version, or a full commit SHA, that Cargo.lock resolves", async () => {
   for (const [change, expected] of [
     [(pin) => delete pin.version, /Cargo.toml: photon-example must require an exact stable version \(=X.Y.Z\), not any version/],
     [(pin) => (pin.version = "1.2"), /must require an exact stable version \(=X.Y.Z\), not 1.2/],
     [(pin) => (pin.version = "=1.2.0-rc.1"), /must require an exact stable version/],
-    [(pin) => { delete pin.tag; pin.rev = crateCommit; }, /must pin a release tag vX.Y.Z of photon-hq\/example, not rev c{40}/],
-    [(pin) => (pin.branch = "main"), /must pin a release tag vX.Y.Z of photon-hq\/example, not branch main/],
+    [(pin) => { delete pin.tag; pin.rev = "c".repeat(7); }, /must pin a release tag vX.Y.Z or a full commit SHA of photon-hq\/example, not rev c{7}$/m],
+    [(pin) => { delete pin.tag; pin.rev = crateCommit.toUpperCase(); }, /must pin a release tag vX.Y.Z or a full commit SHA of photon-hq\/example, not rev C{40}/],
+    [(pin) => (pin.rev = crateCommit), /must pin a release tag vX.Y.Z or a full commit SHA of photon-hq\/example, not rev c{40}/],
+    [(pin) => { delete pin.tag; pin.rev = crateCommit; }, /Cargo.toml: photon-example at rev c{40} has no matching Cargo.lock package/],
+    [(pin) => (pin.branch = "main"), /must pin a release tag vX.Y.Z or a full commit SHA of photon-hq\/example, not branch main/],
     [(pin) => (pin.tag = "v3.1.0"), /photon-example =1.2.0 at v3.1.0 has no matching Cargo.lock package/],
     [(pin) => (pin.version = "=1.3.0"), /photon-example =1.3.0 at v3.0.0 has no matching Cargo.lock package/],
   ]) {
     const inputs = cargoFixture();
     change(inputs.cargo.manifests["."].workspace.dependencies["photon-example"]);
-    await assert.rejects(checkProductionDependencies(inputs, noRegistry, release), expected);
+    await assert.rejects(checkProductionDependencies(inputs, noRegistry, release, noCommit), expected);
   }
+});
+
+// photon-example pinned to a commit, with no version: the commit fixes the code.
+function commitFixture() {
+  const inputs = cargoFixture();
+  inputs.cargo.lockfile.package[2] = lockedCrate("photon-example", "1.2.0", "example", `rev=${crateCommit}`, crateCommit, { dependencies: ["photon-error"] });
+  inputs.cargo.manifests["."].workspace.dependencies["photon-example"] = { git: "https://github.com/photon-hq/example.git", rev: crateCommit, "default-features": false };
+  return inputs;
+}
+
+test("a crate pinned to a full commit SHA is production only when that commit is on its repository's default branch", async () => {
+  for (const [load, production, reason, finding] of [
+    [merged, true, "Commit on the default branch"],
+    [async () => ({ branch: "master", merged: false }), false, "Commit not merged", /photon-example@1.2.0: photon-hq\/example commit c{40} is not on its default branch master/],
+    [async () => { throw new Error("repository returned HTTP 404; the token must be able to read its contents"); }, null, "Commit lookup failed", /photon-hq\/example: repository returned HTTP 404/],
+  ]) {
+    const looked = [];
+    const report = await auditProductionDependencies(commitFixture(), noRegistry, release, {
+      loadCommit: async (repository, commit) => {
+        looked.push(`${repository} ${commit}`);
+        return load();
+      },
+    });
+    assert.deepEqual(looked, [`photon-hq/example ${crateCommit}`]);
+    assert.deepEqual(report.crates[1], { name: "photon-example", version: "1.2.0", repository: "photon-hq/example", reference: `rev ${crateCommit}`, production, reason });
+    assert.deepEqual(report.errors.length, finding ? 1 : 0);
+    if (finding) assert.match(report.errors[0], finding);
+    assert.match(renderProductionReport(report), production ? /photon-hq\/example rev c{40} \| ✅ Yes/ : production === false ? /❌ No/ : /❓ Unknown/);
+  }
+  // Every crate resolved from one commit shares a single lookup.
+  const inputs = commitFixture();
+  inputs.cargo.lockfile.package.push(lockedCrate("photon-example-macros", "1.2.0", "example", `rev=${crateCommit}`, crateCommit));
+  let lookups = 0;
+  assert.deepEqual(
+    await checkProductionDependencies(inputs, noRegistry, release, async () => (lookups++, { branch: "main", merged: true })),
+    ["photon-error@0.1.0", "photon-example-macros@1.2.0", "photon-example@1.2.0"]
+  );
+  assert.equal(lookups, 1);
 });
 
 test("dev, build, target and renamed declarations in every workspace package are audited", async () => {
@@ -919,8 +900,12 @@ test("a Rust-only commit is read from Git; a commit with neither workspace or wi
   const inputs = await readProductionInputs(root, pinnedByRev);
   assert.equal(inputs.workspace, undefined);
   assert.deepEqual(Object.keys(inputs.cargo.manifests).sort(), [".", "crates/api"]);
-  await assert.rejects(checkProductionDependencies(inputs, noRegistry, release), /Cargo.toml: photon-error must pin a release tag vX.Y.Z of photon-hq\/error, not rev/);
-  assert.deepEqual(await checkProductionDependencies(await readProductionInputs(root, "HEAD"), noRegistry, release), ["photon-error@0.1.0"]);
+  assert.deepEqual(await checkProductionDependencies(inputs, noRegistry, release, merged), ["photon-error@0.1.0"]);
+  await assert.rejects(
+    checkProductionDependencies(inputs, noRegistry, release, async () => ({ branch: "main", merged: false })),
+    /photon-hq\/error commit e{40} is not on its default branch main/
+  );
+  assert.deepEqual(await checkProductionDependencies(await readProductionInputs(root, "HEAD"), noRegistry, release, noCommit), ["photon-error@0.1.0"]);
   assert.deepEqual(await checkProductionDependencies(await readProductionInputs(root), noRegistry, release), ["photon-error@0.1.0"]);
 });
 
@@ -979,8 +964,57 @@ test("release lookups tell an unreleased tag from a repository the token cannot 
   await assert.rejects(fetchCrateRelease("photon-hq/error", "v0.3.0"), /tag v0.3.0 returned HTTP 500/);
 });
 
-test("the action reads crate releases with crates-token, falling back to the calling repository's token", async () => {
+test("commit lookups tell a merged commit from an unmerged one and from a repository the token cannot read", async (t) => {
+  const { fetchCrateCommit } = await import("./internal-crates.mjs");
+  const realFetch = globalThis.fetch;
+  const realToken = process.env.CRATES_TOKEN;
+  t.after(() => {
+    globalThis.fetch = realFetch;
+    if (realToken === undefined) delete process.env.CRATES_TOKEN;
+    else process.env.CRATES_TOKEN = realToken;
+  });
+  const base = "https://api.github.com/repos/photon-hq/error";
+  const compare = `${base}/compare/master...${errorCommit}?per_page=1`;
+  const serve = (responses) => {
+    const requested = [];
+    globalThis.fetch = async (url, options) => {
+      requested.push(url);
+      assert.equal(options.headers.authorization, "Bearer token");
+      assert.equal(options.redirect, "manual");
+      const [status, body = ""] = responses[url] ?? [500];
+      return new Response(JSON.stringify(body), { status });
+    };
+    return requested;
+  };
+  delete process.env.CRATES_TOKEN;
+  await assert.rejects(fetchCrateCommit("photon-hq/error", errorCommit), /CRATES_TOKEN is required/);
+  process.env.CRATES_TOKEN = "token";
+  await assert.rejects(fetchCrateCommit("photon-hq/error", "eeeeeee"), /Not an internal crate commit/);
+  await assert.rejects(fetchCrateCommit("photon-hq/a/b", errorCommit), /Not an internal crate commit/);
+
+  for (const [status, isMerged] of [["identical", true], ["behind", true], ["ahead", false], ["diverged", false]]) {
+    const requested = serve({ [base]: [200, { default_branch: "master" }], [compare]: [200, { status }] });
+    assert.deepEqual(await fetchCrateCommit("photon-hq/error", errorCommit), { branch: "master", merged: isMerged });
+    assert.deepEqual(requested, [base, compare]);
+  }
+  // A branch name may hold characters a URL reserves, such as # or /.
+  const encoded = `${base}/compare/release%2Fmain%23stable...${errorCommit}?per_page=1`;
+  serve({ [base]: [200, { default_branch: "release/main#stable" }], [encoded]: [200, { status: "behind" }] });
+  assert.deepEqual(await fetchCrateCommit("photon-hq/error", errorCommit), { branch: "release/main#stable", merged: true });
+  serve({ [base]: [200, { default_branch: "master" }], [compare]: [404] });
+  assert.deepEqual(await fetchCrateCommit("photon-hq/error", errorCommit), { branch: "master", merged: false });
+  serve({ [base]: [404] });
+  await assert.rejects(fetchCrateCommit("photon-hq/error", errorCommit), /repository returned HTTP 404; the token must be able to read/);
+  serve({ [base]: [301] });
+  await assert.rejects(fetchCrateCommit("photon-hq/error", errorCommit), /repository returned HTTP 301/);
+  serve({ [base]: [200, { default_branch: "master" }] });
+  await assert.rejects(fetchCrateCommit("photon-hq/error", errorCommit), /comparing e{40} with master returned HTTP 500/);
+});
+
+test("the action reads crate repositories with crates-token, falling back to the calling repository's token, and gives a pull request check no registry token", async () => {
   const action = parse(await readFile(new URL("./action.yaml", import.meta.url), "utf8"));
+  const { env } = action.runs.steps.at(-1);
   assert.equal(action.inputs["crates-token"].default, "");
-  assert.equal(action.runs.steps.at(-1).env.CRATES_TOKEN, "${{ inputs.crates-token || inputs.github-token }}");
+  assert.equal(env.CRATES_TOKEN, "${{ inputs.crates-token || inputs.github-token }}");
+  assert.equal(env.NODE_AUTH_TOKEN, "${{ inputs.pull-request != 'true' && inputs.github-token || '' }}");
 });

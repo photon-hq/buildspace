@@ -23,7 +23,7 @@ on:
         required: true
         type: string
       aws-region:
-        default: us-west-1
+        default: us-west-2
         type: string
       build-args:
         description: Newline-delimited non-secret build arguments (NAME=value); GIT_SHA is always the PR's head commit
@@ -124,7 +124,9 @@ jobs:
               --source-ref "refs/pull/$PR_NUMBER/merge" \
               --signer-workflow photon-hq/buildspace/.github/workflows/publish-pr-image.yml
             printf 'tag=%s\ndigest=%s\n' "$IMAGE_TAG" "$digest" >> "$GITHUB_OUTPUT"
-          elif ! grep -qF 'An error occurred (ImageNotFoundException)' "$RUNNER_TEMP/ecr-error"; then
+          # A repository that does not exist yet is a miss too: the push below
+          # creates it when the registry has a CREATE_ON_PUSH template.
+          elif ! grep -qE 'An error occurred \((ImageNotFoundException|RepositoryNotFoundException)\)' "$RUNNER_TEMP/ecr-error"; then
             cat "$RUNNER_TEMP/ecr-error" >&2
             exit 1
           fi

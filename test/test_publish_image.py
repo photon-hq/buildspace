@@ -78,8 +78,11 @@ sys.exit(0 if a[a.index('--signer-workflow')+1] == os.environ['TEST_SIGNER'] els
         step = next(s for s in STEPS if s.get('id') == 'reuse')
         self.assertNotEqual(self.run_step(step, TEST_SIGNER='untrusted').returncode, 0)
         self.assertNotEqual(self.run_step(step, TEST_AWS='AccessDeniedException').returncode, 0)
+        self.assertNotEqual(self.run_step(step, TEST_AWS="An error occurred (ValidationException): repositoryName 'RepositoryNotFoundException' is invalid").returncode, 0)
         self.assertFalse((self.root / 'output').exists())
-        self.assertEqual(self.run_step(step, TEST_AWS='ImageNotFoundException').returncode, 0)
+        for missing in ['An error occurred (ImageNotFoundException) when calling the DescribeImages operation',
+                        'An error occurred (RepositoryNotFoundException) when calling the DescribeImages operation']:
+            self.assertEqual(self.run_step(step, TEST_AWS=missing).returncode, 0, missing)
 
     def test_reuse_skips_build_and_attestation(self):
         for step_id in ['build', 'attest']:

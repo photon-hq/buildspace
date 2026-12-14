@@ -104,11 +104,13 @@ sys.exit(0 if a[a.index('--signer-workflow')+1] == os.environ['TEST_SIGNER'] els
         self.assertEqual(self.output(), '')
 
     def test_missing_tag_builds_and_other_registry_errors_fail(self):
-        missing = self.run_step('reuse', TEST_AWS='An error occurred (ImageNotFoundException) when calling the DescribeImages operation')
-        self.assertEqual(missing.returncode, 0, missing.stderr)
-        self.assertEqual(self.output(), '')
+        for code in ['ImageNotFoundException', 'RepositoryNotFoundException']:
+            missing = self.run_step('reuse', TEST_AWS=f'An error occurred ({code}) when calling the DescribeImages operation')
+            self.assertEqual(missing.returncode, 0, missing.stderr)
+            self.assertEqual(self.output(), '')
         for error in ['An error occurred (AccessDeniedException)',
-                      "An error occurred (ValidationException): repositoryName 'ImageNotFoundException' is invalid"]:
+                      "An error occurred (ValidationException): repositoryName 'ImageNotFoundException' is invalid",
+                      "An error occurred (ValidationException): repositoryName 'RepositoryNotFoundException' is invalid"]:
             self.assertNotEqual(self.run_step('reuse', TEST_AWS=error).returncode, 0, error)
             self.assertEqual(self.output(), '')
 

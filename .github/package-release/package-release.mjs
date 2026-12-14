@@ -134,6 +134,7 @@ async function main() {
       "timeout-minutes": { type: "string", default: "20" },
       unchanged: { type: "string", default: "" },
       version: { type: "string", default: "" },
+      "version-files": { type: "string", default: "" },
       workflow: { type: "string" },
     },
   });
@@ -223,9 +224,13 @@ async function main() {
       const base = bump.from == null || bump.level === "none" ? undefined : tagVersion(bump.from, prefix);
       if (base && releaseAsRaised(bump, base))
         console.log(`::notice::A Release-As asks for ${bump.version}, more than the changes since ${bump.from}; it is released whether or not any file changed`);
+      const versionFiles = values["version-files"].split(/\s+/).filter(Boolean);
+      const outside = versionFiles.find((path) => path.startsWith("/") || path.split("/").includes(".."));
+      if (outside) throw new Error(`version-files names "${outside.slice(0, 80)}"; name a path inside the package, such as dist/version.js`);
       const kept = Boolean(base) && !releaseAsRaised(bump, base) && await keepRelease({
         directory: resolve(values.production),
         version: base,
+        versionFiles,
         lookup: cached(registryMetadata(values.registry)),
         download: registryTarball(values.registry),
       });
