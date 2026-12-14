@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -8,7 +8,7 @@ import { cacheKey, checkContext, s3Store } from "./compat.mjs";
 import { parseObjects, renderEnvironment, workloads } from "./manifest.mjs";
 import { authorize, decide, matchString, meshIndex, resolveUrl } from "./policy.mjs";
 import { produce } from "./produce.mjs";
-import { childEnv, installedDirs, repositoryName } from "./usage.mjs";
+import { childEnv, installFailure, installedDirs, repositoryName, writeNpmrc } from "./usage.mjs";
 
 const RPC = "/photon.aerial.v1.AerialService";
 
@@ -463,6 +463,28 @@ test("a checkout's install and analysis see no token, cloud credential or Corepa
     PATH: "/bin", HOME: "/h", CI: "true", COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", COREPACK_ENV_FILE: "0",
     COREPACK_ENABLE_UNSAFE_CUSTOM_URLS: "0", npm_config_git: "git", npm_config_userconfig: "/t/npmrc",
   });
+});
+
+test("the install's user npmrc keeps the scope registries when a checkout's .npmrc cannot be read", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "npmrc-"));
+  const lines = (await readFile(await writeNpmrc(dir, { packagesToken: "p", bufToken: "b" }), "utf8")).trim().split("\n");
+  assert.deepEqual(lines, [
+    "@photon-hq:registry=https://npm.pkg.github.com", "@buf:registry=https://buf.build/gen/npm/v1",
+    "//npm.pkg.github.com/:_authToken=p", "//buf.build/gen/npm/v1/:_authToken=b",
+  ]);
+  const anonymous = (await readFile(await writeNpmrc(dir, { packagesToken: "", bufToken: "" }), "utf8")).trim().split("\n");
+  assert.ok(anonymous.every((line) => !line.includes("_authToken")));
+});
+
+test("a failed install names the package manager's error, not only the command", () => {
+  const failure = (stdout, stderr = "") => Object.assign(new Error("Command failed: corepack pnpm install --frozen-lockfile\n..."), { stdout, stderr });
+  assert.equal(
+    installFailure(failure("Packages: +435\n ERR_PNPM_FETCH_404  GET https://registry.npmjs.org/@buf/x/-/x-1.tgz: Not Found - 404\nNo authorization header")),
+    "ERR_PNPM_FETCH_404  GET https://registry.npmjs.org/@buf/x/-/x-1.tgz: Not Found - 404 (Command failed: corepack pnpm install --frozen-lockfile)",
+  );
+  assert.match(installFailure(failure("", "npm ERR! code E401\n")), /^npm ERR! code E401 \(Command failed/);
+  assert.match(installFailure(failure("", "npm error code E401\nnpm error Unable to authenticate\n")), /^npm error code E401 \(Command failed/);
+  assert.equal(installFailure(failure("nothing useful")), "Command failed: corepack pnpm install --frozen-lockfile");
 });
 
 test("wrapper sources: repository names from package.json URLs, and where a version is installed", async () => {
