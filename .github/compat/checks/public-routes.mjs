@@ -96,14 +96,14 @@ const fileOf = (location) => location.replace(/:\d+$/, "");
 
 /**
  * Which of the repository's apps run a Hono app's source: its only app, else those whose
- * `roles` paths in the config cover its file when the config maps roles, else those
- * running an image whose code (code.mjs) covers it; maybe none.
+ * `roles` paths in the config cover its file, else (no role claims it) those running an
+ * image whose code (code.mjs) covers it; maybe none.
  */
 export function servedBy(apps, config, location, { code, imagesOf = () => [] } = {}) {
   if (apps.length < 2) return apps;
   const file = fileOf(location);
-  if (apps.some((app) => Object.keys(config?.apps?.[app]?.roles ?? {}).length))
-    return apps.filter((app) => Object.values(config?.apps?.[app]?.roles ?? {}).some((role) => role.paths.some((glob) => matchesGlob(file, glob))));
+  const claimed = apps.filter((app) => Object.values(config?.apps?.[app]?.roles ?? {}).some((role) => role.paths.some((glob) => matchesGlob(file, glob))));
+  if (claimed.length) return claimed;
   return apps.filter((app) => imagesOf(app).some((image) => runsIn(code, dirsFor(code, image) ?? [], file)));
 }
 
@@ -210,8 +210,11 @@ export function publicRoutes(overrides = {}) {
         // Owners among all the repository's apps, then those this environment runs: an app absent here owns nothing here.
         const imagesOf = (app) => Array.isArray(rendered.get(app)) ? workloads(rendered.get(app)).flatMap((workload) => workload.containers.map((container) => imageName(container.image))) : [];
         const owners = new Map(extracted.apps.filter((source) => source.routes.length).map((source) => [source.location, servedBy(ctx.apps, ctx.config, source.location, { code, imagesOf })]));
+        // An app with no roles, none of whose images the code map knows, may serve it as well.
+        const unknown = ctx.apps.filter((app) => !Object.keys(ctx.config?.apps?.[app]?.roles ?? {}).length
+          && imagesOf(app).length && imagesOf(app).every((image) => dirsFor(code, image) === undefined));
         for (const [location, served] of owners)
-          if (!served.length && ctx.apps.length > 1 && !unmapped.has(location)) {
+          if (ctx.apps.length > 1 && !unmapped.has(location) && (!served.length || unknown.some((app) => !served.includes(app)))) {
             unmapped.add(location);
             inconclusive.push({ kind: "app-unmapped", key: `unmapped/${location}`, environment, location, apps: ctx.apps });
           }

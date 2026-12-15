@@ -11,7 +11,7 @@ import { CHECKS } from "./checks/index.mjs";
 import { callAllowlist } from "./checks/call-allowlist.mjs";
 import runningCommit from "./checks/running-commit.mjs";
 import {
-  annotations, checkContext, collect, groupRows, isBlocking, MARKER, plan, publishComment, renderComment, runCheck,
+  annotations, checkContext, collect, groupRows, isBlocking, MARKER, plan, publishComment, renderComment, runCheck, summaryText,
 } from "./compat.mjs";
 import { exempts, parseConfig } from "./config.mjs";
 import { ARGO, confirmed, deployedDigestsMatch, HISTORY, runningCommits } from "./running.mjs";
@@ -491,4 +491,8 @@ test("the comment merges hints asking for the same action with every location, f
   const long = { problems: [], checks: [{ title: "Calls", status: "passed", findings: Array.from({ length: 200 }, (_, n) => ({ location: `f${n}.ts`, problem: "x".repeat(500), action: `a${n}` })), inconclusive: [] }] };
   assert.match(renderComment(long), /Cut off at GitHub's comment size limit/);
   assert.doesNotMatch(renderComment(long, { full: true }), /Cut off/);
+  // A job summary past GitHub's 1 MiB falls back to the grouped report.
+  assert.equal(summaryText(long), renderComment(long, { full: true }));
+  const huge = { problems: [], checks: [{ title: "Calls", status: "passed", findings: Array.from({ length: 2200 }, (_, n) => ({ location: `f${n}.ts`, problem: "x".repeat(500), action: `a${n}` })), inconclusive: [] }] };
+  assert.match(summaryText(huge), /too large for a job summary/);
 });

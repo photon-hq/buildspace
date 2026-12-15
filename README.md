@@ -946,8 +946,9 @@ An organization ruleset requires it on pull requests. A repository's
   `package.json` above it), and the image runs that package and the workspace
   packages it depends on. A Node.js Dockerfile with no package above it but the
   root's runs the whole repository; one on another base runs none of its
-  TypeScript. Code in no workspace package but the root's may run in any image.
-  Code in a package no image builds (an archive, e2e tests) is not checked,
+  TypeScript unless it names a package. Code in no workspace package but the
+  root's may run in any image that runs TypeScript, so in none when no image
+  does. Code in a package no image builds (an archive, e2e tests) is not checked,
   unless `roles` paths in `.github/compat.yaml` claim it. A Dockerfile path a
   run-time matrix fills in (`apps/${{ matrix.name }}/Dockerfile`) is matched to
   the image by directory name. `apps.<app>.images` names the Dockerfile of an

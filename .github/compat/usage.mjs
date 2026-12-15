@@ -184,13 +184,9 @@ export async function analyze(dir, { manifestsOf, log = () => {} } = {}) {
   return transient ? { ...usage, transient } : usage;
 }
 
-/** The checkout's code map (code.mjs); undefined when its files cannot be listed. */
-async function codeOf(dir) {
-  try {
-    return await codeMap(directorySource(dir, { git: async (cwd, ...args) => (await exec("git", ["-C", cwd, ...args], { maxBuffer: BIG })).stdout, readFile }));
-  } catch {
-    return undefined;
-  }
+/** The checkout's code map (code.mjs). One that fails leaves the usage list unavailable: without it, no call could be told apart. */
+function codeOf(dir) {
+  return codeMap(directorySource(dir, { git: async (cwd, ...args) => (await exec("git", ["-C", cwd, ...args], { maxBuffer: BIG })).stdout, readFile }));
 }
 
 /** A shallow checkout of `repository@sha` in a new directory. */

@@ -461,6 +461,7 @@ jobs:
   assert.equal(build(context, "shop-api").context, "apps/api");
   // A context the Dockerfile does not tell is unknown, not the repository.
   assert.equal(build(job(`{ image: "\${{ matrix.repo }}", dockerfile: "apps/\${{ matrix.name }}/Dockerfile", context: "\${{ matrix.ctx }}" }`), "shop-api"), undefined);
-  // A Dockerfile path that is only an expression could be any file.
+  // A Dockerfile path that is only an expression could be any file; a literal start is enough.
   assert.deepEqual(imageTemplates(job(`{ image: "\${{ matrix.repo }}", dockerfile: "\${{ matrix.dockerfile }}" }`)), []);
+  assert.deepEqual(imageTemplates(job(`{ image: "\${{ matrix.repo }}", dockerfile: "Dockerfile.\${{ matrix.name }}" }`)).map((template) => template.glob), ["Dockerfile.*"]);
 });

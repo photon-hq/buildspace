@@ -143,7 +143,7 @@ export function publishedImages(workflows) {
  * Publish jobs whose image or Dockerfile only a run fills in, as a matrix read
  * from another job's output does (`fromJSON(needs.x.outputs.matrix)`): the
  * Dockerfile, with what its row knows filled in, as a glob whose unknown parts
- * are `*`, and the rest of the build. A Dockerfile with no known directory
+ * are `*`, and the rest of the build. A Dockerfile that starts unknown
  * (`${{ matrix.dockerfile }}`) could be any file, so it is left out.
  */
 export function imageTemplates(workflows) {
@@ -153,7 +153,7 @@ export function imageTemplates(workflows) {
     const dockerfile = fillKnown(job.with.dockerfile, row);
     const glob = dockerfile.replace(UNKNOWN, "*");
     const context = typeof job.with?.context === "string" ? fillKnown(job.with.context, row) : ".";
-    if (!/^[^*/]+\//.test(glob) || !isPath(glob) || !isPath(context.replace(UNKNOWN, "x"))) continue;
+    if (!/^[^*/]/.test(glob) || !isPath(glob) || !isPath(context.replace(UNKNOWN, "x"))) continue;
     templates.push({ ...buildOf(job, row, dockerfile, context), glob });
   }
   return templates;

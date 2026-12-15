@@ -30,9 +30,10 @@ function named(text, packages) {
 
 /** The directories the image built by `dockerfile` runs. */
 function dirsOf(dockerfile, text, packages) {
-  if (runsNode(text) === false) return [];
-  const byDir = new Map(packages.map((pkg) => [pkg.dir, pkg]));
+  // A package the Dockerfile names runs, whatever its base image (Bun, a custom Node base).
   let roots = named(text, packages);
+  if (!roots.length && runsNode(text) === false) return [];
+  const byDir = new Map(packages.map((pkg) => [pkg.dir, pkg]));
   if (!roots.length) {
     for (let dir = dirname(dockerfile); dir !== "."; dir = dirname(dir)) {
       if (byDir.has(dir)) {

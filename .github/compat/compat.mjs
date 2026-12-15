@@ -446,6 +446,16 @@ async function output(name, value) {
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `${name}=${value}\n`);
 }
 
+// GitHub drops a step summary over 1 MiB whole.
+const SUMMARY_LIMIT = 1000 * 1024;
+
+/** The full report when it fits a job summary, else the comment's grouped one. */
+export function summaryText(record) {
+  const full = renderComment(record, { full: true });
+  if (Buffer.byteLength(full) <= SUMMARY_LIMIT) return full;
+  return `${renderComment(record)}\n\nThe full report is too large for a job summary; every finding is in the compat-result artifact.`;
+}
+
 async function summary(text) {
   if (process.env.GITHUB_STEP_SUMMARY && text) await appendFile(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
 }
@@ -472,7 +482,7 @@ async function main([command, id]) {
     const result = await runCheck(check, context, { api, git: git(), collect: join(dir, "collect") });
     await writeFile(join(dir, `result-${id}.json`), `${JSON.stringify(result, null, 2)}\n`);
     for (const line of annotations(result)) console.log(line);
-    await summary(renderComment(collect({ ...context, problems: [], checks: context.checks.filter((entry) => entry.id === id), skipped: [] }, [result], { target: context.target }), { full: true }));
+    await summary(summaryText(collect({ ...context, problems: [], checks: context.checks.filter((entry) => entry.id === id), skipped: [] }, [result], { target: context.target })));
     console.log(`${check.title}: ${result.status}${result.blocking ? " (blocking)" : ""}`);
     if (result.blocking) process.exitCode = 1;
   } else if (command === "report") {
@@ -482,7 +492,7 @@ async function main([command, id]) {
     const record = collect(context, results, { target: env.TARGET });
     await writeFile(join(dir, "compat-result.json"), `${JSON.stringify(record, null, 2)}\n`);
     const body = renderComment(record);
-    await summary(renderComment(record, { full: true }));
+    await summary(summaryText(record));
     await output("blocking", String(record.blocking));
     const pr = context?.pr ?? (Number(env.PR_NUMBER) || undefined);
     if (pr && env.GH_TOKEN) {

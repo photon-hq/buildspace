@@ -76,5 +76,8 @@ test("code roles claim is kept, and an image on another base than Node.js runs n
   assert.deepEqual([reached(code, "archive/web/app.ts"), dirsFor(code, "shop-jobs")], [true, []]);
   const usage = { uses: { rpcs: [{ rpc: "/a.v1.A/Old", sites: [{ file: "archive/web/y.ts", line: 3 }] }] }, bindings: [], gaps: [] };
   assert.deepEqual(prune(usage, code).uses.rpcs.length, 1);
+  // A package the Dockerfile names runs on any base (Bun here).
+  const bun = await codeMap(source({ ...files, "tools/jobs/Dockerfile": "FROM oven/bun:1\nRUN bun install --filter @shop/worker\n" }));
+  assert.deepEqual(dirsFor(bun, "shop-jobs"), dirsFor(code, "shop-worker"));
   assert.deepEqual([runsIn(code, [], "scripts/seed.ts"), runsIn(code, ["apps/worker"], "scripts/seed.ts"), runsIn(code, ["apps/worker"], "apps/api/x.ts")], [false, true, false]);
 });
