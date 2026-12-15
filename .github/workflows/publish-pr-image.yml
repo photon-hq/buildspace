@@ -14,24 +14,55 @@ on:
         default: .
         type: string
       platform:
-        default: linux/amd64
+        default: linux/arm64
         type: string
       runner:
-        default: ubuntu-24.04
+        default: blacksmith-4vcpu-ubuntu-2404-arm
+        type: string
+      environment:
+        default: ''
         type: string
       aws-role:
-        required: true
+        default: arn:aws:iam::145678291939:role/ecr-push
         type: string
       aws-region:
         default: us-west-2
+        type: string
+      no-cache-filters:
+        default: ''
         type: string
       build-args:
         description: Newline-delimited non-secret build arguments (NAME=value); GIT_SHA is always the PR's head commit
         default: ''
         type: string
+      submodules:
+        description: Passed to actions/checkout (false, true or recursive)
+        default: 'false'
+        type: string
+      submodule-repositories:
+        description: Newline-delimited repositories of the same owner that the checkout may read as private submodules
+        default: ''
+        type: string
+      prepare:
+        description: Trusted script from the caller's commit, run in the checkout before AWS credentials are configured, for a build context the repository generates
+        default: ''
+        type: string
+      app-token-repositories:
+        description: Newline-delimited repositories a minted GitHub App token may read during the build
+        default: ''
+        type: string
+      app-token-secret:
+        description: BuildKit secret id that receives the minted token
+        default: github_token
+        type: string
     secrets:
       build-secrets:
         description: Newline-delimited BuildKit secrets (NAME=value)
+        required: false
+      app-id:
+        description: GitHub App that mints the tokens for submodule-repositories and app-token-repositories
+        required: false
+      app-private-key:
         required: false
     outputs:
       tag:
@@ -52,6 +83,7 @@ jobs:
       && github.event.pull_request.head.repo.full_name == github.repository
       && github.event.pull_request.user.type != 'Bot'
     runs-on: ${{ inputs.runner }}
+    environment: ${{ inputs.environment }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -86,11 +118,28 @@ jobs:
           [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Not a pull request number: '$PR_NUMBER'" >&2; exit 1; }
           [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Not a commit SHA: '$HEAD_SHA'" >&2; exit 1; }
           echo "tag=dev-pr$PR_NUMBER-${HEAD_SHA:0:7}" >> "$GITHUB_OUTPUT"
+      # The job token reads only the calling repository. This token replaces it
+      # for the checkout, so it covers the caller as well as its submodules. The
+      # checkout precedes the reuse check, so a reused image mints it too.
+      - name: Mint a read-only token for private submodules
+        id: checkout-token
+        if: inputs.submodule-repositories != ''
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            ${{ github.event.repository.name }}
+            ${{ inputs.submodule-repositories }}
+          permission-contents: read
       # The head commit, not the merge commit GitHub tests: the tag names what
       # was pushed.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          submodules: ${{ inputs.submodules }}
+          token: ${{ steps.checkout-token.outputs.token || github.token }}
           persist-credentials: false
       - name: Read the commit time
         id: source
@@ -100,6 +149,21 @@ jobs:
           created=$(TZ=UTC git show -s --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd "$HEAD_SHA")
           [[ "$created" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
           echo "created=$created" >> "$GITHUB_OUTPUT"
+      # Trusted code from the PR commit, like the Dockerfile it prepares for;
+      # not a sandbox. Runs before AWS credentials are configured, with the job
+      # token and OIDC request credentials cleared.
+      - name: Prepare the build context
+        id: prepare
+        if: inputs.prepare != ''
+        shell: bash
+        env:
+          GH_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          PREPARE: ${{ inputs.prepare }}
+        run: |
+          set -euo pipefail
+          bash -euo pipefail -c "$PREPARE"
       - uses: aws-actions/configure-aws-credentials@633526dcc9c26211a4282d6d8de3d8b5cb7ad07b
         with:
           role-to-assume: ${{ inputs.aws-role }}
@@ -132,6 +196,18 @@ jobs:
           fi
       - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5
         if: steps.reuse.outputs.digest == ''
+      # A token minted in the caller cannot cross the job boundary: GitHub drops
+      # job outputs that contain a secret.
+      - name: Mint a read-only token for private build dependencies
+        id: app-token
+        if: steps.reuse.outputs.digest == '' && inputs.app-token-repositories != ''
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.app-token-repositories }}
+          permission-contents: read
       - name: Build and push by digest
         id: build
         if: steps.reuse.outputs.digest == ''
@@ -142,6 +218,7 @@ jobs:
           outputs: type=image,name=${{ steps.registry.outputs.registry }}/${{ inputs.image }},push-by-digest=true,name-canonical=true,push=true
           platforms: ${{ inputs.platform }}
           provenance: false
+          no-cache-filters: ${{ inputs.no-cache-filters }}
           # GIT_SHA last, so a caller cannot replace the head commit.
           build-args: |
             ${{ inputs.build-args }}
@@ -152,6 +229,7 @@ jobs:
             org.opencontainers.image.created=${{ steps.source.outputs.created }}
           secrets: |
             ${{ secrets.build-secrets }}
+            ${{ steps.app-token.outputs.token && format('{0}={1}', inputs.app-token-secret, steps.app-token.outputs.token) || '' }}
           # Reads main's cache from publish-image and writes none, so PR pushes
           # never evict it.
           cache-from: type=gha,scope=${{ inputs.image }}
