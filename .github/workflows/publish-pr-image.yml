@@ -106,6 +106,8 @@ jobs:
     steps:
       - name: Name the image after the PR and its head commit
         id: identity
+        env:
+          APP_TOKEN_REPOSITORIES: ${{ inputs.app-token-repositories }}
         shell: bash
         run: |
           set -euo pipefail
@@ -117,7 +119,24 @@ jobs:
           }
           [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Not a pull request number: '$PR_NUMBER'" >&2; exit 1; }
           [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Not a commit SHA: '$HEAD_SHA'" >&2; exit 1; }
+          app_repos=''
+          if [[ -n "${APP_TOKEN_REPOSITORIES:-}" ]]; then
+            while IFS= read -r repo; do
+              repo="${repo#"${repo%%[![:space:]]*}"}"
+              repo="${repo%"${repo##*[![:space:]]}"}"
+              [[ -n "$repo" ]] || continue
+              [[ "$repo" =~ ^[A-Za-z0-9._-]+$ && "$repo" != "." && "$repo" != ".." ]] || {
+                echo "Not a repository name in app-token-repositories: '$repo'" >&2
+                exit 1
+              }
+              app_repos="${app_repos:+$app_repos,}$repo"
+            done < <(printf '%s\n' "$APP_TOKEN_REPOSITORIES" | tr ',' '\n')
+            [[ -n "$app_repos" ]] || { echo "app-token-repositories must name at least one repository" >&2; exit 1; }
+          fi
           echo "tag=dev-pr$PR_NUMBER-${HEAD_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          if [[ -n "$app_repos" ]]; then
+            echo "app-token-repositories=$app_repos" >> "$GITHUB_OUTPUT"
+          fi
       # The job token reads only the calling repository. This token replaces it
       # for the checkout, so it covers the caller as well as its submodules. The
       # checkout precedes the reuse check, so a reused image mints it too.
@@ -200,13 +219,13 @@ jobs:
       # job outputs that contain a secret.
       - name: Mint a read-only token for private build dependencies
         id: app-token
-        if: steps.reuse.outputs.digest == '' && inputs.app-token-repositories != ''
+        if: steps.reuse.outputs.digest == '' && steps.identity.outputs.app-token-repositories != ''
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
         with:
           app-id: ${{ secrets.app-id }}
           private-key: ${{ secrets.app-private-key }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ inputs.app-token-repositories }}
+          repositories: ${{ steps.identity.outputs.app-token-repositories }}
           permission-contents: read
       - name: Build and push by digest
         id: build
