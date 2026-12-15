@@ -210,16 +210,38 @@ esac
         self.assertNotIn('put-image', log.read_text())
         self.assertEqual(self.output(), '')
 
-    def test_defaults_target_photon_dev_arm64_and_optional_inputs(self):
+    def test_defaults_target_arm64_and_optional_inputs(self):
         inputs = WORKFLOW['on']['workflow_call']['inputs']
         self.assertEqual(inputs['platform']['default'], 'linux/arm64')
         self.assertEqual(inputs['runner']['default'], 'blacksmith-4vcpu-ubuntu-2404-arm')
-        self.assertEqual(inputs['aws-role']['default'], 'arn:aws:iam::145678291939:role/ecr-push')
-        self.assertNotIn('required', inputs['aws-role'])
+        self.assertEqual(inputs['aws-role']['required'], 'true')
+        self.assertNotIn('default', inputs['aws-role'])
         self.assertEqual(inputs['environment']['default'], '')
         self.assertEqual(JOB['environment'], '${{ inputs.environment }}')
         self.assertEqual(inputs['no-cache-filters']['default'], '')
         self.assertEqual(step('build')['with']['no-cache-filters'], '${{ inputs.no-cache-filters }}')
+
+    def test_shared_inputs_secrets_and_steps_match_publish_image(self):
+        release_wf = yaml.load(Path('.github/workflows/publish-image.yml').read_text(), Loader=yaml.BaseLoader)
+        release_inputs = release_wf['on']['workflow_call']['inputs']
+        pr_inputs = WORKFLOW['on']['workflow_call']['inputs']
+        for name in ['context', 'aws-role', 'aws-region', 'no-cache-filters', 'submodules',
+                     'submodule-repositories', 'prepare', 'app-token-repositories', 'app-token-secret']:
+            self.assertEqual(pr_inputs[name], release_inputs[name], f'input {name} drifted')
+        self.assertEqual(WORKFLOW['on']['workflow_call']['secrets'], release_wf['on']['workflow_call']['secrets'])
+
+        release_steps = release_wf['jobs']['publish']['steps']
+        for step_id in ['checkout-token', 'prepare', 'app-token']:
+            release_step = next(s for s in release_steps if s.get('id') == step_id)
+            self.assertEqual(step(step_id), release_step, f'step {step_id} drifted')
+        release_identity = next(s for s in release_steps if s.get('id') == 'identity')
+        self.assertEqual(step('identity')['env'], release_identity['env'])
+        marker = "app_repos=''"
+        self.assertIn(marker, step('identity')['run'])
+        self.assertIn(marker, release_identity['run'])
+        pr_block = step('identity')['run'].split(marker, 1)[1].split('echo "tag=', 1)[0].strip()
+        release_block = release_identity['run'].split(marker, 1)[1].split('echo "app-token-repositories=', 1)[0].strip()
+        self.assertTrue(pr_block.startswith(release_block.rstrip('fi').strip()))
 
     def test_app_token_is_read_only_scoped_and_minted_only_for_a_build(self):
         mint = step('app-token')

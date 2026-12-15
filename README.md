@@ -319,6 +319,7 @@ jobs:
     with:
       image: example-service
       dockerfile: Dockerfile
+      aws-role: arn:aws:iam::<account>:role/<service-publish-role>
     secrets:
       build-secrets: |
         NODE_AUTH_TOKEN=${{ github.token }}
@@ -326,9 +327,8 @@ jobs:
 
 - Inputs: `image`, `dockerfile`, `context`, `platform` (default `linux/arm64`),
   `runner` (default `blacksmith-4vcpu-ubuntu-2404-arm`), `environment` (default
-  empty), `aws-role` (default `arn:aws:iam::145678291939:role/ecr-push`),
-  `aws-region`, `no-cache-filters`, `build-args`, `submodules`,
-  `submodule-repositories`, `prepare`, `app-token-repositories`,
+  empty), `aws-role` (required), `aws-region`, `no-cache-filters`, `build-args`,
+  `submodules`, `submodule-repositories`, `prepare`, `app-token-repositories`,
   `app-token-secret`, and secrets `build-secrets`, `app-id`, `app-private-key`,
   with the same meaning as in `publish-image`.
 - Outputs: `tag` and `digest`, set only once the tag names an attested image.

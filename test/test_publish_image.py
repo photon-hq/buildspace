@@ -93,15 +93,25 @@ sys.exit(0 if a[a.index('--signer-workflow')+1] == os.environ['TEST_SIGNER'] els
 
     def test_app_token_is_read_only_scoped_and_minted_only_for_a_build(self):
         mint = next(s for s in STEPS if s.get('id') == 'app-token')
-        self.assertEqual(mint['if'], "steps.reuse.outputs.digest == '' && inputs.app-token-repositories != ''")
+        self.assertEqual(mint['if'], "steps.reuse.outputs.digest == '' && steps.identity.outputs.app-token-repositories != ''")
         self.assertEqual(mint['with']['permission-contents'], 'read')
-        self.assertEqual(mint['with']['repositories'], '${{ inputs.app-token-repositories }}')
+        self.assertEqual(mint['with']['repositories'], '${{ steps.identity.outputs.app-token-repositories }}')
         self.assertEqual([k for k in mint['with'] if k.startswith('permission-')], ['permission-contents'])
         build = next(s for s in STEPS if s.get('id') == 'build')
         self.assertLess(STEPS.index(mint), STEPS.index(build))
         self.assertIn('${{ secrets.build-secrets }}', build['with']['secrets'])
         self.assertIn("format('{0}={1}', inputs.app-token-secret, steps.app-token.outputs.token)", build['with']['secrets'])
         self.assertEqual(WORKFLOW['on']['workflow_call']['inputs']['app-token-repositories']['default'], '')
+
+        identity = next(s for s in STEPS if s.get('id') == 'identity')
+        ok = self.run_step(identity, APP_TOKEN_REPOSITORIES=' repo-a , \n repo-b.git \n')
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual((self.root / 'output').read_text(), 'app-token-repositories=repo-a,repo-b.git\n')
+
+        for bad in [' ', ' , \n , ', 'org/repo', 'repo a', '..']:
+            (self.root / 'output').unlink(missing_ok=True)
+            self.assertNotEqual(self.run_step(identity, APP_TOKEN_REPOSITORIES=bad).returncode, 0, bad)
+            self.assertFalse((self.root / 'output').exists())
 
     def test_checkout_token_is_read_only_and_covers_the_caller_and_its_submodules(self):
         mint = next(s for s in STEPS if s.get('id') == 'checkout-token')

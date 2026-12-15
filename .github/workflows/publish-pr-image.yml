@@ -23,7 +23,7 @@ on:
         default: ''
         type: string
       aws-role:
-        default: arn:aws:iam::145678291939:role/ecr-push
+        required: true
         type: string
       aws-region:
         default: us-west-2
