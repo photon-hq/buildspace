@@ -5,16 +5,18 @@
 // An image's Dockerfile builds one workspace package: the one its
 // `pnpm --filter`, `turbo prune` or `--scope` names, else the nearest
 // package.json above the Dockerfile. That package and every workspace package
-// it depends on, transitively, is what the image runs. A Dockerfile with no
-// package above it but the root's runs the whole repository.
+// it depends on, transitively, is what the image runs. A Node.js Dockerfile
+// with no package above it but the root's runs the whole repository; one on
+// another base runs none of its TypeScript. Code in no workspace package but
+// the root's may run in any image.
 //
-// `apps.<app>.roles` in .github/compat.yaml still wins where it is set.
+// `apps.<app>.images` in .github/compat.yaml names an image's Dockerfile, and
+// code `apps.<app>.roles` paths claim is never left out.
 import { dirname, matchesGlob } from "node:path";
 import { parseYaml } from "../blocks/check-production-dependencies/lockfiles.mjs";
 import { CONFIG_PATH } from "./config.mjs";
-import { imageTemplates, publishedImages, templateDockerfile } from "./config-check/images.mjs";
+import { imagesIn, runsNode, templateDockerfile } from "./config-check/images.mjs";
 
-const WORKFLOW = /^\.github\/workflows\/[^/]+\.ya?ml$/;
 const DEPENDENCIES = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
 
 /** Whether `file` lies in one of `dirs` ("." is the whole repository). */
@@ -28,6 +30,7 @@ function named(text, packages) {
 
 /** The directories the image built by `dockerfile` runs. */
 function dirsOf(dockerfile, text, packages) {
+  if (runsNode(text) === false) return [];
   const byDir = new Map(packages.map((pkg) => [pkg.dir, pkg]));
   let roots = named(text, packages);
   if (!roots.length) {
@@ -56,18 +59,18 @@ function dirsOf(dockerfile, text, packages) {
  * { images: { image: dockerfile }, templates: [glob], dockerfiles: { dockerfile: [dir] }, packages: [dir] }.
  */
 export async function codeMap(src) {
-  const paths = await src.list();
-  const workflows = Object.fromEntries(await Promise.all(paths.filter((path) => WORKFLOW.test(path)).map(async (path) => [path, (await src.read(path)) ?? ""])));
-  const images = Object.fromEntries([...publishedImages(workflows)].map(([image, build]) => [image, build.dockerfile]));
   let config;
   try {
     config = parseYaml((await src.read(CONFIG_PATH)) ?? "");
   } catch {
     // An invalid config is the plan's to report.
   }
-  for (const app of Object.values(config?.apps ?? {}))
-    for (const [image, dockerfile] of Object.entries(app?.images ?? {})) if (typeof dockerfile === "string") images[image] = dockerfile;
-  const templates = imageTemplates(workflows).map((template) => template.glob);
+  const apps = Object.values(config?.apps ?? {}).filter((app) => app && typeof app === "object");
+  const overrides = Object.fromEntries(apps.flatMap((app) => Object.entries(app.images ?? {}).filter(([, dockerfile]) => typeof dockerfile === "string")));
+  const claimed = apps.flatMap((app) => Object.values(app.roles ?? {}).flatMap((role) => (Array.isArray(role?.paths) ? role.paths : []).filter((glob) => typeof glob === "string")));
+  const { paths, images: builds, templates: found } = await imagesIn(src, overrides);
+  const images = Object.fromEntries([...builds].map(([image, build]) => [image, build.dockerfile]));
+  const templates = found.map((template) => template.glob);
   const packages = [];
   for (const path of paths.filter((entry) => /(^|\/)package\.json$/.test(entry) && !entry.split("/").includes("node_modules"))) {
     try {
@@ -78,9 +81,11 @@ export async function codeMap(src) {
     }
   }
   const dockerfiles = {};
-  const built = new Set([...Object.values(images), ...paths.filter((path) => templates.some((glob) => matchesGlob(path, glob)))]);
-  for (const dockerfile of built) dockerfiles[dockerfile] = dirsOf(dockerfile, (await src.read(dockerfile)) ?? "", packages);
-  return { images, templates, dockerfiles, packages: packages.map((pkg) => pkg.dir) };
+  const templated = paths.filter((path) => templates.some((glob) => matchesGlob(path, glob)) && !Object.values(images).includes(path));
+  for (const dockerfile of new Set([...Object.values(images), ...templated])) dockerfiles[dockerfile] = dirsOf(dockerfile, (await src.read(dockerfile)) ?? "", packages);
+  // Each named image, and each Dockerfile a template may build under a name only a run gives.
+  const count = Object.keys(images).length + templated.length;
+  return { images, templates, dockerfiles, packages: packages.map((pkg) => pkg.dir), claimed, count };
 }
 
 /** The directories `image` runs, or undefined when the map does not know it. */
@@ -89,11 +94,15 @@ export function dirsFor(code, image) {
   return dockerfile ? code.dockerfiles[dockerfile] : undefined;
 }
 
-/** Whether some image may run `file`: true unless it lies in a package (not the root) no image builds. */
+/** Whether an image that runs `dirs` runs `file`: one in them, or in no workspace package but the root's. */
+export function runsIn(code, dirs, file) {
+  return dirs.length > 0 && (covers(dirs, file) || !(code?.packages ?? []).some((dir) => dir !== "." && covers([dir], file)));
+}
+
+/** Whether some image may run `file`: true unless the map knows images and none runs it, and no role claims it. */
 export function reached(code, file) {
-  const dirs = Object.values(code?.dockerfiles ?? {}).flat();
-  if (!dirs.length || covers(dirs, file)) return true;
-  return !(code.packages ?? []).some((dir) => dir !== "." && covers([dir], file));
+  if (!Object.keys(code?.dockerfiles ?? {}).length) return true;
+  return runsIn(code, Object.values(code.dockerfiles).flat(), file) || (code.claimed ?? []).some((glob) => matchesGlob(file, glob));
 }
 
 /**

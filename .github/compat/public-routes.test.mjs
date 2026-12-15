@@ -458,7 +458,7 @@ test("an app that does not render is undecided; a repository without routes read
 });
 
 test("without roles, a Hono app is served by the apps running an image whose code covers it", () => {
-  const code = { images: { "shop-api": "apps/api/Dockerfile", admin: "apps/admin/Dockerfile" }, templates: [], dockerfiles: { "apps/api/Dockerfile": ["apps/api"], "apps/admin/Dockerfile": ["apps/admin"] }, packages: [] };
+  const code = { images: { "shop-api": "apps/api/Dockerfile", admin: "apps/admin/Dockerfile" }, templates: [], dockerfiles: { "apps/api/Dockerfile": ["apps/api"], "apps/admin/Dockerfile": ["apps/admin"] }, packages: ["apps/api", "apps/admin", "tools"], count: 2 };
   const imagesOf = (app) => ({ shop: ["shop-api"], admin: ["admin"] })[app] ?? [];
   assert.deepEqual(servedBy(["shop", "admin"], {}, "apps/admin/src/app.ts:3", { code, imagesOf }), ["admin"]);
   assert.deepEqual(servedBy(["shop", "admin"], {}, "tools/app.ts:3", { code, imagesOf }), []);

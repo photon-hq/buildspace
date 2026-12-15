@@ -173,15 +173,17 @@ const STARTED = new Set(["listening", "running"]);
 
 /**
  * A boot, again with its made-up secrets in other shapes (FAKE_FORMATS) when
- * it rejects only those: the first that starts wins, else the first verdict stands.
+ * it rejects only those. The first verdict that is no longer about the same
+ * variables (a start, or a later failure) stands, else the first one.
  */
 export async function bootRetrying(boot, build, options, boot1 = bootOne) {
   const first = await boot1(boot, build, options);
+  const about = (result) => result.guessed ? "" : (result.variables ?? []).map((entry) => entry.name).sort().join(",");
   const names = (first.variables ?? []).map((entry) => entry.name);
-  if (STARTED.has(first.status) || first.guessed || !names.length || !names.every((name) => boot.fakes.includes(name))) return first;
+  if (STARTED.has(first.status) || !about(first) || !names.every((name) => boot.fakes.includes(name))) return first;
   for (const format of FAKE_FORMATS) {
     const result = await boot1({ ...boot, env: { ...boot.env, ...Object.fromEntries(names.map((name) => [name, format()])) } }, build, options);
-    if (STARTED.has(result.status)) return result;
+    if (STARTED.has(result.status) || about(result) !== about(first)) return result;
   }
   return first;
 }

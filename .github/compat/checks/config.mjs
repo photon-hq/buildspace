@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { parseYaml } from "../../blocks/check-production-dependencies/lockfiles.mjs";
 import { checkRule, fakeValue, fieldValue } from "../config-check/fakes.mjs";
 import { BOOT_TIMEOUT_MS, locate } from "../config-check/diagnose.mjs";
-import { imageBuild, imageDigest, imageName, imageTemplates, publishedImages, repositoryPath, runsNode } from "../config-check/images.mjs";
+import { imageBuild, imageDigest, imageName, imagesIn, repositoryPath, runsNode } from "../config-check/images.mjs";
 import { checkoutManifest, podTemplate, renderEnvironment, secretKeys, workloads } from "../manifest.mjs";
 import { ROOTS } from "../running.mjs";
 
@@ -45,12 +45,7 @@ function source(ctx, repository, sha) {
 
 /** Image name -> { dockerfile, context, buildArgs } at a commit, as `has` and `get`; `apps.<app>.images` wins. */
 async function imagesAt(src, overrides = {}) {
-  const paths = await src.list();
-  const files = paths.filter((path) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(path));
-  const workflows = Object.fromEntries(await Promise.all(files.map(async (path) => [path, (await src.read(path)) ?? ""])));
-  const images = publishedImages(workflows);
-  for (const [image, dockerfile] of Object.entries(overrides)) images.set(image, { dockerfile, context: ".", buildArgs: [] });
-  const templates = imageTemplates(workflows);
+  const { paths, images, templates } = await imagesIn(src, overrides);
   const get = (image) => imageBuild(images, templates, paths, image);
   return { has: (image) => Boolean(get(image)), get };
 }

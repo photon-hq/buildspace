@@ -52,12 +52,17 @@ export function repositoryPath(path) {
   return path;
 }
 
+/** A value with the matrix expressions its row knows filled in, others left as they are. */
+const fillKnown = (value, row) => value.replace(EXPRESSION, (whole, key) => (row[key] === undefined ? whole : String(row[key])));
+
 /** A value with its matrix expressions filled in; undefined when one is left. */
 const fill = (value, row) => {
   if (typeof value !== "string") return value === undefined ? undefined : String(value);
-  const filled = value.replace(EXPRESSION, (whole, key) => (row[key] === undefined ? whole : String(row[key])));
+  const filled = fillKnown(value, row);
   return filled.includes("${{") ? undefined : filled;
 };
+
+const UNKNOWN = /\$\{\{[^}]*\}\}/g;
 
 /**
  * Which token a BuildKit secret gets, from its id or the expression a caller
@@ -137,19 +142,29 @@ export function publishedImages(workflows) {
 /**
  * Publish jobs whose image or Dockerfile only a run fills in, as a matrix read
  * from another job's output does (`fromJSON(needs.x.outputs.matrix)`): the
- * Dockerfile as a glob, each unknown part a `*`, with the rest of the build.
+ * Dockerfile, with what its row knows filled in, as a glob whose unknown parts
+ * are `*`, and the rest of the build. A Dockerfile with no known directory
+ * (`${{ matrix.dockerfile }}`) could be any file, so it is left out.
  */
 export function imageTemplates(workflows) {
   const templates = [];
   for (const { job, row } of publishRows(workflows)) {
-    const dockerfile = job.with?.dockerfile;
-    if (typeof dockerfile !== "string" || (fill(job.with?.image, row) && fill(dockerfile, row))) continue;
-    const glob = dockerfile.replace(/\$\{\{[^}]*\}\}/g, "*");
-    const context = fill(job.with?.context, row) ?? ".";
-    if (glob.includes("${{") || !isPath(glob) || !isPath(context)) continue;
-    templates.push({ ...buildOf(job, row, glob, context), glob });
+    if (typeof job.with?.dockerfile !== "string" || (fill(job.with?.image, row) && fill(job.with.dockerfile, row))) continue;
+    const dockerfile = fillKnown(job.with.dockerfile, row);
+    const glob = dockerfile.replace(UNKNOWN, "*");
+    const context = typeof job.with?.context === "string" ? fillKnown(job.with.context, row) : ".";
+    if (!/^[^*/]+\//.test(glob) || !isPath(glob) || !isPath(context.replace(UNKNOWN, "x"))) continue;
+    templates.push({ ...buildOf(job, row, dockerfile, context), glob });
   }
   return templates;
+}
+
+/** What each unknown part of a template stands for in `path`, by its text; undefined when `path` does not fit it. */
+function unknowns(template, path) {
+  const parts = template.split(/(\$\{\{[^}]*\}\})/);
+  const pattern = parts.map((part, i) => (i % 2 ? "([^/]+)" : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))).join("");
+  const match = new RegExp(`^${pattern}$`).exec(path);
+  return match && Object.fromEntries(parts.filter((_, i) => i % 2).map((part, i) => [part, match[i + 1]]));
 }
 
 /**
@@ -163,12 +178,33 @@ export function templateDockerfile(templates, paths, image) {
   return named.length === 1 ? named[0] : undefined;
 }
 
-/** The build of `image`: a publish job that names it, else a template's (see templateDockerfile). */
+/**
+ * The build of `image`: a publish job that names it, else a template's (see
+ * templateDockerfile), its context filled in with what the Dockerfile's
+ * unknown parts stand for; undefined when the context stays unknown.
+ */
 export function imageBuild(images, templates, paths, image) {
   if (images.has(image)) return images.get(image);
   const dockerfile = templateDockerfile(templates, paths, image);
   const template = dockerfile && templates.find((entry) => matchesGlob(dockerfile, entry.glob));
-  return template && { dockerfile, context: template.context, buildArgs: template.buildArgs, secrets: template.secrets };
+  const values = template && unknowns(template.dockerfile, dockerfile);
+  const context = values && template.context.replace(UNKNOWN, (part) => values[part] ?? part);
+  return context && !context.includes("${{") ? { dockerfile, context, buildArgs: template.buildArgs, secrets: template.secrets } : undefined;
+}
+
+const WORKFLOW = /^\.github\/workflows\/[^/]+\.ya?ml$/;
+
+/**
+ * What a commit, `{ list(), read(path) }`, publishes: its paths, image name ->
+ * build (`overrides`, image -> Dockerfile, win), and the templates of images
+ * only a run names.
+ */
+export async function imagesIn(src, overrides = {}) {
+  const paths = await src.list();
+  const workflows = Object.fromEntries(await Promise.all(paths.filter((path) => WORKFLOW.test(path)).map(async (path) => [path, (await src.read(path)) ?? ""])));
+  const images = publishedImages(workflows);
+  for (const [image, dockerfile] of Object.entries(overrides)) images.set(image, { dockerfile, context: ".", buildArgs: [] });
+  return { paths, images, templates: imageTemplates(workflows) };
 }
 
 /** The image name a container runs: the last path segment, without tag or digest. */

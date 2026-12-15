@@ -83,6 +83,9 @@ env:
   COMPAT_CACHE_BUCKET: ${{ vars.COMPAT_CACHE_BUCKET }}
   KUSTOMIZE_VERSION: v5.8.1
   KUSTOMIZE_SHA256: 029a7f0f4e1932c52a0476cf02a0fd855c0bb85694b82c338fc648dcb53a819d
+  # kustomize's helmCharts (`--enable-helm`); Argo CD renders them with Helm 3.
+  HELM_VERSION: v3.22.2
+  HELM_SHA256: ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
   BUF_VERSION: v1.72.0
   BUF_SHA256: 8720830e26a733da55bb89bcd3cb44849c0965fc0c44fb5d691cccdc64dca5af
 
@@ -142,7 +145,7 @@ jobs:
           permission-contents: read
           permission-deployments: read
       # The config check renders application-manifest while planning.
-      - name: Install checksum-pinned Kustomize
+      - name: Install checksum-pinned Kustomize and Helm
         if: env.READ == 'true'
         continue-on-error: true
         timeout-minutes: 2
@@ -152,6 +155,9 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F$KUSTOMIZE_VERSION/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" -o kustomize.tar.gz
           echo "$KUSTOMIZE_SHA256  kustomize.tar.gz" | sha256sum --check
           tar -xzf kustomize.tar.gz kustomize
+          curl -fsSL --retry 3 "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o helm.tar.gz
+          echo "$HELM_SHA256  helm.tar.gz" | sha256sum --check
+          tar -xzf helm.tar.gz --strip-components=1 linux-amd64/helm
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
       - name: Plan the checks
         id: plan
@@ -399,7 +405,7 @@ jobs:
           pattern: compat-collect-*
           merge-multiple: true
           path: ${{ runner.temp }}/compat/collect
-      - name: Install checksum-pinned Kustomize
+      - name: Install checksum-pinned Kustomize and Helm
         if: matrix.check.id == 'call-allowlist' || matrix.check.id == 'migration' || matrix.check.id == 'public-routes'
         timeout-minutes: 2
         run: |
@@ -408,6 +414,9 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F$KUSTOMIZE_VERSION/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" -o kustomize.tar.gz
           echo "$KUSTOMIZE_SHA256  kustomize.tar.gz" | sha256sum --check
           tar -xzf kustomize.tar.gz kustomize
+          curl -fsSL --retry 3 "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o helm.tar.gz
+          echo "$HELM_SHA256  helm.tar.gz" | sha256sum --check
+          tar -xzf helm.tar.gz --strip-components=1 linux-amd64/helm
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
       - name: Install checksum-pinned buf
         if: matrix.check.id == 'provider-readiness' || matrix.check.id == 'proto-compat'
@@ -601,7 +610,7 @@ jobs:
         timeout-minutes: 2
         with:
           node-version: 24
-      - name: Install checksum-pinned Kustomize
+      - name: Install checksum-pinned Kustomize and Helm
         timeout-minutes: 2
         run: |
           set -euo pipefail
@@ -609,6 +618,9 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F$KUSTOMIZE_VERSION/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" -o kustomize.tar.gz
           echo "$KUSTOMIZE_SHA256  kustomize.tar.gz" | sha256sum --check
           tar -xzf kustomize.tar.gz kustomize
+          curl -fsSL --retry 3 "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o helm.tar.gz
+          echo "$HELM_SHA256  helm.tar.gz" | sha256sum --check
+          tar -xzf helm.tar.gz --strip-components=1 linux-amd64/helm
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
       - name: Create a read-only token for application-manifest and the service repositories
         id: token

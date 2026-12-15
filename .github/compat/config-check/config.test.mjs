@@ -435,4 +435,32 @@ test("a boot that rejects only made-up secrets boots again with them in other sh
   const rejected = { status: "config-error", variables: [{ name: "PORT", state: "invalid" }], guessed: false };
   assert.equal(await bootRetrying(boot, {}, {}, async () => { tried.push(1); return rejected; }), rejected);
   assert.equal(tried.length, 1);
+  // A retry that gets past the secret and fails on something else reports that.
+  tried.length = 0;
+  const later = { status: "needs-connection", message: "connect ECONNREFUSED" };
+  const past = async (entry) => { tried.push(entry.env.KEY); return tried.length === 1 ? { status: "config-error", variables: [{ name: "KEY", state: "invalid" }], guessed: false } : later; };
+  assert.equal(await bootRetrying(boot, {}, {}, past), later);
+  assert.equal(tried.length, 2);
+});
+
+test("a template keeps what its row knows, fills its context from the Dockerfile, and needs a known directory", () => {
+  const job = (with_, matrix = '"${{ fromJSON(needs.affected.outputs.matrix) }}"') => ({ "docker.yml": `
+jobs:
+  publish:
+    strategy: { matrix: ${matrix} }
+    uses: photon-hq/buildspace/.github/workflows/publish-image.yml@0000000000000000000000000000000000000000
+    with: ${with_}
+` });
+  const paths = ["apps/api/Dockerfile", "apps/web/Dockerfile", "Dockerfile"];
+  const build = (workflows, image) => imageBuild(publishedImages(workflows), imageTemplates(workflows), paths, image);
+  // Known rows keep their own build arguments; the image name is what only a run gives.
+  const rows = job(`{ image: "\${{ needs.x.outputs.prefix }}-\${{ matrix.name }}", dockerfile: "apps/\${{ matrix.name }}/Dockerfile", build-args: "APP=\${{ matrix.name }}" }`, "{ name: [api, web] }");
+  assert.deepEqual(build(rows, "shop-web").buildArgs, ["APP=web"]);
+  // The context takes the directory the Dockerfile's unknown part stands for.
+  const context = job(`{ image: "\${{ matrix.repo }}", dockerfile: "apps/\${{ matrix.name }}/Dockerfile", context: "apps/\${{ matrix.name }}" }`);
+  assert.equal(build(context, "shop-api").context, "apps/api");
+  // A context the Dockerfile does not tell is unknown, not the repository.
+  assert.equal(build(job(`{ image: "\${{ matrix.repo }}", dockerfile: "apps/\${{ matrix.name }}/Dockerfile", context: "\${{ matrix.ctx }}" }`), "shop-api"), undefined);
+  // A Dockerfile path that is only an expression could be any file.
+  assert.deepEqual(imageTemplates(job(`{ image: "\${{ matrix.repo }}", dockerfile: "\${{ matrix.dockerfile }}" }`)), []);
 });

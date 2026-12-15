@@ -224,16 +224,19 @@ test("without roles, a workload runs the code its image builds; an unknown image
   const mesh = index({ aerial: aerial() });
   const code = {
     images: { voice: "apps/voice/Dockerfile", worker: "apps/worker/Dockerfile" }, templates: [],
-    dockerfiles: { "apps/voice/Dockerfile": ["apps/voice", "packages/shared"], "apps/worker/Dockerfile": ["apps/worker"] }, packages: ["apps/voice", "apps/worker", "packages/shared"],
+    dockerfiles: { "apps/voice/Dockerfile": ["apps/voice", "packages/shared"], "apps/worker/Dockerfile": ["apps/worker"] }, packages: ["apps/voice", "apps/worker", "packages/shared"], count: 2,
   };
   const check = (calls, list = workloads(voice())) => evaluateApp({ index: mesh, environment: "staging", app: "voice", workloads: list, usage: { ...usage(calls), code } });
   // The worker image's call is not the voice Deployment's; shared code its image builds is.
   assert.deepEqual(check([[`${RPC}/UpdateMessage`, "apps/worker/update.ts"]]).findings, []);
   assert.deepEqual(check([[`${RPC}/UpdateMessage`, "packages/shared/update.ts"]]).findings.map((finding) => finding.kind), ["not-allowed"]);
-  // An image the map does not know: which code it runs is unknown, so the denial is undecided, once per RPC.
+  // Code in no package but the root's may run in any image.
+  assert.deepEqual(check([[`${RPC}/UpdateMessage`, "scripts/update.ts"]]).findings.map((finding) => finding.kind), ["not-allowed"]);
+  // An image the map does not know: which code it runs is unknown, so the denial is undecided, under the denial's own key.
   const stranger = workloads(voice()).map((workload) => ({ ...workload, containers: workload.containers.map((container) => ({ ...container, image: "registry/elsewhere@sha256:0" })) }));
+  const known = check([[`${RPC}/UpdateMessage`, "packages/shared/update.ts"]]).findings[0];
   const result = check([[`${RPC}/UpdateMessage`, "apps/worker/update.ts"]], stranger);
-  assert.deepEqual([result.findings, result.inconclusive.map((finding) => finding.kind)], [[], ["code-unattributed"]]);
+  assert.deepEqual([result.findings, result.inconclusive.map((finding) => [finding.kind, finding.key])], [[], [["code-unattributed", known.key]]]);
 });
 
 test("calls are checked per workload through the variable it sets; roles narrow the code a workload runs", () => {

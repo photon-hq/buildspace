@@ -475,12 +475,20 @@ test("the command line can run produce, which imports this module back", async (
   assert.match(error.stderr, /offline/);
 });
 
-test("the comment merges rows of a check asking for the same action and folds undecided results; the summary keeps them all", () => {
+test("the comment merges hints asking for the same action with every location, folds undecided ones, and lists blockers one by one; the summary keeps all", () => {
   const rows = [1, 2, 3].map((n) => ["Calls", `a${n}.ts`, { problem: `p${n}`, action: "same" }]).concat([["Calls", "b.ts", { problem: "q", action: "other" }], ["Config", "c.ts", { problem: "r", action: "same" }]]);
   assert.deepEqual(groupRows(rows).map(([title, location, { problem }]) => [title, location, problem]),
-    [["Calls", "a1.ts", "p1 (and 2 more like it, listed in the job summary)"], ["Calls", "b.ts", "q"], ["Config", "c.ts", "r"]]);
-  const record = { problems: [], checks: [{ title: "Calls", status: "passed", findings: [], inconclusive: [1, 2, 3].map((n) => ({ location: `a${n}.ts`, problem: "p", action: "same" })) }] };
-  const comment = renderComment(record);
-  assert.match(comment, /passed, 3 not blocking yet[\s\S]*<details><summary>3 undecided<\/summary>[\s\S]*and 2 more like it/);
-  assert.equal((renderComment(record, { group: false }).match(/Undecided: p/g) ?? []).length, 3);
+    [["Calls", "`a1.ts`, `a2.ts`, `a3.ts`", "p1 (and 2 more like it)"], ["Calls", "b.ts", "q"], ["Config", "c.ts", "r"]]);
+  assert.match(groupRows(rows.slice(0, 3), 3, 2)[0][1], /`a2.ts`, and 1 more$/);
+  const finding = (n) => ({ location: `a${n}.ts`, problem: "p", action: "same" });
+  const record = { problems: [], checks: [{ title: "Calls", status: "passed", findings: [], inconclusive: [1, 2, 3].map(finding) }] };
+  assert.match(renderComment(record), /passed, 3 not blocking yet[\s\S]*<details><summary>3 undecided<\/summary>[\s\S]*`a1.ts`, `a2.ts`, `a3.ts`/);
+  assert.equal((renderComment(record, { full: true }).match(/Undecided: p/g) ?? []).length, 3);
+  // Blocking rows are never merged.
+  const blocking = { problems: [], checks: [{ title: "Calls", status: "failed", blocking: true, findings: [1, 2, 3].map(finding), inconclusive: [] }] };
+  assert.equal((renderComment(blocking).match(/\| Calls \|/g) ?? []).length, 3);
+  // Only the comment is cut at GitHub's size limit.
+  const long = { problems: [], checks: [{ title: "Calls", status: "passed", findings: Array.from({ length: 200 }, (_, n) => ({ location: `f${n}.ts`, problem: "x".repeat(500), action: `a${n}` })), inconclusive: [] }] };
+  assert.match(renderComment(long), /Cut off at GitHub's comment size limit/);
+  assert.doesNotMatch(renderComment(long, { full: true }), /Cut off/);
 });

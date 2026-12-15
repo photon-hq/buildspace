@@ -17,7 +17,7 @@
 // The authorizer's `subjects` are not read: a route its policy admits only
 // for some subjects still answers 403 to the others, and passes here.
 import { matchesGlob } from "node:path";
-import { codeMap, covers, dirsFor, reached } from "../code.mjs";
+import { codeMap, dirsFor, reached, runsIn } from "../code.mjs";
 import { CONFIG_PATH } from "../config.mjs";
 import { imageName } from "../config-check/images.mjs";
 import { checkoutManifest, mapLimit, renderEnvironment, workloads } from "../manifest.mjs";
@@ -104,7 +104,7 @@ export function servedBy(apps, config, location, { code, imagesOf = () => [] } =
   const file = fileOf(location);
   if (apps.some((app) => Object.keys(config?.apps?.[app]?.roles ?? {}).length))
     return apps.filter((app) => Object.values(config?.apps?.[app]?.roles ?? {}).some((role) => role.paths.some((glob) => matchesGlob(file, glob))));
-  return apps.filter((app) => imagesOf(app).some((image) => covers(dirsFor(code, image) ?? [], file)));
+  return apps.filter((app) => imagesOf(app).some((image) => runsIn(code, dirsFor(code, image) ?? [], file)));
 }
 
 /** The findings for one environment's edge, given the candidate's apps of routes and the deployed apps that run each. */

@@ -937,18 +937,22 @@ An organization ruleset requires it on pull requests. A repository's
   too, and so does a promotion whose report did not finish.
 - Each finding gives the location, the problem and what to do. Findings in the
   repository's own files are also annotated on the diff. In the comment, three
-  or more rows of a check that ask for the same thing are merged into one, and
-  undecided results are folded under what the checks found; each job's summary
-  lists every row.
+  or more hints or undecided rows of a check that ask for the same thing are
+  merged into one that lists their locations, and undecided rows are folded;
+  what blocks is listed row by row. Each job's summary lists every row, uncut.
 - Which code a workload runs follows from its image: the Dockerfile its
   `publish-image.yml` job names builds one workspace package (the one a
   `pnpm --filter`, `--scope` or `turbo prune` in it names, else the nearest
   `package.json` above it), and the image runs that package and the workspace
-  packages it depends on. A Dockerfile with no package above it but the root's
-  runs the whole repository. Code in a package no image builds (an archive, e2e
-  tests) is not checked. A Dockerfile path a run-time matrix fills in
-  (`apps/${{ matrix.name }}/Dockerfile`) is matched to the image by directory
-  name. `roles` in `.github/compat.yaml` override all this.
+  packages it depends on. A Node.js Dockerfile with no package above it but the
+  root's runs the whole repository; one on another base runs none of its
+  TypeScript. Code in no workspace package but the root's may run in any image.
+  Code in a package no image builds (an archive, e2e tests) is not checked,
+  unless `roles` paths in `.github/compat.yaml` claim it. A Dockerfile path a
+  run-time matrix fills in (`apps/${{ matrix.name }}/Dockerfile`) is matched to
+  the image by directory name. `apps.<app>.images` names the Dockerfile of an
+  image no `publish-image.yml` job builds, and `roles` decide which workload
+  runs which code where they are set.
 - `compat-result.json` (artifact `compat-result`) holds every check's status,
   findings and `unmet` conditions, for M4 to re-run on. An unmet condition is
   `{ type, ...fields }`; the types so far:
@@ -1016,7 +1020,7 @@ callee Services leaves it undecided.
   `roles` in `.github/compat.yaml`: code no role claims runs everywhere; code a
   role claims runs only in that role's workloads. A denied call in a repository
   of several images, by a workload whose image's code is unknown, is undecided
-  (`code-unattributed`), once per method.
+  (`code-unattributed`) under the denial's own key.
 
 #### Provider readiness
 
@@ -1232,7 +1236,7 @@ apps:
     roles:                         # the code each role runs, when images do not tell
       worker: { paths: ["src/worker/**"] }
       plugin: { paths: ["packages/plugin/**"] }   # published, run by no workload
-    images:                        # only for an image no publish-image.yml job builds
+    images:                        # an image no publish-image.yml job builds: its Dockerfile, which also tells the code it runs
       example-api: docker/api.Dockerfile
 wrappers: ["@photon-hq/example-plugin"]   # packages that call other services
 fakes:                             # secrets whose format the service checks at startup
@@ -1261,13 +1265,14 @@ image, are not checked) with the variables its environment
 gives it, and reports the variable and the code location that stop it.
 
 - Values come from application-manifest's `main`, rendered with kustomize (Helm
-  charts included) as Argo CD does, including the Pod's labels, so each role gets its own. Secrets
+  charts with a checksum-pinned Helm 3) as Argo CD does, including the Pod's labels, so each role gets its own. Secrets
   get fake values in their format: by `fakes` in `.github/compat.yaml` (a
   literal, a prefix, random bytes, a URL scheme or a PEM key), else by
   name (`*_DATABASE_URL` a Postgres URL, `*_NKEY_SEED` an nkey seed, `*_JWT`, a
   PEM for `*_PRIVATE_KEY`, otherwise random hex). When a service rejects only
   made-up values, it starts again with them as 32 random bytes in base64, then
-  base64url, then a UUID, then letters and digits. Mounted ConfigMaps and Secrets
+  base64url, then a UUID, then letters and digits, and the first result about
+  anything else (a start, or another failure) stands. Mounted ConfigMaps and Secrets
   become files; other volumes empty directories.
 - The image is built from the checked commit with the Dockerfile its
   `publish-image.yml` job names, and runs with `--network none`. A preload

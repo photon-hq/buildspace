@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { codeMap, dirsFor, prune, reached } from "./code.mjs";
+import { codeMap, dirsFor, prune, reached, runsIn } from "./code.mjs";
 
 const PUBLISH = "photon-hq/buildspace/.github/workflows/publish-image.yml@0000000000000000000000000000000000000000";
 const source = (files) => ({ list: async () => Object.keys(files), read: async (path) => files[path] });
@@ -32,6 +32,7 @@ test("an image runs the package its Dockerfile builds and the workspace packages
   assert.equal(dirsFor(code, "redis"), undefined);
   // A package no image builds runs nowhere; a file in no package (the root's) may run anywhere.
   assert.deepEqual(["archive/web/app.ts", "apps/worker/main.ts", "scripts/seed.ts"].map((file) => reached(code, file)), [false, true, true]);
+  assert.equal(code.count, 2);
   // A Dockerfile at the root builds the whole repository.
   const whole = await codeMap(source({ ...monorepo, "Dockerfile": "FROM node:22\n", ".github/workflows/docker.yml": `jobs: { publish: { uses: "${PUBLISH}", with: { image: shop, dockerfile: Dockerfile } } }` }));
   assert.deepEqual([dirsFor(whole, "shop"), reached(whole, "archive/web/app.ts")], [["."], true]);
@@ -63,4 +64,17 @@ test("a usage list leaves out what lies in packages no image runs", async () => 
   assert.deepEqual([pruned.provides.restate, pruned.gaps.map((gap) => gap.gap), pruned.code === code], [[], ["not-typescript"], true]);
   // Without a code map nothing is dropped.
   assert.deepEqual(prune(usage, undefined).uses, usage.uses);
+});
+
+test("code roles claim is kept, and an image on another base than Node.js runs none of the TypeScript", async () => {
+  const files = {
+    ...monorepo,
+    ".github/compat.yaml": "version: 1\napps:\n  shop:\n    roles:\n      old: { paths: [\"archive/web/**\"] }\n    images:\n      shop-jobs: tools/jobs/Dockerfile\n",
+    "tools/jobs/Dockerfile": "FROM eclipse-temurin:21\nCOPY . .\n",
+  };
+  const code = await codeMap(source(files));
+  assert.deepEqual([reached(code, "archive/web/app.ts"), dirsFor(code, "shop-jobs")], [true, []]);
+  const usage = { uses: { rpcs: [{ rpc: "/a.v1.A/Old", sites: [{ file: "archive/web/y.ts", line: 3 }] }] }, bindings: [], gaps: [] };
+  assert.deepEqual(prune(usage, code).uses.rpcs.length, 1);
+  assert.deepEqual([runsIn(code, [], "scripts/seed.ts"), runsIn(code, ["apps/worker"], "scripts/seed.ts"), runsIn(code, ["apps/worker"], "apps/api/x.ts")], [false, true, false]);
 });

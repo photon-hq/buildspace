@@ -316,21 +316,30 @@ const code = (value) => value ? `\`${String(value).replace(/`/g, "'")}\`` : "—
 
 /**
  * Rows of one check that ask for the same action, as one row once there are
- * `least` of them: the first, with how many more there are.
+ * `least` of them: the first's problem, with every location (the first `shown`).
  */
-export function groupRows(rows, least = 3) {
+export function groupRows(rows, least = 3, shown = 10) {
   const groups = new Map();
   for (const row of rows) {
     const key = `${row[0]}\0${row[2].action}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(row);
   }
-  return [...groups.values()].map((group) => group.length < least ? group : [[group[0][0], group[0][1],
-    { ...group[0][2], problem: `${group[0][2].problem} (and ${group.length - 1} more like it, listed in the job summary)` }]]).flat();
+  return [...groups.values()].flatMap((group) => {
+    if (group.length < least) return group;
+    const locations = [...new Set(group.map((row) => row[1]).filter(Boolean))];
+    const more = locations.length > shown ? [`and ${locations.length - shown} more`] : [];
+    return [[group[0][0], [...locations.slice(0, shown).map(code), ...more].join(", "),
+      { ...group[0][2], problem: `${group[0][2].problem} (and ${group.length - 1} more like it)` }, true]];
+  });
 }
 
-/** The pull request comment (`group`: rows asking for the same action merged) and job summary. */
-export function renderComment(record, { group = true } = {}) {
+/**
+ * The pull request comment and, `full`, the job summary: the comment merges
+ * hints and undecided rows that ask for the same action, folds the undecided
+ * ones and stays within GitHub's size limit; the summary lists every row.
+ */
+export function renderComment(record, { full = false } = {}) {
   const blocking = [];
   const notes = [];
   const undecided = [];
@@ -342,18 +351,19 @@ export function renderComment(record, { group = true } = {}) {
       (check.blocking ? blocking : undecided).push([check.title, finding.location, { ...finding, problem: `Undecided: ${finding.problem}` }]);
   }
   const exempted = checks.flatMap((check) => (check.exempted ?? []).map((finding) => ({ ...finding, title: check.title })));
-  const table = (rows) => ["| Check | Location | Problem | What to do |", "| --- | --- | --- | --- |",
-    ...(group ? groupRows(rows) : rows).map(([title, location, { problem, action }]) => `| ${cell(title)} | ${cell(code(location))} | ${cell(problem)} | ${cell(action)} |`)];
+  // What blocks is listed row by row; the rest is merged in the comment.
+  const table = (rows, merge = !full) => ["| Check | Location | Problem | What to do |", "| --- | --- | --- | --- |",
+    ...(merge ? groupRows(rows) : rows).map(([title, location, { problem, action }, merged]) => `| ${cell(title)} | ${cell(merged ? location : code(location))} | ${cell(problem)} | ${cell(action)} |`)];
   const before = record.target === "production" ? "promoting" : "merging";
   const waiting = notes.length + undecided.length;
   const headline = blocking.length ? `${blocking.length} to fix before ${before}`
     : waiting ? `passed, ${waiting} not blocking yet` : checks.length ? "passed" : "nothing to check";
   const lines = [MARKER, `### Compatibility checks: ${headline}`, ""];
-  if (blocking.length) lines.push(...table(blocking), "");
+  if (blocking.length) lines.push(...table(blocking, false), "");
   if (waiting) lines.push(blocking.length ? "**Not blocking yet**" : "Not blocking yet: these checks only report while they are new, and an undecided result blocks only a promotion.", "");
   if (notes.length) lines.push(...table(notes), "");
   // What the checks could not decide, below what they found: folded in the comment.
-  if (undecided.length) lines.push(...(group ? [`<details><summary>${undecided.length} undecided</summary>`, ""] : []), ...table(undecided), "", ...(group ? ["</details>", ""] : []));
+  if (undecided.length) lines.push(...(full ? [] : [`<details><summary>${undecided.length} undecided</summary>`, ""]), ...table(undecided), "", ...(full ? [] : ["</details>", ""]));
   const added = exempted.filter((finding) => finding.added);
   if (added.length) lines.push("**Exemptions added in this change** — review the reasons:", "",
     ...added.map((finding) => `- ${finding.title} ${code(finding.key ?? finding.location)}: ${cell(finding.reason)}`), "");
@@ -378,7 +388,7 @@ export function renderComment(record, { group = true } = {}) {
     lines.push(`Running: ${versions.join("; ")}.`, "");
   }
   let body = lines.join("\n").trimEnd();
-  if (body.length > LIMIT) body = `${body.slice(0, body.lastIndexOf("\n", LIMIT))}\n\nCut off at GitHub's comment size limit; the job summary has the rest.`;
+  if (!full && body.length > LIMIT) body = `${body.slice(0, body.lastIndexOf("\n", LIMIT))}\n\nCut off at GitHub's comment size limit; the job summary has the rest.`;
   return `${body}\n\nChecked ${code(short(record.head))} against ${record.target}.`;
 }
 
@@ -462,7 +472,7 @@ async function main([command, id]) {
     const result = await runCheck(check, context, { api, git: git(), collect: join(dir, "collect") });
     await writeFile(join(dir, `result-${id}.json`), `${JSON.stringify(result, null, 2)}\n`);
     for (const line of annotations(result)) console.log(line);
-    await summary(renderComment(collect({ ...context, problems: [], checks: context.checks.filter((entry) => entry.id === id), skipped: [] }, [result], { target: context.target }), { group: false }));
+    await summary(renderComment(collect({ ...context, problems: [], checks: context.checks.filter((entry) => entry.id === id), skipped: [] }, [result], { target: context.target }), { full: true }));
     console.log(`${check.title}: ${result.status}${result.blocking ? " (blocking)" : ""}`);
     if (result.blocking) process.exitCode = 1;
   } else if (command === "report") {
@@ -472,7 +482,7 @@ async function main([command, id]) {
     const record = collect(context, results, { target: env.TARGET });
     await writeFile(join(dir, "compat-result.json"), `${JSON.stringify(record, null, 2)}\n`);
     const body = renderComment(record);
-    await summary(renderComment(record, { group: false }));
+    await summary(renderComment(record, { full: true }));
     await output("blocking", String(record.blocking));
     const pr = context?.pr ?? (Number(env.PR_NUMBER) || undefined);
     if (pr && env.GH_TOKEN) {
