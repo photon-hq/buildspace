@@ -390,6 +390,8 @@ export function renderComment(record, { full = false, runUrl } = {}) {
     ...(undecidedCount ? [`**Look at what the checks couldn't decide**, under Couldn't decide below; an undecided result blocks only a promotion once its check is required.`] : []),
   ];
   if (steps.length) lines.push("**What to do**", "", ...steps.map((step, index) => `${index + 1}. ${step}`), "");
+  // Before the findings, so a long comment is never cut there.
+  lines.push(...exemptionLines(record, checks));
   for (const section of sections) {
     const marked = section.undecided.map((finding) => ({ ...finding, problem: `Undecided: ${finding.problem}`, ...(finding.group && { group: { ...finding.group, summary: `Undecided: ${finding.group.summary}` } }) }));
     const shown = section.blocking ? [...section.findings, ...marked] : section.findings;
@@ -397,7 +399,6 @@ export function renderComment(record, { full = false, runUrl } = {}) {
     if (shown.length) lines.push(`### ${section.title}`, "", ...groupFindings(shown, { merge: !section.blocking }).map((group) => groupLine(group, "", section.blocking)), "");
   }
   if (undecided.length) lines.push(`<details><summary>Couldn't decide (${undecidedCount})</summary>`, "", ...undecided.map((group) => groupLine(group, `**${group.title}**: `)), "", "</details>", "");
-  lines.push(...exemptionLines(record, checks));
   const passed = checks.filter((check) => check.status === "pass").map((check) => check.title);
   const skipped = record.checks.filter((check) => check.status === "skipped").map((check) => check.title);
   const footer = [
@@ -407,7 +408,12 @@ export function renderComment(record, { full = false, runUrl } = {}) {
     runUrl ? `The [run](${runUrl})'s summary lists every result.` : "The run's summary lists every result.",
   ].filter(Boolean);
   let body = lines.join("\n").trimEnd();
-  if (body.length > LIMIT) body = `${body.slice(0, body.lastIndexOf("\n", LIMIT))}\n\nCut off at GitHub's comment size limit; the job summary has the rest.`;
+  if (body.length > LIMIT) {
+    body = body.slice(0, body.lastIndexOf("\n", LIMIT));
+    // Close a cut fold, so the note and the footer stay in view.
+    if (body.lastIndexOf("<details>") > body.lastIndexOf("</details>")) body += "\n\n</details>";
+    body += "\n\nCut off at GitHub's comment size limit; the job summary has the rest.";
+  }
   return `${body}\n\n<sub>${footer.join(" ")}</sub>`;
 }
 

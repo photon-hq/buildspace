@@ -424,9 +424,12 @@ export default {
     "does-not-start": (finding) => ({
       problem: `${finding.environment}'s \`${finding.workload}\` does not start${describeVariables(finding) ? `: ${describeVariables(finding)}` : ""} (\`${finding.message}\`)`,
       group: {
-        key: `does-not-start ${finding.environment} ${describeVariables(finding)} ${finding.message}`,
+        key: `does-not-start ${finding.environment} ${finding.manifest} ${describeVariables(finding)} ${finding.message}`,
         summary: `These workloads of ${finding.environment} do not start${describeVariables(finding) ? `: ${describeVariables(finding)}` : ""} (\`${finding.message}\`)`,
         item: finding.workload,
+        action: finding.variables?.length && !finding.guessed
+          ? `Set ${list(finding.variables.map((entry) => entry.name))} for them in application-manifest (${finding.manifest}) and merge that first, or stop requiring ${finding.variables.length === 1 ? "it" : "them"} here`
+          : `Read the error at this location: they stop with ${finding.environment}'s variables, and application-manifest (${finding.manifest}) has to give them what they need first`,
       },
       action: finding.variables?.length && !finding.guessed
         ? `Set ${list(finding.variables.map((entry) => entry.name))} for \`${finding.workload}\` in application-manifest (${finding.manifest}) and merge that first, or stop requiring ${finding.variables.length === 1 ? "it" : "them"} here`

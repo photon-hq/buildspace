@@ -497,7 +497,7 @@ test("the comment says what was found and what to do, groups findings that share
   assert.match(body, /Found 3 problems that don't block yet and 6 things the checks couldn't decide\./);
   assert.match(body, /\*\*What to do\*\*\n\n1\. \*\*Fix the 3 Call allowlist findings\*\*, under Call allowlist below\.\n2\. \*\*Look at what the checks couldn't decide\*\*/);
   // Three denials of one principal by one policy: one line that lists the RPCs and where they are called.
-  assert.match(body, /### Call allowlist\n\n- staging `shop\/shop-service` does not allow shop's `shop-api` to call these RPCs, denied by `deny-init`: `Attach`, `Create`, `Grant` \(`apps\/service\/rpc\.ts:1`, `apps\/service\/rpc\.ts:2`, `apps\/service\/rpc\.ts:3`\)\. Merge an application-manifest pull request first that adds them for `cluster\.local\/ns\/shop\/sa\/shop-api`/);
+  assert.match(body, /### Call allowlist\n\n- staging `shop\/shop-service` does not allow shop's `shop-api` to call these RPCs of `shop\.v1\.ShopService`, denied by `deny-init`: `Attach`, `Create`, `Grant` \(`apps\/service\/rpc\.ts:1`, `apps\/service\/rpc\.ts:2`, `apps\/service\/rpc\.ts:3`\)\. Merge an application-manifest pull request first that adds them for `cluster\.local\/ns\/shop\/sa\/shop-api`/);
   assert.equal((body.match(/^- /gm) ?? []).length, 3);
   assert.match(body, /<details><summary>Couldn't decide \(6\)<\/summary>\n\n- \*\*Call allowlist\*\*: gap 1 \(and 2 more like it\) \(`apps\/api\/a1\.ts`, `apps\/api\/a2\.ts`, `apps\/api\/a3\.ts`\)\. same\.\n- \*\*Config\*\*: These workloads rejected the fake for `KEY`: `svc`, `svc-worker`, `svc-direct` \(`apps\/service\/env\.ts:8`\)\. Declare it under `fakes`\./);
   assert.match(body, /<sub>Passed: Migration\. Head `bbbbbbb`, checked against staging\. The \[run\]\(https:\/\/github\.com\/o\/r\/actions\/runs\/1\)'s summary lists every result\.<\/sub>$/);
@@ -519,4 +519,33 @@ test("the comment says what was found and what to do, groups findings that share
   assert.equal(summaryText(long), renderComment(long, { full: true }));
   const huge = { problems: [], checks: [{ title: "Calls", status: "passed", findings: Array.from({ length: 2200 }, (_, n) => ({ location: `f${n}.ts`, problem: "x".repeat(500), action: `a${n}` })), inconclusive: [] }] };
   assert.match(summaryText(huge), /too large for a job summary/);
+});
+
+test("a grouped line keeps what tells its findings apart: whose running commit, which workload, which proto service, which manifest", () => {
+  const guide = (check, kind) => CHECKS.find((entry) => entry.id === check).guidance[kind];
+  const render = (title, findings) => renderComment({ target: "staging", head: "d".repeat(40), problems: [],
+    checks: [{ title, mode: "hint", status: "fail", findings: findings.map((finding) => ({ ...finding, ...guide(finding.check, finding.kind)(finding, {}) })), inconclusive: [] }] });
+  // Running commits' usage gaps have no location: the line names each app and commit.
+  const gap = (app, sha) => ({ check: "call-allowlist", kind: "usage-gap", gap: "not-typescript", app, environment: "staging", sha });
+  assert.match(render("Calls", [gap("shop", "a".repeat(40)), gap("search", "b".repeat(40))]), /not-typescript: `shop at aaaaaaa`, `search at bbbbbbb`/);
+  // Two workloads sharing a principal, and one method name on two proto services, stay apart.
+  const denied = (workload, rpc) => ({ check: "call-allowlist", kind: "not-allowed", environment: "staging", service: "shop/shop-service", app: "shop", workload, principal: "cluster.local/ns/shop/sa/shared", rpc, cluster: "c" });
+  const calls = render("Calls", [denied("shop-api", "/a.v1.A/Get"), denied("shop-worker", "/a.v1.A/Get"), denied("shop-api", "/b.v1.B/Get")]);
+  assert.equal((calls.match(/^- /gm) ?? []).length, 3);
+  assert.match(calls, /`shop-worker` to call these RPCs of `a\.v1\.A`/);
+  assert.match(calls, /`shop-api` to call these RPCs of `b\.v1\.B`/);
+  // Workloads that fail alike are told to fix all of them, each manifest on its own line.
+  const stops = (workload, manifest) => ({ check: "config", kind: "does-not-start", environment: "staging", workload, manifest, location: "src/env.ts:1", variables: [{ name: "KEY" }], message: "missing" });
+  const config = render("Config", [stops("svc", "m/a.yaml"), stops("svc-worker", "m/a.yaml"), stops("other", "m/b.yaml")]);
+  assert.match(config, /: `svc`, `svc-worker` \(`src\/env\.ts:1`\)\. Set `KEY` for them in application-manifest \(m\/a\.yaml\)/);
+  assert.match(config, /: `other` \(`src\/env\.ts:1`\)\. Set `KEY` for them in application-manifest \(m\/b\.yaml\)/);
+});
+
+test("exemptions come before the findings, and a cut never leaves a fold open", () => {
+  const long = { target: "staging", head: "e".repeat(40), problems: [], checks: [{ title: "Calls", status: "inconclusive",
+    findings: [], exempted: [{ added: true, key: "k", reason: "why" }],
+    inconclusive: Array.from({ length: 200 }, (_, n) => ({ location: `f${n}.ts`, problem: "x".repeat(500), action: `a${n}` })) }] };
+  const body = renderComment(long);
+  assert.ok(body.indexOf("Exemptions added in this change") < body.indexOf("<details>"));
+  assert.match(body, /<\/details>\n\nCut off at GitHub's comment size limit/);
 });
