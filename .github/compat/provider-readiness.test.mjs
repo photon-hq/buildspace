@@ -139,6 +139,32 @@ test("Restate: a handler the running definition lacks fails; one it has passes; 
   assert.match(check().guidance["restate-handler-missing"](result.findings[0]).problem, /serves notify without it \(`send`\)/);
 });
 
+test("Restate: a service this commit defines is checked against its own handlers, and against other repositories that define it", async () => {
+  const usage = usageOf();
+  usage.uses.restate = [
+    { service: "outbox", handler: "flush", kind: "object", sites: [{ file: "src/o.ts", line: 1 }] },
+    { service: "outbox", handler: "flsuh", kind: "object", sites: [{ file: "src/o.ts", line: 2 }] },
+    // A namespaced name is another service: this commit's literal `outbox` does not serve it.
+    { service: "outbox", namespaced: true, handler: "flush", kind: "object", sites: [{ file: "src/o.ts", line: 3 }] },
+    // Defined here and by another running repository, which lacks the handler.
+    { service: "notify", handler: "react", kind: "object", sites: [{ file: "src/o.ts", line: 4 }] },
+  ];
+  usage.provides = { ...usage.provides, restate: [
+    { service: "outbox", kind: "object", handlers: ["flush"] },
+    { service: "notify", kind: "object", handlers: ["send", "react"] },
+  ] };
+  const lists = { [`photon-hq/notify@${"9".repeat(40)}`]: { provides: { restate: [{ service: "notify", kind: "object", handlers: ["send"] }] } } };
+  const result = await check(usage, {}, {
+    usageOf: async (_ctx, repository, sha) => lists[`${repository}@${sha}`] ?? { provides: { restate: [] } },
+  }).evaluate(context({ extra: { "notify-worker": { repository: "photon-hq/notify", ref: "9".repeat(40) } } }));
+  assert.deepEqual(result.findings.map(({ kind, service, handler, location }) => [kind, service, handler, location]), [
+    ["restate-handler-undefined", "outbox", "flsuh", "src/o.ts:2"],
+    ["restate-handler-missing", "notify", "react", "src/o.ts:4"],
+  ]);
+  assert.deepEqual(result.inconclusive.map(({ kind, key }) => [kind, key]), [["restate-service-unseen", "staging/restate/*-outbox/flush"]]);
+  assert.match(check().guidance["restate-handler-undefined"](result.findings[0]).problem, /this commit defines outbox without it \(`flush`\)/);
+});
+
 test("Restate: namespaced names match only namespaced definitions; unread lists or unknown history leave a passing call undecided", async () => {
   const usage = usageOf();
   usage.uses.restate = [
