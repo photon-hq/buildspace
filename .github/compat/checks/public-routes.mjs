@@ -277,6 +277,10 @@ const GUIDANCE = {
   }),
   "app-unmapped": (finding) => ({
     problem: `This repository deploys ${(finding.apps ?? []).join(", ")} in ${finding.environment}, and neither the code their images build nor \`roles\` paths in ${CONFIG_PATH} cover this Hono app, so which one serves its routes is unknown`,
+    group: {
+      key: `app-unmapped ${finding.environment} ${(finding.apps ?? []).join(",")}`,
+      summary: `This repository deploys ${(finding.apps ?? []).join(", ")} in ${finding.environment}, and neither the code their images build nor \`roles\` paths in ${CONFIG_PATH} cover these Hono apps, so which app serves their routes is unknown`,
+    },
     action: `Add its directory to \`apps.<app>.roles.<role>.paths\` of the app that runs it in ${CONFIG_PATH}, and give that app's workloads the role (\`apps.<app>.workloads.<deployment>.role\`), which the call allowlist reads too`,
   }),
   "app-unrouted": (finding) => ({

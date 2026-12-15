@@ -11,7 +11,7 @@ import { CHECKS } from "./checks/index.mjs";
 import { callAllowlist } from "./checks/call-allowlist.mjs";
 import runningCommit from "./checks/running-commit.mjs";
 import {
-  annotations, checkContext, collect, groupRows, isBlocking, MARKER, plan, publishComment, renderComment, runCheck, summaryText,
+  annotations, checkContext, collect, groupFindings, isBlocking, MARKER, plan, publishComment, renderComment, runCheck, summaryText,
 } from "./compat.mjs";
 import { exempts, parseConfig } from "./config.mjs";
 import { ARGO, confirmed, deployedDigestsMatch, HISTORY, runningCommits } from "./running.mjs";
@@ -422,7 +422,7 @@ test("one comment: created when there is something to say, updated in place, nev
   assert.equal(await publish(`${MARKER}\nsecond`, false), "updated");
   // Once nothing applies, the comment says so rather than going stale.
   const nothing = renderComment({ target: "staging", head: "a".repeat(40), problems: [], checks: [{ id: "x", title: "X", status: "skipped" }] });
-  assert.match(nothing, /^<!-- compat -->\n### Compatibility checks: nothing to check\n\nSkipped \(nothing to check here\): X\./);
+  assert.match(nothing, /^<!-- compat -->\n## Compatibility checks: nothing to check\n\n<sub>Skipped \(nothing to check here\): X\. Head `aaaaaaa`, checked against staging\./);
   assert.equal(await publish(nothing, false), "updated");
   assert.equal(store.comments[1].body, nothing);
   assert.deepEqual(store.comments.map((comment) => comment.id), [1, 100]);
@@ -447,11 +447,16 @@ test("end to end: plan, run the sample check, report, then a push that merges th
   assert.equal(first.published, "created");
   assert.equal(first.record.blocking, false);
   assert.deepEqual(first.record.checks[0].unmet, [{ type: "contains", repository: REPO, branch: "main", commit: f.H }]);
-  assert.ok(first.body.startsWith(`${MARKER}\n### Compatibility checks: passed, 1 not blocking yet`));
-  assert.match(first.body, /\| Running commit \| `application-manifest\/clusters\/photon-production-usw2\/svc\/deployment-ref\.yaml` \| production runs svc/);
-  assert.match(first.body, new RegExp(`Running: .*svc production \`${f.H.slice(0, 7)}\``));
-  assert.match(first.body, new RegExp(`svc staging \`${f.B.slice(0, 7)}\` \\(deployment not confirmed, also \`${f.A.slice(0, 7)}\`\\)`));
-  assert.match(first.body, new RegExp(`Checked \`${f.P.slice(0, 7)}\` against staging\\.$`));
+  assert.ok(first.body.startsWith(`${MARKER}\n## Compatibility checks: passed, 1 not blocking yet`));
+  assert.match(first.body, /Found 1 problem that doesn't block yet\.[\s\S]*1\. \*\*Fix the 1 Running commit finding\*\*[\s\S]*### Running commit\n\n- production runs svc[\s\S]*\(`application-manifest\/clusters\/photon-production-usw2\/svc\/deployment-ref\.yaml`\)/);
+  assert.match(first.body, new RegExp(`<sub>Head \`${f.P.slice(0, 7)}\`, checked against staging\\. The run's summary lists every result\\.</sub>$`));
+  // The commits each service runs are in the job summary, not the comment.
+  assert.doesNotMatch(first.body, /Running:/);
+  const summaryBody = renderComment(first.record, { full: true });
+  assert.match(summaryBody, /\| Running commit \| `application-manifest\/clusters\/photon-production-usw2\/svc\/deployment-ref\.yaml` \| production runs svc/);
+  assert.match(summaryBody, new RegExp(`Running: .*svc production \`${f.H.slice(0, 7)}\``));
+  assert.match(summaryBody, new RegExp(`svc staging \`${f.B.slice(0, 7)}\` \\(deployment not confirmed, also \`${f.A.slice(0, 7)}\`\\)`));
+  assert.match(summaryBody, new RegExp(`Checked \`${f.P.slice(0, 7)}\` against staging\\.$`));
 
   await f.git("checkout", "-q", "change");
   await f.git("merge", "-q", "--no-edit", "hotfix");
@@ -459,7 +464,7 @@ test("end to end: plan, run the sample check, report, then a push that merges th
   const second = await push(fixed);
   assert.equal(second.published, "updated");
   assert.deepEqual(second.record.checks.map((check) => [check.status, check.unmet]), [["pass", []]]);
-  assert.match(second.body, /### Compatibility checks: passed\n\nPassed: Running commit\./);
+  assert.match(second.body, /## Compatibility checks: passed\n\n<sub>Passed: Running commit\./);
   assert.equal(store.comments.length, 1);
   assert.equal(store.comments[0].body, second.body);
 });
@@ -475,23 +480,42 @@ test("the command line can run produce, which imports this module back", async (
   assert.match(error.stderr, /offline/);
 });
 
-test("the comment merges hints asking for the same action with every location, folds undecided ones, and lists blockers one by one; the summary keeps all", () => {
-  const rows = [1, 2, 3].map((n) => ["Calls", `a${n}.ts`, { problem: `p${n}`, action: "same" }]).concat([["Calls", "b.ts", { problem: "q", action: "other" }], ["Config", "c.ts", { problem: "r", action: "same" }]]);
-  assert.deepEqual(groupRows(rows).map(([title, location, { problem }]) => [title, location, problem]),
-    [["Calls", "`a1.ts`, `a2.ts`, `a3.ts`", "p1 (and 2 more like it)"], ["Calls", "b.ts", "q"], ["Config", "c.ts", "r"]]);
-  assert.match(groupRows(rows.slice(0, 3), 3, 2)[0][1], /`a2.ts`, and 1 more$/);
-  const finding = (n) => ({ location: `a${n}.ts`, problem: "p", action: "same" });
-  const record = { problems: [], checks: [{ title: "Calls", status: "passed", findings: [], inconclusive: [1, 2, 3].map(finding) }] };
-  assert.match(renderComment(record), /passed, 3 not blocking yet[\s\S]*<details><summary>3 undecided<\/summary>[\s\S]*`a1.ts`, `a2.ts`, `a3.ts`/);
-  assert.equal((renderComment(record, { full: true }).match(/Undecided: p/g) ?? []).length, 3);
-  // Blocking rows are never merged.
-  const blocking = { problems: [], checks: [{ title: "Calls", status: "failed", blocking: true, findings: [1, 2, 3].map(finding), inconclusive: [] }] };
-  assert.equal((renderComment(blocking).match(/\| Calls \|/g) ?? []).length, 3);
+test("the comment says what was found and what to do, groups findings that share a sentence, folds undecided ones, and keeps the summary whole", () => {
+  const allow = callAllowlist().guidance["not-allowed"];
+  const denied = ["Attach", "Create", "Grant"].map((rpc, n) => ({ kind: "not-allowed", location: `apps/service/rpc.ts:${n + 1}`,
+    ...allow({ environment: "staging", service: "shop/shop-service", app: "shop", workload: "shop-api", principal: "cluster.local/ns/shop/sa/shop-api", rpc: `/shop.v1.ShopService/${rpc}`, policy: "deny-init", policyNamespace: "shop", cluster: "photon-staging-usw2" }) }));
+  const fake = (workload) => ({ kind: "fake-rejected", location: "apps/service/env.ts:8", problem: `\`${workload}\` rejected the fake`, action: "Declare it under `fakes`",
+    group: { key: "fake-rejected KEY", summary: "These workloads rejected the fake for `KEY`", item: workload } });
+  const gap = (n) => ({ kind: "usage-gap", location: `apps/api/a${n}.ts`, problem: `gap ${n}`, action: "same" });
+  const record = { target: "staging", head: "b".repeat(40), problems: [], checks: [
+    { title: "Call allowlist", mode: "hint", status: "fail", findings: denied, inconclusive: [gap(1), gap(2), gap(3)] },
+    { title: "Config", mode: "hint", status: "inconclusive", findings: [], inconclusive: ["svc", "svc-worker", "svc-direct"].map(fake) },
+    { title: "Migration", mode: "hint", status: "pass", findings: [], inconclusive: [] },
+  ] };
+  const body = renderComment(record, { runUrl: "https://github.com/o/r/actions/runs/1" });
+  assert.match(body, /^<!-- compat -->\n## Compatibility checks: passed, 9 not blocking yet\n\n> \*\*Not blocking yet\.\*\*/);
+  assert.match(body, /Found 3 problems that don't block yet and 6 things the checks couldn't decide\./);
+  assert.match(body, /\*\*What to do\*\*\n\n1\. \*\*Fix the 3 Call allowlist findings\*\*, under Call allowlist below\.\n2\. \*\*Look at what the checks couldn't decide\*\*/);
+  // Three denials of one principal by one policy: one line that lists the RPCs and where they are called.
+  assert.match(body, /### Call allowlist\n\n- staging `shop\/shop-service` does not allow shop's `shop-api` to call these RPCs, denied by `deny-init`: `Attach`, `Create`, `Grant` \(`apps\/service\/rpc\.ts:1`, `apps\/service\/rpc\.ts:2`, `apps\/service\/rpc\.ts:3`\)\. Merge an application-manifest pull request first that adds them for `cluster\.local\/ns\/shop\/sa\/shop-api`/);
+  assert.equal((body.match(/^- /gm) ?? []).length, 3);
+  assert.match(body, /<details><summary>Couldn't decide \(6\)<\/summary>\n\n- \*\*Call allowlist\*\*: gap 1 \(and 2 more like it\) \(`apps\/api\/a1\.ts`, `apps\/api\/a2\.ts`, `apps\/api\/a3\.ts`\)\. same\.\n- \*\*Config\*\*: These workloads rejected the fake for `KEY`: `svc`, `svc-worker`, `svc-direct` \(`apps\/service\/env\.ts:8`\)\. Declare it under `fakes`\./);
+  assert.match(body, /<sub>Passed: Migration\. Head `bbbbbbb`, checked against staging\. The \[run\]\(https:\/\/github\.com\/o\/r\/actions\/runs\/1\)'s summary lists every result\.<\/sub>$/);
+  // The job summary keeps one row per result.
+  assert.equal((renderComment(record, { full: true }).match(/^\| (Call allowlist|Config) \|/gm) ?? []).length, 9);
+  // What blocks lists every location and merges only findings that share a sentence.
+  const many = (n) => ({ kind: "x", location: `f${n}.ts`, problem: `p${n}`, action: "same" });
+  assert.deepEqual(groupFindings([1, 2, 3].map(many), { merge: false }).map((group) => group.summary), ["p1", "p2", "p3"]);
+  const blocking = { target: "production", head: "c".repeat(40), problems: [], checks: [{ title: "Calls", mode: "required", status: "fail", blocking: true, findings: [1, 2, 3].map(many), inconclusive: [] }] };
+  const blocked = renderComment(blocking);
+  assert.match(blocked, /## Compatibility checks: 3 to fix before promoting\n\nFound 3 problems to fix before promoting\.\n\n\*\*What to do\*\*\n\n1\. \*\*Fix the 3 Calls findings\*\* before promoting/);
+  assert.doesNotMatch(blocked, /Not blocking yet/);
+  assert.equal((blocked.match(/^- p\d/gm) ?? []).length, 3);
   // Only the comment is cut at GitHub's size limit.
   const long = { problems: [], checks: [{ title: "Calls", status: "passed", findings: Array.from({ length: 200 }, (_, n) => ({ location: `f${n}.ts`, problem: "x".repeat(500), action: `a${n}` })), inconclusive: [] }] };
   assert.match(renderComment(long), /Cut off at GitHub's comment size limit/);
   assert.doesNotMatch(renderComment(long, { full: true }), /Cut off/);
-  // A job summary past GitHub's 1 MiB falls back to the grouped report.
+  // A job summary past GitHub's 1 MiB falls back to the comment.
   assert.equal(summaryText(long), renderComment(long, { full: true }));
   const huge = { problems: [], checks: [{ title: "Calls", status: "passed", findings: Array.from({ length: 2200 }, (_, n) => ({ location: `f${n}.ts`, problem: "x".repeat(500), action: `a${n}` })), inconclusive: [] }] };
   assert.match(summaryText(huge), /too large for a job summary/);

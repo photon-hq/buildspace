@@ -423,6 +423,11 @@ export default {
   guidance: {
     "does-not-start": (finding) => ({
       problem: `${finding.environment}'s \`${finding.workload}\` does not start${describeVariables(finding) ? `: ${describeVariables(finding)}` : ""} (\`${finding.message}\`)`,
+      group: {
+        key: `does-not-start ${finding.environment} ${describeVariables(finding)} ${finding.message}`,
+        summary: `These workloads of ${finding.environment} do not start${describeVariables(finding) ? `: ${describeVariables(finding)}` : ""} (\`${finding.message}\`)`,
+        item: finding.workload,
+      },
       action: finding.variables?.length && !finding.guessed
         ? `Set ${list(finding.variables.map((entry) => entry.name))} for \`${finding.workload}\` in application-manifest (${finding.manifest}) and merge that first, or stop requiring ${finding.variables.length === 1 ? "it" : "them"} here`
         : `Read the error at this location: the workload stops with ${finding.environment}'s variables, and application-manifest (${finding.manifest}) has to give it what it needs first`,
@@ -434,6 +439,11 @@ export default {
     "fake-rejected": (finding) => ({
       problem: `\`${finding.workload}\` rejected the check's fake values (in several common shapes) for ${list((finding.variables ?? []).map((entry) => entry.name))} (\`${finding.message}\`); the real one comes from a Secret`,
       action: "Declare the value's format under `fakes` in .github/compat.yaml (value, prefix, random, url or pem)",
+      group: {
+        key: `fake-rejected ${(finding.variables ?? []).map((entry) => entry.name).join(",")} ${finding.message}`,
+        summary: `These workloads rejected the check's fake values (in several common shapes) for ${list((finding.variables ?? []).map((entry) => entry.name))} (\`${finding.message}\`); the real one comes from a Secret`,
+        item: finding.workload,
+      },
     }),
     "needs-connection": (finding) => ({
       problem: `${finding.environment}'s \`${finding.workload}\` stops at startup because it cannot reach ${finding.connection?.host}:${finding.connection?.port}; the check refuses every connection, so its variables were not judged`,

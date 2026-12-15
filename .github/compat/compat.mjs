@@ -314,32 +314,122 @@ export function collect(context, results, { target, checks = CHECKS }) {
 const cell = (value) => String(value ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
 const code = (value) => value ? `\`${String(value).replace(/`/g, "'")}\`` : "—";
 
+const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
+const flat = (value) => String(value ?? "").replace(/\r?\n/g, " ").trim();
+const withPeriod = (text) => (/[.!?]$/.test(text) ? text : `${text}.`);
+
+/** `items` as code, the first `shown` of them, then how many more. */
+const listed = (items, shown) => [...items.slice(0, shown).map(code), ...(items.length > shown ? [`and ${items.length - shown} more`] : [])].join(", ");
+
 /**
- * Rows of one check that ask for the same action, as one row once there are
- * `least` of them: the first's problem, with every location (the first `shown`).
+ * One check's results as groups that share a sentence and an action: a
+ * finding whose guidance gives a `group` joins the others with its key, and
+ * lists only its own `item` and location; with `merge`, others that ask for
+ * the same thing merge once there are three of them.
  */
-export function groupRows(rows, least = 3, shown = 10) {
+export function groupFindings(findings, { merge = true } = {}) {
   const groups = new Map();
-  for (const row of rows) {
-    const key = `${row[0]}\0${row[2].action}`;
+  for (const finding of findings) {
+    const key = finding.group?.key ? `group\0${finding.group.key}` : `same\0${finding.kind}\0${finding.action}`;
     if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(row);
+    groups.get(key).push(finding);
   }
-  return [...groups.values()].flatMap((group) => {
-    if (group.length < least) return group;
-    const locations = [...new Set(group.map((row) => row[1]).filter(Boolean))];
-    const more = locations.length > shown ? [`and ${locations.length - shown} more`] : [];
-    return [[group[0][0], [...locations.slice(0, shown).map(code), ...more].join(", "),
-      { ...group[0][2], problem: `${group[0][2].problem} (and ${group.length - 1} more like it)` }, true]];
+  return [...groups.values()].flatMap((list) => {
+    const [first] = list;
+    if (!first.group?.key && (list.length < 3 || !merge)) return list.map((finding) => ({ summary: finding.problem, action: finding.action, items: [], locations: finding.location ? [finding.location] : [], count: 1 }));
+    return [{
+      summary: first.group?.summary ?? `${first.problem} (and ${list.length - 1} more like it)`,
+      action: first.group?.action ?? first.action,
+      items: [...new Set(list.map((finding) => finding.group?.item).filter(Boolean))],
+      locations: [...new Set(list.map((finding) => finding.location).filter(Boolean))],
+      count: list.length,
+    }];
   });
 }
 
+/** One group as a list item: what is wrong, what it covers and where, then what to do. */
+const groupLine = (group, prefix = "", all = false) => {
+  const items = group.items.length ? `: ${listed(group.items, all ? Infinity : 15)}` : "";
+  const where = group.locations.length ? ` (${listed(group.locations, all ? Infinity : 3)})` : "";
+  return `- ${prefix}${withPeriod(`${flat(group.summary)}${items}${where}`)} ${withPeriod(flat(group.action))}`;
+};
+
 /**
- * The pull request comment and, `full`, the job summary: the comment merges
- * hints and undecided rows that ask for the same action, folds the undecided
- * ones and stays within GitHub's size limit; the summary lists every row.
+ * The pull request comment: a sentence on what was found, what to do, each
+ * check's findings grouped, and what the checks could not decide folded;
+ * `full`, the job summary, lists every result as a table row instead.
  */
-export function renderComment(record, { full = false } = {}) {
+export function renderComment(record, { full = false, runUrl } = {}) {
+  if (full) return renderTable(record);
+  const checks = record.checks.filter((check) => check.status !== "skipped");
+  const before = record.target === "production" ? "promoting" : "merging";
+  // Blocking or not, by check: the record's problems are the framework's own.
+  const sections = [
+    ...(record.problems.length ? [{ title: "Compat", blocking: record.blocking, findings: record.problems, undecided: [] }] : []),
+    ...checks.map((check) => ({ title: check.title, blocking: Boolean(check.blocking), findings: check.findings ?? [], undecided: check.inconclusive ?? [] })),
+  ];
+  const toFix = sections.filter((section) => section.blocking).reduce((sum, section) => sum + section.findings.length + section.undecided.length, 0);
+  const notYet = sections.filter((section) => !section.blocking).reduce((sum, section) => sum + section.findings.length, 0);
+  const undecided = sections.filter((section) => !section.blocking).flatMap((section) => groupFindings(section.undecided).map((group) => ({ ...group, title: section.title })));
+  const undecidedCount = sections.filter((section) => !section.blocking).reduce((sum, section) => sum + section.undecided.length, 0);
+  const headline = toFix ? `${toFix} to fix before ${before}` : notYet || undecidedCount ? `passed, ${notYet + undecidedCount} not blocking yet` : checks.length ? "passed" : "nothing to check";
+  const lines = [MARKER, `## Compatibility checks: ${headline}`, ""];
+  if ((notYet || undecidedCount) && !toFix && !checks.some((check) => check.mode === "required"))
+    lines.push(`> **Not blocking yet.** These checks are new, so they only report. Nothing here blocks ${before}.`, "");
+  const said = [
+    toFix && `${plural(toFix, "problem")} to fix before ${before}`,
+    notYet && `${plural(notYet, "problem")} that ${notYet === 1 ? "doesn't" : "don't"} block yet`,
+    undecidedCount && `${plural(undecidedCount, "thing")} the checks couldn't decide`,
+  ].filter(Boolean);
+  if (said.length) lines.push(`Found ${said.length > 1 ? `${said.slice(0, -1).join(", ")} and ${said.at(-1)}` : said[0]}.`, "");
+  const steps = [
+    ...sections.filter((section) => section.blocking && section.findings.length + section.undecided.length)
+      .map((section) => `**Fix the ${plural(section.findings.length + section.undecided.length, `${section.title} finding`)}** before ${before}, under ${section.title} below.`),
+    ...sections.filter((section) => !section.blocking && section.findings.length)
+      .map((section) => `**Fix the ${plural(section.findings.length, `${section.title} finding`)}**, under ${section.title} below.`),
+    ...(undecidedCount ? [`**Look at what the checks couldn't decide**, under Couldn't decide below; an undecided result blocks only a promotion once its check is required.`] : []),
+  ];
+  if (steps.length) lines.push("**What to do**", "", ...steps.map((step, index) => `${index + 1}. ${step}`), "");
+  for (const section of sections) {
+    const marked = section.undecided.map((finding) => ({ ...finding, problem: `Undecided: ${finding.problem}`, ...(finding.group && { group: { ...finding.group, summary: `Undecided: ${finding.group.summary}` } }) }));
+    const shown = section.blocking ? [...section.findings, ...marked] : section.findings;
+    // What blocks lists every location, and merges only findings that share a sentence.
+    if (shown.length) lines.push(`### ${section.title}`, "", ...groupFindings(shown, { merge: !section.blocking }).map((group) => groupLine(group, "", section.blocking)), "");
+  }
+  if (undecided.length) lines.push(`<details><summary>Couldn't decide (${undecidedCount})</summary>`, "", ...undecided.map((group) => groupLine(group, `**${group.title}**: `)), "", "</details>", "");
+  lines.push(...exemptionLines(record, checks));
+  const passed = checks.filter((check) => check.status === "pass").map((check) => check.title);
+  const skipped = record.checks.filter((check) => check.status === "skipped").map((check) => check.title);
+  const footer = [
+    passed.length && `Passed: ${passed.join(", ")}.`,
+    skipped.length && `Skipped (nothing to check here): ${skipped.join(", ")}.`,
+    `Head ${code(short(record.head))}, checked against ${record.target}.`,
+    runUrl ? `The [run](${runUrl})'s summary lists every result.` : "The run's summary lists every result.",
+  ].filter(Boolean);
+  let body = lines.join("\n").trimEnd();
+  if (body.length > LIMIT) body = `${body.slice(0, body.lastIndexOf("\n", LIMIT))}\n\nCut off at GitHub's comment size limit; the job summary has the rest.`;
+  return `${body}\n\n<sub>${footer.join(" ")}</sub>`;
+}
+
+/** What exemptions, newly unanalyzed repositories and confirmed-safe changes say, for either rendering. */
+function exemptionLines(record, checks) {
+  const lines = [];
+  const exempted = checks.flatMap((check) => (check.exempted ?? []).map((finding) => ({ ...finding, title: check.title })));
+  const added = exempted.filter((finding) => finding.added);
+  if (added.length) lines.push("**Exemptions added in this change** — review the reasons:", "",
+    ...added.map((finding) => `- ${finding.title} ${code(finding.key ?? finding.location)}: ${cell(finding.reason)}`), "");
+  // Compat stops reading a listed repository in this same run, so a new entry can hide what it calls.
+  if (record.unanalyzedAdded?.length) lines.push("**Listed as unanalyzed in this change** — compat no longer reads them, so what they call is undecided:", "",
+    ...record.unanalyzedAdded.map((name) => `- ${code(name)}`), "");
+  const kept = exempted.length - added.length;
+  if (kept) lines.push(`Exempted by ${CONFIG_PATH}: ${kept} finding${kept === 1 ? "" : "s"}.`, "");
+  const confirmed = checks.flatMap((check) => (check.passed ?? []).map((entry) => `- ${check.title} ${code(entry.location)}: ${cell(entry.note)}`));
+  if (confirmed.length) lines.push("Checked and safe:", "", ...confirmed, "");
+  return lines;
+}
+
+/** The job summary: every result as a row, and the commits each service runs. */
+function renderTable(record) {
   const blocking = [];
   const notes = [];
   const undecided = [];
@@ -350,34 +440,21 @@ export function renderComment(record, { full = false } = {}) {
     for (const finding of check.inconclusive ?? [])
       (check.blocking ? blocking : undecided).push([check.title, finding.location, { ...finding, problem: `Undecided: ${finding.problem}` }]);
   }
-  const exempted = checks.flatMap((check) => (check.exempted ?? []).map((finding) => ({ ...finding, title: check.title })));
-  // What blocks is listed row by row; the rest is merged in the comment.
-  const table = (rows, merge = !full) => ["| Check | Location | Problem | What to do |", "| --- | --- | --- | --- |",
-    ...(merge ? groupRows(rows) : rows).map(([title, location, { problem, action }, merged]) => `| ${cell(title)} | ${cell(merged ? location : code(location))} | ${cell(problem)} | ${cell(action)} |`)];
+  const table = (rows) => ["| Check | Location | Problem | What to do |", "| --- | --- | --- | --- |",
+    ...rows.map(([title, location, { problem, action }]) => `| ${cell(title)} | ${cell(code(location))} | ${cell(problem)} | ${cell(action)} |`)];
   const before = record.target === "production" ? "promoting" : "merging";
   const waiting = notes.length + undecided.length;
   const headline = blocking.length ? `${blocking.length} to fix before ${before}`
     : waiting ? `passed, ${waiting} not blocking yet` : checks.length ? "passed" : "nothing to check";
   const lines = [MARKER, `### Compatibility checks: ${headline}`, ""];
-  if (blocking.length) lines.push(...table(blocking, false), "");
-  if (waiting) lines.push(blocking.length ? "**Not blocking yet**" : "Not blocking yet: these checks only report while they are new, and an undecided result blocks only a promotion.", "");
+  if (blocking.length) lines.push(...table(blocking), "");
   if (notes.length) lines.push(...table(notes), "");
-  // What the checks could not decide, below what they found: folded in the comment.
-  if (undecided.length) lines.push(...(full ? [] : [`<details><summary>${undecided.length} undecided</summary>`, ""]), ...table(undecided), "", ...(full ? [] : ["</details>", ""]));
-  const added = exempted.filter((finding) => finding.added);
-  if (added.length) lines.push("**Exemptions added in this change** — review the reasons:", "",
-    ...added.map((finding) => `- ${finding.title} ${code(finding.key ?? finding.location)}: ${cell(finding.reason)}`), "");
-  // Compat stops reading a listed repository in this same run, so a new entry can hide what it calls.
-  if (record.unanalyzedAdded?.length) lines.push("**Listed as unanalyzed in this change** — compat no longer reads them, so what they call is undecided:", "",
-    ...record.unanalyzedAdded.map((name) => `- ${code(name)}`), "");
-  const kept = exempted.length - added.length;
-  if (kept) lines.push(`Exempted by ${CONFIG_PATH}: ${kept} finding${kept === 1 ? "" : "s"}.`, "");
+  if (undecided.length) lines.push(...table(undecided), "");
+  lines.push(...exemptionLines(record, checks));
   const passed = checks.filter((check) => check.status === "pass").map((check) => check.title);
   const skipped = record.checks.filter((check) => check.status === "skipped").map((check) => check.title);
   const summary = [passed.length && `Passed: ${passed.join(", ")}.`, skipped.length && `Skipped (nothing to check here): ${skipped.join(", ")}.`].filter(Boolean);
   if (summary.length) lines.push(summary.join(" "), "");
-  const confirmed = checks.flatMap((check) => (check.passed ?? []).map((entry) => `- ${check.title} ${code(entry.location)}: ${cell(entry.note)}`));
-  if (confirmed.length) lines.push("Checked and safe:", "", ...confirmed, "");
   const running = new Map();
   for (const check of checks)
     for (const entry of check.running ?? []) running.set(`${entry.service} ${entry.environment}`, entry);
@@ -387,9 +464,7 @@ export function renderComment(record, { full = false } = {}) {
         : ` (deployment ${confirmation === "unknown" ? "unreadable" : "not confirmed"}${commits[1] ? `, also ${code(short(commits[1]))}` : ""})`}`);
     lines.push(`Running: ${versions.join("; ")}.`, "");
   }
-  let body = lines.join("\n").trimEnd();
-  if (!full && body.length > LIMIT) body = `${body.slice(0, body.lastIndexOf("\n", LIMIT))}\n\nCut off at GitHub's comment size limit; the job summary has the rest.`;
-  return `${body}\n\nChecked ${code(short(record.head))} against ${record.target}.`;
+  return `${lines.join("\n").trimEnd()}\n\nChecked ${code(short(record.head))} against ${record.target}.`;
 }
 
 /** A GitHub API writer: write(method, path, body). */
@@ -491,7 +566,8 @@ async function main([command, id]) {
     const results = await Promise.all(files.filter((name) => /^result-.+\.json$/.test(name)).map(async (name) => JSON.parse(await readFile(join(dir, name), "utf8"))));
     const record = collect(context, results, { target: env.TARGET });
     await writeFile(join(dir, "compat-result.json"), `${JSON.stringify(record, null, 2)}\n`);
-    const body = renderComment(record);
+    const runUrl = env.GITHUB_RUN_ID && `${env.GITHUB_SERVER_URL ?? "https://github.com"}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`;
+    const body = renderComment(record, { runUrl });
     await summary(summaryText(record));
     await output("blocking", String(record.blocking));
     const pr = context?.pr ?? (Number(env.PR_NUMBER) || undefined);

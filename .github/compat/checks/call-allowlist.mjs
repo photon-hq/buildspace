@@ -173,7 +173,7 @@ async function forward(ctx, deps) {
   const unmet = [];
   const usage = deps.loadUsage(ctx);
   if (!usage) return { inconclusive: [{ kind: "usage-unavailable", repository: ctx.repository, sha: ctx.commit }] };
-  for (const gap of usageGaps(usage)) inconclusive.push({ kind: "usage-gap", key: `${gap.gap}/${gap.package ?? gap.service ?? ""}`, ...gap, location: at(gap.sites?.[0]) });
+  for (const gap of usageGaps(usage)) inconclusive.push({ ...gap, kind: "usage-gap", key: `${gap.gap}/${gap.package ?? gap.service ?? ""}`, location: at(gap.sites?.[0]) });
   const dir = await deps.checkout(ctx, "main");
   for (const environment of ctx.environments) {
     const rendered = await deps.render(dir, environment);
@@ -263,7 +263,7 @@ async function reverse(ctx, deps) {
         const appConfig = await ctx.readFile(deployment.repository, sha, CONFIG_PATH)
           .then((text) => parseYaml(text ?? "")?.apps?.[app] ?? {}, () => ({}));
         for (const gap of usageGaps(usage))
-          inconclusive.push({ kind: "usage-gap", key: `${deployment.repository}@${sha}/${gap.gap}/${gap.package ?? gap.service ?? ""}`, ...gap, app, environment, sha, location: undefined });
+          inconclusive.push({ ...gap, kind: "usage-gap", key: `${deployment.repository}@${sha}/${gap.gap}/${gap.package ?? gap.service ?? ""}`, app, environment, sha, location: undefined });
         const pick = (list) => list.filter((workload) => revision ? workload.name === revision : !retained(workload));
         const was = evaluateApp({ index: indexBefore, environment, app, workloads: pick(factsBefore.list), usage, appConfig });
         const now = evaluateApp({ index: indexAfter, baseline: indexBefore, environment, app, workloads: pick(factsAfter.list), usage, appConfig });
@@ -321,10 +321,19 @@ export function callAllowlist(overrides = {}) {
 const policyFile = (finding) => `${ROOTS[finding.environment]}/${finding.service?.split("/")[0]}/`;
 const named = (finding) => finding.allows?.length ? ` (\`${finding.allows.join("`, `")}\`)` : "";
 
+/** The method of a gRPC path (`/pkg.Service/Method`). */
+const rpcName = (rpc) => String(rpc ?? "").split("/").pop();
+
 const GUIDANCE = {
   "not-allowed": (finding) => ({
     problem: `${finding.environment} ${finding.service} does not allow ${finding.app}'s \`${finding.workload}\` (\`${finding.principal}\`) to call \`${finding.rpc}\`${finding.policy ? `: denied by \`${finding.policy}\`` : ""}`,
     action: `Merge an application-manifest pull request first that adds \`${finding.rpc}\` for this principal to the policy for Service \`${finding.service}\`${named(finding)} under ${policyFile(finding)}; if another role runs this code, map roles in ${CONFIG_PATH}`,
+    group: {
+      key: `not-allowed ${finding.environment} ${finding.principal} ${finding.service} ${finding.policy ?? ""}`,
+      summary: `${finding.environment} \`${finding.service}\` does not allow ${finding.app}'s \`${finding.workload}\` to call these RPCs${finding.policy ? `, denied by \`${finding.policy}\`` : ""}`,
+      item: rpcName(finding.rpc),
+      action: `Merge an application-manifest pull request first that adds them for \`${finding.principal}\` to the policy for Service \`${finding.service}\`${named(finding)} under ${policyFile(finding)}; if another role runs this code, map roles in ${CONFIG_PATH}`,
+    },
   }),
   "url-no-service": (finding) => ({
     problem: `${finding.variable ? `\`${finding.variable}\`` : "The URL in the code"} of ${finding.environment} \`${finding.workload}\` is \`${finding.url}\`: ${finding.reason}`,
@@ -354,6 +363,11 @@ const GUIDANCE = {
   "code-unattributed": (finding) => ({
     problem: `${finding.environment} ${finding.service} does not allow ${finding.app}'s \`${finding.workload}\` to call \`${finding.rpc}\`, and which of the repository's images that workload runs is unknown, so whether it makes this call is too`,
     action: `Publish the image through buildspace's publish-image.yml, name its Dockerfile in \`apps.<app>.images\`, or map roles in ${CONFIG_PATH}`,
+    group: {
+      key: `code-unattributed ${finding.environment} ${finding.app} ${finding.workload} ${finding.service}`,
+      summary: `${finding.environment} \`${finding.service}\` does not allow ${finding.app}'s \`${finding.workload}\` to call these RPCs, and which of the repository's images that workload runs is unknown`,
+      item: rpcName(finding.rpc),
+    },
   }),
   "policy-undecided": (finding) => ({
     problem: `Whether ${finding.service} lets \`${finding.principal}\` call \`${finding.rpc}\` depends on what the manifest cannot tell${finding.policy ? ` (\`${finding.policy}\`)` : ""}${finding.reason ? `: ${finding.reason}` : ""}`,
@@ -365,6 +379,7 @@ const GUIDANCE = {
   }),
   "usage-gap": (finding) => ({
     problem: `The usage list cannot see some calls: ${finding.gap}${finding.package ? ` in \`${finding.package}\`` : ""}${finding.sha ? ` (${finding.app} at \`${short(finding.sha)}\`)` : ""}`,
+    group: { key: `usage-gap ${finding.gap} ${finding.package ?? ""}`, summary: `The usage list cannot see some calls: ${finding.gap}${finding.package ? ` in \`${finding.package}\`` : ""}` },
     action: finding.gap === "manifest-missing" ? "Release the wrapper again with Buildspace so it ships dist/proto-usage.json, and upgrade to it" : "See .github/compat/proto-usage for what the gap means",
   }),
   "revision-unknown": (finding) => ({
