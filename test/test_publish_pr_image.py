@@ -210,6 +210,96 @@ esac
         self.assertNotIn('put-image', log.read_text())
         self.assertEqual(self.output(), '')
 
+    def test_defaults_target_arm64_and_optional_inputs(self):
+        inputs = WORKFLOW['on']['workflow_call']['inputs']
+        self.assertEqual(inputs['platform']['default'], 'linux/arm64')
+        self.assertEqual(inputs['runner']['default'], 'blacksmith-4vcpu-ubuntu-2404-arm')
+        self.assertEqual(inputs['aws-role']['required'], 'true')
+        self.assertNotIn('default', inputs['aws-role'])
+        self.assertEqual(inputs['environment']['default'], '')
+        self.assertEqual(JOB['environment'], '${{ inputs.environment }}')
+        self.assertEqual(inputs['no-cache-filters']['default'], '')
+        self.assertEqual(step('build')['with']['no-cache-filters'], '${{ inputs.no-cache-filters }}')
+
+    def test_shared_inputs_secrets_and_steps_match_publish_image(self):
+        release_wf = yaml.load(Path('.github/workflows/publish-image.yml').read_text(), Loader=yaml.BaseLoader)
+        release_inputs = release_wf['on']['workflow_call']['inputs']
+        pr_inputs = WORKFLOW['on']['workflow_call']['inputs']
+        for name in ['context', 'aws-role', 'aws-region', 'no-cache-filters', 'submodules',
+                     'submodule-repositories', 'prepare', 'app-token-repositories', 'app-token-secret']:
+            self.assertEqual(pr_inputs[name], release_inputs[name], f'input {name} drifted')
+        self.assertEqual(WORKFLOW['on']['workflow_call']['secrets'], release_wf['on']['workflow_call']['secrets'])
+
+        release_steps = release_wf['jobs']['publish']['steps']
+        for step_id in ['checkout-token', 'prepare', 'app-token']:
+            release_step = next(s for s in release_steps if s.get('id') == step_id)
+            self.assertEqual(step(step_id), release_step, f'step {step_id} drifted')
+        release_identity = next(s for s in release_steps if s.get('id') == 'identity')
+        self.assertEqual(step('identity')['env'], release_identity['env'])
+        marker = "app_repos=''"
+        self.assertIn(marker, step('identity')['run'])
+        self.assertIn(marker, release_identity['run'])
+        pr_block = step('identity')['run'].split(marker, 1)[1].split('echo "tag=', 1)[0].strip()
+        release_block = release_identity['run'].split(marker, 1)[1].split('echo "app-token-repositories=', 1)[0].strip()
+        self.assertTrue(pr_block.startswith(release_block.rstrip('fi').strip()))
+
+    def test_app_token_is_read_only_scoped_and_minted_only_for_a_build(self):
+        mint = step('app-token')
+        self.assertEqual(mint['if'], "steps.reuse.outputs.digest == '' && steps.identity.outputs.app-token-repositories != ''")
+        self.assertEqual(mint['with']['permission-contents'], 'read')
+        self.assertEqual(mint['with']['repositories'], '${{ steps.identity.outputs.app-token-repositories }}')
+        self.assertEqual([k for k in mint['with'] if k.startswith('permission-')], ['permission-contents'])
+        build = step('build')
+        self.assertLess(STEPS.index(mint), STEPS.index(build))
+        self.assertIn('${{ secrets.build-secrets }}', build['with']['secrets'])
+        self.assertIn("format('{0}={1}', inputs.app-token-secret, steps.app-token.outputs.token)", build['with']['secrets'])
+        self.assertEqual(WORKFLOW['on']['workflow_call']['inputs']['app-token-repositories']['default'], '')
+
+        self.reset_output()
+        ok = self.run_step('identity', APP_TOKEN_REPOSITORIES=' repo-a , \n repo-b.git \n')
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(self.output(), 'tag=dev-pr47-9c1e2a7\napp-token-repositories=repo-a,repo-b.git\n')
+
+        for bad in [' ', ' , \n , ', 'org/repo', 'repo a', '..']:
+            self.reset_output()
+            self.assertNotEqual(self.run_step('identity', APP_TOKEN_REPOSITORIES=bad).returncode, 0, bad)
+            self.assertEqual(self.output(), '')
+
+    def test_checkout_token_is_read_only_and_covers_the_caller_and_its_submodules(self):
+        mint = step('checkout-token')
+        checkout = next(s for s in STEPS if s.get('uses', '').startswith('actions/checkout'))
+        self.assertEqual(STEPS.index(mint) + 1, STEPS.index(checkout))
+        self.assertEqual(mint['if'], "inputs.submodule-repositories != ''")
+        self.assertEqual(mint['with']['owner'], '${{ github.repository_owner }}')
+        self.assertEqual(mint['with']['repositories'].split(),
+                         ['${{', 'github.event.repository.name', '}}', '${{', 'inputs.submodule-repositories', '}}'])
+        self.assertEqual([(k, v) for k, v in mint['with'].items() if k.startswith('permission-')],
+                         [('permission-contents', 'read')])
+        self.assertEqual(checkout['with']['token'], '${{ steps.checkout-token.outputs.token || github.token }}')
+        self.assertEqual(checkout['with']['submodules'], '${{ inputs.submodules }}')
+        self.assertEqual(checkout['with']['persist-credentials'], 'false')
+        self.assertEqual(WORKFLOW['on']['workflow_call']['inputs']['submodule-repositories']['default'], '')
+        for s in STEPS:
+            if s is not checkout:
+                self.assertNotIn('steps.checkout-token', str(s))
+
+    def test_prepare_runs_fail_fast_without_the_job_token_and_before_credentials(self):
+        prepare = step('prepare')
+        self.assertEqual(prepare['if'], "inputs.prepare != ''")
+        for name in ['GH_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL']:
+            self.assertEqual(prepare['env'][name], '')
+        aws = next(i for i, s in enumerate(STEPS) if 'configure-aws-credentials' in s.get('uses', ''))
+        checkout = next(i for i, s in enumerate(STEPS) if s.get('uses', '').startswith('actions/checkout'))
+        self.assertLess(checkout, STEPS.index(prepare))
+        self.assertLess(STEPS.index(prepare), aws)
+        marker = self.root / 'prepared'
+        ok = self.run_step('prepare', PREPARE=f'true\ntouch {marker}')
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertTrue(marker.exists())
+        later = self.root / 'later'
+        self.assertNotEqual(self.run_step('prepare', PREPARE=f'false\ntouch {later}').returncode, 0)
+        self.assertFalse(later.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

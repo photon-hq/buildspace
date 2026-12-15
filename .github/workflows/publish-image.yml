@@ -103,14 +103,32 @@ jobs:
       LEGACY_SIGNER: ${{ inputs.legacy-signer-workflow }}
     steps:
       - name: Require the tag to identify the event source
+        id: identity
+        env:
+          APP_TOKEN_REPOSITORIES: ${{ inputs.app-token-repositories }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            [[ "$IMAGE_TAG" == "main-$GITHUB_SHA" ]]
+            [[ "$IMAGE_TAG" == "main-$GITHUB_SHA" ]] || { echo "Tag '$IMAGE_TAG' must match main-$GITHUB_SHA" >&2; exit 1; }
           else
-            [[ "$GITHUB_REF" =~ ^refs/heads/hotfix/[^/]+/([a-f0-9]{40})$ ]]
-            [[ "$IMAGE_TAG" == "hotfix-${BASH_REMATCH[1]}-$GITHUB_SHA" ]]
+            [[ "$GITHUB_REF" =~ ^refs/heads/hotfix/[^/]+/([a-f0-9]{40})$ ]] || { echo "Unexpected ref '$GITHUB_REF'" >&2; exit 1; }
+            [[ "$IMAGE_TAG" == "hotfix-${BASH_REMATCH[1]}-$GITHUB_SHA" ]] || { echo "Tag '$IMAGE_TAG' must match hotfix-${BASH_REMATCH[1]}-$GITHUB_SHA" >&2; exit 1; }
+          fi
+          app_repos=''
+          if [[ -n "${APP_TOKEN_REPOSITORIES:-}" ]]; then
+            while IFS= read -r repo; do
+              repo="${repo#"${repo%%[![:space:]]*}"}"
+              repo="${repo%"${repo##*[![:space:]]}"}"
+              [[ -n "$repo" ]] || continue
+              [[ "$repo" =~ ^[A-Za-z0-9._-]+$ && "$repo" != "." && "$repo" != ".." ]] || {
+                echo "Not a repository name in app-token-repositories: '$repo'" >&2
+                exit 1
+              }
+              app_repos="${app_repos:+$app_repos,}$repo"
+            done < <(printf '%s\n' "$APP_TOKEN_REPOSITORIES" | tr ',' '\n')
+            [[ -n "$app_repos" ]] || { echo "app-token-repositories must name at least one repository" >&2; exit 1; }
+            echo "app-token-repositories=$app_repos" >> "$GITHUB_OUTPUT"
           fi
       # The job token reads only the calling repository. This token replaces it
       # for the checkout, so it covers the caller as well as its submodules. The
@@ -189,13 +207,13 @@ jobs:
       # job outputs that contain a secret.
       - name: Mint a read-only token for private build dependencies
         id: app-token
-        if: steps.reuse.outputs.digest == '' && inputs.app-token-repositories != ''
+        if: steps.reuse.outputs.digest == '' && steps.identity.outputs.app-token-repositories != ''
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
         with:
           app-id: ${{ secrets.app-id }}
           private-key: ${{ secrets.app-private-key }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ inputs.app-token-repositories }}
+          repositories: ${{ steps.identity.outputs.app-token-repositories }}
           permission-contents: read
       # Pushed by digest only. The tag is added after the attestation exists.
       - name: Build and push by digest

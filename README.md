@@ -325,10 +325,12 @@ jobs:
         NODE_AUTH_TOKEN=${{ github.token }}
 ```
 
-- Inputs: `image`, `dockerfile`, `context`, `platform`, `runner`, `aws-role`,
-  `aws-region`, `build-args` and the `build-secrets` secret, with the same
-  meaning as in `publish-image`. Its other inputs (`submodules`, `prepare`,
-  `no-cache-filters`, the App token inputs, `environment`) are not supported.
+- Inputs: `image`, `dockerfile`, `context`, `platform` (default `linux/arm64`),
+  `runner` (default `blacksmith-4vcpu-ubuntu-2404-arm`), `environment` (default
+  empty), `aws-role` (required), `aws-region`, `no-cache-filters`, `build-args`,
+  `submodules`, `submodule-repositories`, `prepare`, `app-token-repositories`,
+  `app-token-secret`, and secrets `build-secrets`, `app-id`, `app-private-key`,
+  with the same meaning as in `publish-image`.
 - Outputs: `tag` and `digest`, set only once the tag names an attested image.
   Use the per-job result for matrix builds, not a combined matrix output.
 - The workflow names the tag; callers cannot. `image` must be a plain ECR
