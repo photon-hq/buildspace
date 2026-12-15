@@ -8,7 +8,7 @@ import { cacheKey, checkContext, s3Store } from "./compat.mjs";
 import { parseObjects, renderEnvironment, workloads } from "./manifest.mjs";
 import { authorize, decide, matchString, meshIndex, resolveUrl } from "./policy.mjs";
 import { produce } from "./produce.mjs";
-import { childEnv, installFailure, installedDirs, repositoryName, writeNpmrc } from "./usage.mjs";
+import { childEnv, installFailure, installedDirs, repositoryName, withoutPnpmfileChecksum, writeNpmrc } from "./usage.mjs";
 
 const RPC = "/photon.aerial.v1.AerialService";
 
@@ -220,6 +220,25 @@ ${extra}`))[0].containers[0];
   await assert.rejects(renderEnvironment(dir, "staging", { root: "root", kustomize: "no-such-kustomize" }), { code: "ENOENT" });
 });
 
+test("without roles, a workload runs the code its image builds; an unknown image in a many-image repository is undecided", () => {
+  const mesh = index({ aerial: aerial() });
+  const code = {
+    images: { voice: "apps/voice/Dockerfile", worker: "apps/worker/Dockerfile" }, templates: [],
+    dockerfiles: { "apps/voice/Dockerfile": ["apps/voice", "packages/shared"], "apps/worker/Dockerfile": ["apps/worker"] }, packages: ["apps/voice", "apps/worker", "packages/shared"], count: 2,
+  };
+  const check = (calls, list = workloads(voice())) => evaluateApp({ index: mesh, environment: "staging", app: "voice", workloads: list, usage: { ...usage(calls), code } });
+  // The worker image's call is not the voice Deployment's; shared code its image builds is.
+  assert.deepEqual(check([[`${RPC}/UpdateMessage`, "apps/worker/update.ts"]]).findings, []);
+  assert.deepEqual(check([[`${RPC}/UpdateMessage`, "packages/shared/update.ts"]]).findings.map((finding) => finding.kind), ["not-allowed"]);
+  // Code in no package but the root's may run in any image.
+  assert.deepEqual(check([[`${RPC}/UpdateMessage`, "scripts/update.ts"]]).findings.map((finding) => finding.kind), ["not-allowed"]);
+  // An image the map does not know: which code it runs is unknown, so the denial is undecided, under the denial's own key.
+  const stranger = workloads(voice()).map((workload) => ({ ...workload, containers: workload.containers.map((container) => ({ ...container, image: "registry/elsewhere@sha256:0" })) }));
+  const known = check([[`${RPC}/UpdateMessage`, "packages/shared/update.ts"]]).findings[0];
+  const result = check([[`${RPC}/UpdateMessage`, "apps/worker/update.ts"]], stranger);
+  assert.deepEqual([result.findings, result.inconclusive.map((finding) => [finding.kind, finding.key])], [[], [["code-unattributed", known.key]]]);
+});
+
 test("calls are checked per workload through the variable it sets; roles narrow the code a workload runs", () => {
   const mesh = index({ aerial: aerial() });
   const list = workloads(voice());
@@ -334,6 +353,11 @@ spec: { template: { metadata: { labels: { app: voice } }, spec: { serviceAccount
   // A change after which voice no longer builds cannot pass for it.
   manifests.head = { ...manifests.base, voice: { error: "accumulating resources: boom" } };
   assert.deepEqual((await check.evaluate(ctx)).inconclusive.map((finding) => [finding.kind, finding.app]), [["app-unrendered", "voice"]]);
+  // One that did not build before either is not this change's to report.
+  const base = manifests.base;
+  manifests.base = manifests.head;
+  assert.deepEqual((await check.evaluate(ctx)).inconclusive.filter((finding) => finding.kind === "app-unrendered"), []);
+  manifests.base = base;
   // A new image for a revision pinned by hand is other code: undecided.
   manifests.head = { ...manifests.base, voice: voice(undefined, retained.replace(/(name: voice-cb[\s\S]*?image: )v/, "$1v2")) };
   assert.deepEqual((await check.evaluate(ctx)).inconclusive.map((finding) => [finding.kind, finding.revision]), [["revision-unknown", "voice-cb"], ["revision-unknown", "voice-rr"]]);
@@ -654,4 +678,10 @@ test("Produce skips the repositories application-manifest's config lists as unan
   });
   assert.deepEqual(result, { commits: 0, failed: 0 });
   assert.match(logs.join("\n"), /staging\/shop: not analyzed/);
+});
+
+test("the install drops the lockfile's pnpmfile checksum, since it leaves the pnpmfile out", () => {
+  const lockfile = "lockfileVersion: '9.0'\n\npnpmfileChecksum: sha256-abc=\n\nimporters:\n";
+  assert.equal(withoutPnpmfileChecksum(lockfile), "lockfileVersion: '9.0'\n\n\nimporters:\n");
+  assert.equal(withoutPnpmfileChecksum("importers:\n"), "importers:\n");
 });

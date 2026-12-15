@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { parseYaml } from "../../blocks/check-production-dependencies/lockfiles.mjs";
 import { checkRule, fakeValue, fieldValue } from "../config-check/fakes.mjs";
 import { BOOT_TIMEOUT_MS, locate } from "../config-check/diagnose.mjs";
-import { imageDigest, imageName, publishedImages, repositoryPath, runsNode } from "../config-check/images.mjs";
+import { imageBuild, imageDigest, imageName, imagesIn, repositoryPath, runsNode } from "../config-check/images.mjs";
 import { checkoutManifest, podTemplate, renderEnvironment, secretKeys, workloads } from "../manifest.mjs";
 import { ROOTS } from "../running.mjs";
 
@@ -43,13 +43,11 @@ function source(ctx, repository, sha) {
   return { list: () => ctx.listFiles(repository, sha), read: (path) => ctx.readFile(repository, sha, path).catch(() => undefined) };
 }
 
-/** Image name -> { dockerfile, context, buildArgs } at a commit; `apps.<app>.images` wins. */
+/** Image name -> { dockerfile, context, buildArgs } at a commit, as `has` and `get`; `apps.<app>.images` wins. */
 async function imagesAt(src, overrides = {}) {
-  const files = (await src.list()).filter((path) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(path));
-  const workflows = Object.fromEntries(await Promise.all(files.map(async (path) => [path, (await src.read(path)) ?? ""])));
-  const images = publishedImages(workflows);
-  for (const [image, dockerfile] of Object.entries(overrides)) images.set(image, { dockerfile, context: ".", buildArgs: [] });
-  return images;
+  const { paths, images, templates } = await imagesIn(src, overrides);
+  const get = (image) => imageBuild(images, templates, paths, image);
+  return { has: (image) => Boolean(get(image)), get };
 }
 
 const valid = (check) => {
@@ -434,7 +432,7 @@ export default {
       action: `Keep the variable until a release of ${finding.app} that no longer needs it runs in ${finding.environment}`,
     }),
     "fake-rejected": (finding) => ({
-      problem: `\`${finding.workload}\` rejected the check's fake value for ${list((finding.variables ?? []).map((entry) => entry.name))} (\`${finding.message}\`); the real one comes from a Secret`,
+      problem: `\`${finding.workload}\` rejected the check's fake values (in several common shapes) for ${list((finding.variables ?? []).map((entry) => entry.name))} (\`${finding.message}\`); the real one comes from a Secret`,
       action: "Declare the value's format under `fakes` in .github/compat.yaml (value, prefix, random, url or pem)",
     }),
     "needs-connection": (finding) => ({

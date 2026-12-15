@@ -83,6 +83,12 @@ export function fakeValue(name, rule) {
   return randomBytes(32).toString("hex");
 }
 
+/**
+ * Other shapes to try a made-up secret in when a service rejects it: 32
+ * random bytes as base64 and as base64url (a key), a UUID, letters and digits.
+ */
+export const FAKE_FORMATS = [() => randomBytes(32).toString("base64"), () => randomBytes(32).toString("base64url"), () => randomUUID(), () => alnum(40)];
+
 /** A value for a pod field the manifest leaves to Kubernetes. */
 export function fieldValue(path, workload) {
   if (/^status\.(pod|host)IPs?$/.test(path)) return "127.0.0.1";

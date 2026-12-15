@@ -11,7 +11,7 @@ import { CHECKS } from "./checks/index.mjs";
 import { callAllowlist } from "./checks/call-allowlist.mjs";
 import runningCommit from "./checks/running-commit.mjs";
 import {
-  annotations, checkContext, collect, isBlocking, MARKER, plan, publishComment, renderComment, runCheck,
+  annotations, checkContext, collect, groupRows, isBlocking, MARKER, plan, publishComment, renderComment, runCheck, summaryText,
 } from "./compat.mjs";
 import { exempts, parseConfig } from "./config.mjs";
 import { ARGO, confirmed, deployedDigestsMatch, HISTORY, runningCommits } from "./running.mjs";
@@ -473,4 +473,26 @@ test("the command line can run produce, which imports this module back", async (
   // Node exits with 13 when a top-level await never settles.
   assert.equal(error.code, 1);
   assert.match(error.stderr, /offline/);
+});
+
+test("the comment merges hints asking for the same action with every location, folds undecided ones, and lists blockers one by one; the summary keeps all", () => {
+  const rows = [1, 2, 3].map((n) => ["Calls", `a${n}.ts`, { problem: `p${n}`, action: "same" }]).concat([["Calls", "b.ts", { problem: "q", action: "other" }], ["Config", "c.ts", { problem: "r", action: "same" }]]);
+  assert.deepEqual(groupRows(rows).map(([title, location, { problem }]) => [title, location, problem]),
+    [["Calls", "`a1.ts`, `a2.ts`, `a3.ts`", "p1 (and 2 more like it)"], ["Calls", "b.ts", "q"], ["Config", "c.ts", "r"]]);
+  assert.match(groupRows(rows.slice(0, 3), 3, 2)[0][1], /`a2.ts`, and 1 more$/);
+  const finding = (n) => ({ location: `a${n}.ts`, problem: "p", action: "same" });
+  const record = { problems: [], checks: [{ title: "Calls", status: "passed", findings: [], inconclusive: [1, 2, 3].map(finding) }] };
+  assert.match(renderComment(record), /passed, 3 not blocking yet[\s\S]*<details><summary>3 undecided<\/summary>[\s\S]*`a1.ts`, `a2.ts`, `a3.ts`/);
+  assert.equal((renderComment(record, { full: true }).match(/Undecided: p/g) ?? []).length, 3);
+  // Blocking rows are never merged.
+  const blocking = { problems: [], checks: [{ title: "Calls", status: "failed", blocking: true, findings: [1, 2, 3].map(finding), inconclusive: [] }] };
+  assert.equal((renderComment(blocking).match(/\| Calls \|/g) ?? []).length, 3);
+  // Only the comment is cut at GitHub's size limit.
+  const long = { problems: [], checks: [{ title: "Calls", status: "passed", findings: Array.from({ length: 200 }, (_, n) => ({ location: `f${n}.ts`, problem: "x".repeat(500), action: `a${n}` })), inconclusive: [] }] };
+  assert.match(renderComment(long), /Cut off at GitHub's comment size limit/);
+  assert.doesNotMatch(renderComment(long, { full: true }), /Cut off/);
+  // A job summary past GitHub's 1 MiB falls back to the grouped report.
+  assert.equal(summaryText(long), renderComment(long, { full: true }));
+  const huge = { problems: [], checks: [{ title: "Calls", status: "passed", findings: Array.from({ length: 2200 }, (_, n) => ({ location: `f${n}.ts`, problem: "x".repeat(500), action: `a${n}` })), inconclusive: [] }] };
+  assert.match(summaryText(huge), /too large for a job summary/);
 });

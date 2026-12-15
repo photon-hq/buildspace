@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { publicRoutes } from "./checks/public-routes.mjs";
+import { publicRoutes, servedBy } from "./checks/public-routes.mjs";
 import { admits, authorizerPath, compileRule, edge, entrances, policyRoutes, samples } from "./public-routes/gateway.mjs";
 import { extractRoutes, isSource } from "./public-routes/routes.mjs";
 
@@ -350,6 +350,12 @@ test("with several deployed apps, each Hono app is checked only against the apps
   assert.deepEqual(unmapped.inconclusive.map((finding) => [finding.kind, finding.location, finding.apps]), [["app-unmapped", "apps/admin/src/app.ts:3", ["web", "admin"]]]);
   assert.match(check.guidance["app-unmapped"](unmapped.inconclusive[0]).action, /roles\.<role>\.paths/);
 
+  // An app with no roles whose image the code map does not know may serve admin's routes too: undecided.
+  const stranger = { kind: "Deployment", metadata: { namespace: "web", name: "web" }, spec: { template: { spec: { containers: [{ name: "web", image: "registry/elsewhere:1" }] } } } };
+  const unknownImage = await checkWith(extracted, new Map([["web", [...rendered.get("web"), stranger]], ["admin", rendered.get("admin")]]))
+    .evaluate(ctx({ apps: { admin: { roles: { admin: { paths: ["apps/admin/**"] } } } } }));
+  assert.deepEqual(unknownImage.inconclusive.filter((finding) => finding.kind === "app-unmapped").map((finding) => finding.location), ["apps/admin/src/app.ts:3", "apps/web/src/app.ts:3"]);
+
   // No mapping at all: nothing is guessed from where routes land.
   const none = await check.evaluate(ctx(undefined));
   assert.deepEqual(none.findings, []);
@@ -455,4 +461,17 @@ test("an app that does not render is undecided; a repository without routes read
   assert.equal(checkedOut, false);
   assert.equal(publicRoutes().applies({ apps: ["x"], manifest: { base: "b", head: "h" } }), false);
   assert.equal(publicRoutes().applies({ apps: ["x"] }), true);
+});
+
+test("without roles, a Hono app is served by the apps running an image whose code covers it", () => {
+  const code = { images: { "shop-api": "apps/api/Dockerfile", admin: "apps/admin/Dockerfile" }, templates: [], dockerfiles: { "apps/api/Dockerfile": ["apps/api"], "apps/admin/Dockerfile": ["apps/admin"] }, packages: ["apps/api", "apps/admin", "tools"], count: 2 };
+  const imagesOf = (app) => ({ shop: ["shop-api"], admin: ["admin"] })[app] ?? [];
+  assert.deepEqual(servedBy(["shop", "admin"], {}, "apps/admin/src/app.ts:3", { code, imagesOf }), ["admin"]);
+  assert.deepEqual(servedBy(["shop", "admin"], {}, "tools/app.ts:3", { code, imagesOf }), []);
+  // Roles in the config win over images, for the files they claim; the rest still go by images.
+  const config = { apps: { shop: { roles: { web: { paths: ["apps/admin/**"] } } } } };
+  assert.deepEqual(servedBy(["shop", "admin"], config, "apps/admin/src/app.ts:3", { code, imagesOf }), ["shop"]);
+  assert.deepEqual(servedBy(["shop", "admin"], { apps: { admin: { roles: { web: { paths: ["apps/admin/**"] } } } } }, "apps/api/src/app.ts:3", { code, imagesOf }), ["shop"]);
+  // One app serves everything, whatever the images.
+  assert.deepEqual(servedBy(["shop"], {}, "tools/app.ts:3", { code, imagesOf }), ["shop"]);
 });

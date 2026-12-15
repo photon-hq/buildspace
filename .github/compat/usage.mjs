@@ -8,18 +8,20 @@
 // it, and the consumer is analyzed again.
 import { execFile } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { codeMap, directorySource, prune } from "./code.mjs";
 import { authedGit } from "./manifest.mjs";
 import { findProjects } from "./proto-usage/projects.mjs";
 import { TOOL_VERSION } from "./proto-usage/report.mjs";
 
 const exec = promisify(execFile);
 const TOOL = fileURLToPath(new URL("./proto-usage/proto-usage.mjs", import.meta.url));
-const USAGE_KIND = `proto-usage@${TOOL_VERSION}`;
+// `code/1`: lists carry their images' code map and leave out code no image runs.
+const USAGE_KIND = `proto-usage@${TOOL_VERSION} code/1`;
 const MANIFESTS_KIND = `proto-manifests@${TOOL_VERSION}`;
 const BIG = 512 * 1024 * 1024;
 
@@ -74,6 +76,13 @@ export function installFailure(error) {
   return reason ? `${reason.slice(0, 400)} (${command})` : command;
 }
 
+/**
+ * A pnpm lockfile without `pnpmfileChecksum`: the install leaves the pnpmfile
+ * out, and a frozen install refuses a lockfile recording one it no longer
+ * matches. The lockfile already holds what the pnpmfile resolved.
+ */
+export const withoutPnpmfileChecksum = (text) => text.replace(/^pnpmfileChecksum:.*\r?\n/m, "");
+
 /** Install a checkout's dependencies from its lockfile; no lifecycle script and no pnpmfile runs. */
 export async function install(dir, npmrc) {
   if (!existsSync(join(dir, "package.json"))) return;
@@ -83,8 +92,12 @@ export async function install(dir, npmrc) {
   });
   // Corepack picks the pnpm the checkout's packageManager names; COMPAT_PNPM replaces it where there is none.
   const pnpm = process.env.COMPAT_PNPM ? [process.env.COMPAT_PNPM] : ["corepack", "pnpm"];
-  if (existsSync(join(dir, "pnpm-lock.yaml")))
+  if (existsSync(join(dir, "pnpm-lock.yaml"))) {
+    const lockfile = join(dir, "pnpm-lock.yaml");
+    const text = await readFile(lockfile, "utf8");
+    if (withoutPnpmfileChecksum(text) !== text) await writeFile(lockfile, withoutPnpmfileChecksum(text));
     return run(pnpm[0], [...pnpm.slice(1), "install", "--frozen-lockfile", "--ignore-scripts", "--ignore-pnpmfile", "--config.confirmModulesPurge=false"]);
+  }
   if (existsSync(join(dir, "package-lock.json"))) return run("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
   if (existsSync(join(dir, "bun.lock")) || existsSync(join(dir, "bun.lockb"))) return run("bun", ["install", "--frozen-lockfile", "--ignore-scripts"]);
   throw new Error("no lockfile (pnpm-lock.yaml, package-lock.json or bun.lock)");
@@ -166,8 +179,14 @@ export async function analyze(dir, { manifestsOf, log = () => {} } = {}) {
     }
   }
   if (filled) usage = await tool("repo", dir);
+  usage = prune(usage, await codeOf(dir));
   // A wrapper that could not be read this time may be read next time: not for the cache.
   return transient ? { ...usage, transient } : usage;
+}
+
+/** The checkout's code map (code.mjs). One that fails leaves the usage list unavailable: without it, no call could be told apart. */
+function codeOf(dir) {
+  return codeMap(directorySource(dir, { git: async (cwd, ...args) => (await exec("git", ["-C", cwd, ...args], { maxBuffer: BIG })).stdout, readFile }));
 }
 
 /** A shallow checkout of `repository@sha` in a new directory. */

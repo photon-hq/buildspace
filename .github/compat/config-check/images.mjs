@@ -5,7 +5,10 @@
 //   uses: photon-hq/buildspace/.github/workflows/publish-image.yml@<sha>
 //   with: { image: ${{ matrix.image }}, dockerfile: ${{ matrix.dockerfile }} }
 //
-// `apps.<app>.images` in .github/compat.yaml covers a repository that does not.
+// A matrix a run fills in (`fromJSON(needs.x.outputs.matrix)`) leaves the
+// Dockerfile as a glob, matched to the image by directory name.
+// `apps.<app>.images` in .github/compat.yaml covers a repository that does neither.
+import { matchesGlob } from "node:path";
 import { parseYaml } from "../../blocks/check-production-dependencies/lockfiles.mjs";
 
 const PUBLISH = /^photon-hq\/buildspace\/\.github\/workflows\/publish-image\.yml@/;
@@ -49,12 +52,17 @@ export function repositoryPath(path) {
   return path;
 }
 
+/** A value with the matrix expressions its row knows filled in, others left as they are. */
+const fillKnown = (value, row) => value.replace(EXPRESSION, (whole, key) => (row[key] === undefined ? whole : String(row[key])));
+
 /** A value with its matrix expressions filled in; undefined when one is left. */
 const fill = (value, row) => {
   if (typeof value !== "string") return value === undefined ? undefined : String(value);
-  const filled = value.replace(EXPRESSION, (whole, key) => (row[key] === undefined ? whole : String(row[key])));
+  const filled = fillKnown(value, row);
   return filled.includes("${{") ? undefined : filled;
 };
+
+const UNKNOWN = /\$\{\{[^}]*\}\}/g;
 
 /**
  * Which token a BuildKit secret gets, from its id or the expression a caller
@@ -85,12 +93,8 @@ function jobSecrets(job, row) {
   return secrets;
 }
 
-/**
- * Map image name -> { dockerfile, context, buildArgs, secrets } from workflow
- * files, `{ path: text }`. Build arguments that are expressions are left out.
- */
-export function publishedImages(workflows) {
-  const images = new Map();
+/** Every publish-image job of the workflow files, `{ path: text }`, with each row its matrix expands to. */
+function* publishRows(workflows) {
   for (const text of Object.values(workflows)) {
     let workflow;
     try {
@@ -98,26 +102,109 @@ export function publishedImages(workflows) {
     } catch {
       continue;
     }
-    for (const job of Object.values(workflow?.jobs ?? {})) {
-      if (typeof job?.uses !== "string" || !PUBLISH.test(job.uses)) continue;
-      for (const row of rows(job.strategy?.matrix)) {
-        const image = fill(job.with?.image, row);
-        const dockerfile = fill(job.with?.dockerfile, row);
-        const context = fill(job.with?.context, row) ?? ".";
-        if (!image || !dockerfile || images.has(image)) continue;
-        try {
-          repositoryPath(dockerfile);
-          repositoryPath(context);
-        } catch {
-          continue;
-        }
-        const buildArgs = String(job.with?.["build-args"] ?? "").split("\n").map((line) => fill(line.trim(), row))
-          .filter((line) => line && /^[A-Za-z_][A-Za-z0-9_]*=/.test(line));
-        images.set(image, { dockerfile, context, buildArgs, secrets: jobSecrets(job, row) });
-      }
-    }
+    for (const job of Object.values(workflow?.jobs ?? {}))
+      if (typeof job?.uses === "string" && PUBLISH.test(job.uses)) for (const row of rows(job.strategy?.matrix)) yield { job, row };
+  }
+}
+
+const isPath = (path) => {
+  try {
+    repositoryPath(path);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const buildOf = (job, row, dockerfile, context) => ({
+  dockerfile, context,
+  buildArgs: String(job.with?.["build-args"] ?? "").split("\n").map((line) => fill(line.trim(), row))
+    .filter((line) => line && /^[A-Za-z_][A-Za-z0-9_]*=/.test(line)),
+  secrets: jobSecrets(job, row),
+});
+
+/**
+ * Map image name -> { dockerfile, context, buildArgs, secrets } from workflow
+ * files, `{ path: text }`. Build arguments that are expressions are left out.
+ */
+export function publishedImages(workflows) {
+  const images = new Map();
+  for (const { job, row } of publishRows(workflows)) {
+    const image = fill(job.with?.image, row);
+    const dockerfile = fill(job.with?.dockerfile, row);
+    const context = fill(job.with?.context, row) ?? ".";
+    if (!image || !dockerfile || images.has(image) || !isPath(dockerfile) || !isPath(context)) continue;
+    images.set(image, buildOf(job, row, dockerfile, context));
   }
   return images;
+}
+
+/**
+ * Publish jobs whose image or Dockerfile only a run fills in, as a matrix read
+ * from another job's output does (`fromJSON(needs.x.outputs.matrix)`): the
+ * Dockerfile, with what its row knows filled in, as a glob whose unknown parts
+ * are `*`, and the rest of the build. A Dockerfile that starts unknown
+ * (`${{ matrix.dockerfile }}`) could be any file, so it is left out.
+ */
+export function imageTemplates(workflows) {
+  const templates = [];
+  for (const { job, row } of publishRows(workflows)) {
+    if (typeof job.with?.dockerfile !== "string" || (fill(job.with?.image, row) && fill(job.with.dockerfile, row))) continue;
+    const dockerfile = fillKnown(job.with.dockerfile, row);
+    const glob = dockerfile.replace(UNKNOWN, "*");
+    const context = typeof job.with?.context === "string" ? fillKnown(job.with.context, row) : ".";
+    if (!/^[^*/]/.test(glob) || !isPath(glob) || !isPath(context.replace(UNKNOWN, "x"))) continue;
+    templates.push({ ...buildOf(job, row, dockerfile, context), glob });
+  }
+  return templates;
+}
+
+/** What each unknown part of a template stands for in `path`, by its text; undefined when `path` does not fit it. */
+function unknowns(template, path) {
+  const parts = template.split(/(\$\{\{[^}]*\}\})/);
+  const pattern = parts.map((part, i) => (i % 2 ? "([^/]+)" : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))).join("");
+  const match = new RegExp(`^${pattern}$`).exec(path);
+  return match && Object.fromEntries(parts.filter((_, i) => i % 2).map((part, i) => [part, match[i + 1]]));
+}
+
+/**
+ * The Dockerfile a template builds `image` from: of the files its glob
+ * matches, the one in a directory the image is named after (`apps/api/Dockerfile`
+ * for `api` or `shop-api`); undefined when none or several are.
+ */
+export function templateDockerfile(templates, paths, image) {
+  const named = paths.filter((path) => templates.some((template) => matchesGlob(path, template.glob))
+    && path.split("/").slice(0, -1).some((part) => image === part || image.endsWith(`-${part}`)));
+  return named.length === 1 ? named[0] : undefined;
+}
+
+/**
+ * The build of `image`: a publish job that names it, else a template's (see
+ * templateDockerfile), its context filled in with what the Dockerfile's
+ * unknown parts stand for; undefined when the context stays unknown.
+ */
+export function imageBuild(images, templates, paths, image) {
+  if (images.has(image)) return images.get(image);
+  const dockerfile = templateDockerfile(templates, paths, image);
+  const template = dockerfile && templates.find((entry) => matchesGlob(dockerfile, entry.glob));
+  const values = template && unknowns(template.dockerfile, dockerfile);
+  const context = values && template.context.replace(UNKNOWN, (part) => values[part] ?? part);
+  return context && !context.includes("${{") ? { dockerfile, context, buildArgs: template.buildArgs, secrets: template.secrets } : undefined;
+}
+
+const WORKFLOW = /^\.github\/workflows\/[^/]+\.ya?ml$/;
+
+/**
+ * What a commit, `{ list(), read(path) }`, publishes: its paths, image name ->
+ * build (`overrides`, image -> Dockerfile, win), and the templates of images
+ * only a run names.
+ */
+export async function imagesIn(src, overrides = {}) {
+  const paths = await src.list();
+  const workflows = Object.fromEntries(await Promise.all(paths.filter((path) => WORKFLOW.test(path)).map(async (path) => [path, (await src.read(path)) ?? ""])));
+  const images = publishedImages(workflows);
+  for (const [image, dockerfile] of Object.entries(overrides)) images.set(image, { dockerfile, context: ".", buildArgs: [] });
+  return { paths, images, templates: imageTemplates(workflows) };
 }
 
 /** The image name a container runs: the last path segment, without tag or digest. */

@@ -938,7 +938,24 @@ An organization ruleset requires it on pull requests. A repository's
   promoting. Once a check is required, an invalid `.github/compat.yaml` fails
   too, and so does a promotion whose report did not finish.
 - Each finding gives the location, the problem and what to do. Findings in the
-  repository's own files are also annotated on the diff.
+  repository's own files are also annotated on the diff. In the comment, three
+  or more hints or undecided rows of a check that ask for the same thing are
+  merged into one that lists their locations, and undecided rows are folded;
+  what blocks is listed row by row. Each job's summary lists every row, uncut.
+- Which code a workload runs follows from its image: the Dockerfile its
+  `publish-image.yml` job names builds one workspace package (the one a
+  `pnpm --filter`, `--scope` or `turbo prune` in it names, else the nearest
+  `package.json` above it), and the image runs that package and the workspace
+  packages it depends on. A Node.js Dockerfile with no package above it but the
+  root's runs the whole repository; one on another base runs none of its
+  TypeScript unless it names a package. Code in no workspace package but the
+  root's may run in any image that runs TypeScript, so in none when no image
+  does. Code in a package no image builds (an archive, e2e tests) is not checked,
+  unless `roles` paths in `.github/compat.yaml` claim it. A Dockerfile path a
+  run-time matrix fills in (`apps/${{ matrix.name }}/Dockerfile`) is matched to
+  the image by directory name. `apps.<app>.images` names the Dockerfile of an
+  image no `publish-image.yml` job builds, and `roles` decide which workload
+  runs which code where they are set.
 - `compat-result.json` (artifact `compat-result`) holds every check's status,
   findings and `unmet` conditions, for M4 to re-run on. An unmet condition is
   `{ type, ...fields }`; the types so far:
@@ -956,7 +973,8 @@ An organization ruleset requires it on pull requests. A repository's
 - Reads the caller's code with git, except **Config boot**, which builds the
   commit's images and starts them in containers with no network (see Config
   check), and **Usage**, which installs its dependencies with scripts and
-  pnpmfiles off and parses it. The package manager reads the package tokens from
+  pnpmfiles off (dropping the lockfile's `pnpmfileChecksum`, which a frozen
+  install would otherwise refuse) and parses it. The package manager reads the package tokens from
   a separate npmrc; neither it nor the parser gets a token, cloud credential,
   Corepack setting or git of the checkout's in its environment. A merge queue, a
   public repository, a fork's pull request and a Dependabot run are not checked.
@@ -1000,10 +1018,12 @@ callee Services leaves it undecided.
   after; a call the change breaks is reported (`still-called`, `url-broken`).
   A Service only a literal URL in the code names is not seen there: the
   caller's next check catches it.
-- When one image runs as several workloads, or a repository builds several apps
-  or publishes a package it does not run, map the code to workloads with `roles`
-  in `.github/compat.yaml`. Code no role claims runs everywhere; code a role
-  claims runs only in that role's workloads.
+- A workload's calls are those in the code its images build. When one image
+  runs as several workloads in different roles, map the code to workloads with
+  `roles` in `.github/compat.yaml`: code no role claims runs everywhere; code a
+  role claims runs only in that role's workloads. A denied call in a repository
+  of several images, by a workload whose image's code is unknown, is undecided
+  (`code-unattributed`) under the denial's own key.
 
 #### Provider readiness
 
@@ -1156,12 +1176,12 @@ an `ops/guarded-*` chain goes through the authorizer, whose `policy.yaml` at
 every commit the environment may run must admit the method and path.
 
 - When the repository deploys one app in the environment, all its Hono apps
-  are that app's. When it deploys several, map each one's directory with the
-  `roles` paths of the app that runs it in `.github/compat.yaml` (and that
-  app's workloads to the role, as the call allowlist reads it); a Hono app is
-  checked only against the apps whose paths cover it. One no app's paths cover
+  are that app's. When it deploys several, a Hono app is checked against the
+  apps running an image whose code covers it, or, where `.github/compat.yaml`
+  sets `roles` paths, against the apps whose paths cover it. One neither covers
   is undecided (`app-unmapped`) and gets no findings: which app serves it is
-  never guessed from where its routes land.
+  never guessed from where its routes land. Hono apps in code no image builds
+  are not checked.
 - An app counts as public once one of its routes reaches it; the others are
   internal and not checked. A pull request's new routes in an app no
   environment routes to are reported as undecided (`app-unrouted`), in case
@@ -1216,10 +1236,10 @@ apps:
     workloads:                     # the app's Deployments and the role each runs
       example-api: { role: service }
       example-worker: { role: worker }
-    roles:                         # the code each role runs
+    roles:                         # the code each role runs, when images do not tell
       worker: { paths: ["src/worker/**"] }
       plugin: { paths: ["packages/plugin/**"] }   # published, run by no workload
-    images:                        # only for an image no publish-image.yml job builds
+    images:                        # an image no publish-image.yml job builds: its Dockerfile, which also tells the code it runs
       example-api: docker/api.Dockerfile
 wrappers: ["@photon-hq/example-plugin"]   # packages that call other services
 fakes:                             # secrets whose format the service checks at startup
@@ -1247,12 +1267,15 @@ StatefulSets, DaemonSets and RestateDeployments; Jobs and retained Restate revis
 image, are not checked) with the variables its environment
 gives it, and reports the variable and the code location that stop it.
 
-- Values come from application-manifest's `main`, rendered with kustomize as
-  Argo CD does, including the Pod's labels, so each role gets its own. Secrets
+- Values come from application-manifest's `main`, rendered with kustomize (Helm
+  charts with a checksum-pinned Helm 3) as Argo CD does, including the Pod's labels, so each role gets its own. Secrets
   get fake values in their format: by `fakes` in `.github/compat.yaml` (a
   literal, a prefix, random bytes, a URL scheme or a PEM key), else by
   name (`*_DATABASE_URL` a Postgres URL, `*_NKEY_SEED` an nkey seed, `*_JWT`, a
-  PEM for `*_PRIVATE_KEY`, otherwise random hex). Mounted ConfigMaps and Secrets
+  PEM for `*_PRIVATE_KEY`, otherwise random hex). When a service rejects only
+  made-up values, it starts again with them as 32 random bytes in base64, then
+  base64url, then a UUID, then letters and digits, and the first result about
+  anything else (a start, or another failure) stands. Mounted ConfigMaps and Secrets
   become files; other volumes empty directories.
 - The image is built from the checked commit with the Dockerfile its
   `publish-image.yml` job names, and runs with `--network none`. A preload
@@ -1263,7 +1286,7 @@ gives it, and reports the variable and the code location that stop it.
   ports passes when it is still up after 15 seconds. A failure names the
   variable from the error, or the unset variables it read last, and the first
   stack frame in the repository's own source.
-- Undecided, never a failure: a fake value the service rejects with an error
+- Undecided, never a failure: a fake value the service rejects in every shape, with an error
   that names the variable (an error that names none, such as "invalid
   credential", is reported as a failure with the unset variables it read), a variable that
   may come from a Secret whose keys the manifest does not list, a start that
