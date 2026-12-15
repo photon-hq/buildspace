@@ -114,7 +114,11 @@ test("Restate: a handler the running definition lacks fails; one it has passes; 
     { service: "billing", handler: "charge", kind: "service", sites: [{ file: "src/r.ts", line: 3 }] },
     { service: null, serviceEnv: "WORKER_SERVICE", handler: "run", kind: "workflow", sites: [{ file: "src/r.ts", line: 4 }] },
     { service: "notify", handler: null, kind: "generic", sites: [] },
+    // A service this commit defines itself ships with the call.
+    { service: "outbox", handler: "flush", kind: "object", sites: [{ file: "src/r.ts", line: 5 }] },
+    { service: "outbox", handler: null, kind: "generic", sites: [] },
   ];
+  usage.provides = { ...usage.provides, restate: [{ service: "outbox", kind: "object", handlers: ["flush"] }] };
   const lists = { [`photon-hq/notify@${"9".repeat(40)}`]: { provides: { restate: [{ service: "notify", kind: "object", handlers: ["send"] }] } } };
   const result = await check(usage, {}, {
     usageOf: async (_ctx, repository, sha) => {

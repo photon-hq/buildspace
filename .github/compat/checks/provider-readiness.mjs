@@ -99,7 +99,10 @@ async function protoFindings(ctx, deps, usage, environment, out) {
   }
 }
 
-/** Restate: each handler called must be served by every running commit that defines its service. */
+/**
+ * Restate: each handler called must be served by every running commit that defines its service.
+ * A service this commit defines itself ships with the call, as a proto module the repository provides does.
+ */
 async function restateFindings(ctx, deps, usage, environment, out) {
   const calls = usage.uses?.restate ?? [];
   if (!calls.length) return;
@@ -125,6 +128,7 @@ async function restateFindings(ctx, deps, usage, environment, out) {
       out.inconclusive.push({ kind: "restate-service-from-env", key: `${environment}/restate/${call.serviceEnv}/${call.handler}`, ...where, variable: call.serviceEnv });
       continue;
     }
+    if ((usage.provides?.restate ?? []).some((own) => own.service === call.service && !own.namespaced === !call.namespaced)) continue;
     // A generic call whose method the analysis cannot read names no handler to look for.
     if (call.handler === null) {
       out.inconclusive.push({ kind: "restate-handler-unread", key: `${environment}/restate/${call.namespaced ? "*-" : ""}${call.service}/?/${where.location ?? ""}`, ...where });
