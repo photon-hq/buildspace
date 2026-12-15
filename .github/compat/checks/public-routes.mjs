@@ -9,15 +9,18 @@
 // internal and not checked, except that a pull request's new routes in it are
 // reported, in case they are its first public ones.
 //
-// A repository that deploys several apps maps its code to them with the paths
-// of each app's `roles` in .github/compat.yaml; a Hono app no mapping covers
-// is undecided, never matched to an app by where its routes happen to land.
+// A repository that deploys several apps maps its code to them by the code
+// each app's images build (code.mjs), or by the paths of each app's `roles`
+// in .github/compat.yaml where it sets them; a Hono app neither covers is
+// undecided, never matched to an app by where its routes happen to land.
 //
 // The authorizer's `subjects` are not read: a route its policy admits only
 // for some subjects still answers 403 to the others, and passes here.
 import { matchesGlob } from "node:path";
+import { codeMap, covers, dirsFor, reached } from "../code.mjs";
 import { CONFIG_PATH } from "../config.mjs";
-import { checkoutManifest, mapLimit, renderEnvironment } from "../manifest.mjs";
+import { imageName } from "../config-check/images.mjs";
+import { checkoutManifest, mapLimit, renderEnvironment, workloads } from "../manifest.mjs";
 import { ROOTS } from "../running.mjs";
 import { admits, authorizerPath, edge, entrances, guarded, pick, policyRoutes, samples } from "../public-routes/gateway.mjs";
 
@@ -93,10 +96,16 @@ const fileOf = (location) => location.replace(/:\d+$/, "");
 
 /**
  * Which of the repository's apps run a Hono app's source: its only app, else those whose
- * `roles` paths in the config cover its file (maybe none).
+ * `roles` paths in the config cover its file when the config maps roles, else those
+ * running an image whose code (code.mjs) covers it; maybe none.
  */
-export const servedBy = (apps, config, location) => (apps.length < 2 ? apps
-  : apps.filter((app) => Object.values(config?.apps?.[app]?.roles ?? {}).some((role) => role.paths.some((glob) => matchesGlob(fileOf(location), glob)))));
+export function servedBy(apps, config, location, { code, imagesOf = () => [] } = {}) {
+  if (apps.length < 2) return apps;
+  const file = fileOf(location);
+  if (apps.some((app) => Object.keys(config?.apps?.[app]?.roles ?? {}).length))
+    return apps.filter((app) => Object.values(config?.apps?.[app]?.roles ?? {}).some((role) => role.paths.some((glob) => matchesGlob(file, glob))));
+  return apps.filter((app) => imagesOf(app).some((image) => covers(dirsFor(code, image) ?? [], file)));
+}
 
 /** The findings for one environment's edge, given the candidate's apps of routes and the deployed apps that run each. */
 export function evaluateEnvironment({ environment, apps, gateway, policy, extracted, serves = () => true }) {
@@ -160,6 +169,10 @@ const unique = (list) => [...new Map(list.map((finding) => [finding.key, finding
 
 const DEFAULTS = {
   sources: candidateSources,
+  code: (ctx) => codeMap({
+    list: async () => (await ctx.git("ls-tree", "-r", "--name-only", "-z", ctx.commit)).split("\0").filter(Boolean),
+    read: (path) => ctx.git("show", `${ctx.commit}:${path}`).catch(() => undefined),
+  }),
   extract: async (files) => (await import("../public-routes/routes.mjs")).extractRoutes(files),
   checkout: (ctx, ref) => checkoutManifest(ctx, ref),
   render: (dir, environment) => renderEnvironment(dir, environment),
@@ -174,7 +187,10 @@ export function publicRoutes(overrides = {}) {
     mode: "hint",
     applies: (repo) => !repo.manifest && repo.apps.length > 0,
     async evaluate(ctx) {
-      const extracted = await deps.extract(await deps.sources(ctx));
+      const code = await deps.code(ctx).catch(() => undefined);
+      // A Hono app in code no image builds (an archive, a fixture) serves nothing.
+      const all = await deps.extract(await deps.sources(ctx));
+      const extracted = { ...all, apps: all.apps.filter((app) => reached(code, fileOf(app.location))), unresolved: all.unresolved.filter((issue) => !issue.location || reached(code, fileOf(issue.location))) };
       if (!extracted.apps.some((app) => app.routes.length) && !extracted.unresolved.length) return { findings: [] };
       const findings = [];
       const inconclusive = [];
@@ -192,7 +208,8 @@ export function publicRoutes(overrides = {}) {
         }
         // Several apps: each Hono app is checked against the apps the config maps it to; one it maps to none is undecided.
         // Owners among all the repository's apps, then those this environment runs: an app absent here owns nothing here.
-        const owners = new Map(extracted.apps.filter((source) => source.routes.length).map((source) => [source.location, servedBy(ctx.apps, ctx.config, source.location)]));
+        const imagesOf = (app) => Array.isArray(rendered.get(app)) ? workloads(rendered.get(app)).flatMap((workload) => workload.containers.map((container) => imageName(container.image))) : [];
+        const owners = new Map(extracted.apps.filter((source) => source.routes.length).map((source) => [source.location, servedBy(ctx.apps, ctx.config, source.location, { code, imagesOf })]));
         for (const [location, served] of owners)
           if (!served.length && ctx.apps.length > 1 && !unmapped.has(location)) {
             unmapped.add(location);
@@ -256,7 +273,7 @@ const GUIDANCE = {
     action: "Check the route by hand",
   }),
   "app-unmapped": (finding) => ({
-    problem: `This repository deploys ${(finding.apps ?? []).join(", ")} in ${finding.environment}, and no app's \`roles\` paths in ${CONFIG_PATH} cover this Hono app, so which one serves its routes is unknown`,
+    problem: `This repository deploys ${(finding.apps ?? []).join(", ")} in ${finding.environment}, and neither the code their images build nor \`roles\` paths in ${CONFIG_PATH} cover this Hono app, so which one serves its routes is unknown`,
     action: `Add its directory to \`apps.<app>.roles.<role>.paths\` of the app that runs it in ${CONFIG_PATH}, and give that app's workloads the role (\`apps.<app>.workloads.<deployment>.role\`), which the call allowlist reads too`,
   }),
   "app-unrouted": (finding) => ({

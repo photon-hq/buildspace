@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { RESULTS } from "../checks/config.mjs";
 import { authedGit } from "../manifest.mjs";
 import { judge, parseEvents } from "./diagnose.mjs";
+import { FAKE_FORMATS } from "./fakes.mjs";
 import { mountedSecrets, repositoryPath, secretKind } from "./images.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -168,6 +169,23 @@ async function bootOne(boot, build, { temp, preloadDir }) {
   }
 }
 
+const STARTED = new Set(["listening", "running"]);
+
+/**
+ * A boot, again with its made-up secrets in other shapes (FAKE_FORMATS) when
+ * it rejects only those: the first that starts wins, else the first verdict stands.
+ */
+export async function bootRetrying(boot, build, options, boot1 = bootOne) {
+  const first = await boot1(boot, build, options);
+  const names = (first.variables ?? []).map((entry) => entry.name);
+  if (STARTED.has(first.status) || first.guessed || !names.length || !names.every((name) => boot.fakes.includes(name))) return first;
+  for (const format of FAKE_FORMATS) {
+    const result = await boot1({ ...boot, env: { ...boot.env, ...Object.fromEntries(names.map((name) => [name, format()])) } }, build, options);
+    if (STARTED.has(result.status)) return result;
+  }
+  return first;
+}
+
 /** Build and boot everything `prepared` lists; returns { builds, boots }. */
 export async function bootAll(prepared, options) {
   const preloadDir = await mkdtemp(join(options.temp, "preload-"));
@@ -181,7 +199,7 @@ export async function bootAll(prepared, options) {
     console.log(`Build ${build.image} (${build.repository}@${build.commit.slice(0, 7)}): ${builds[build.id].ok ? "ok" : "failed"} in ${builds[build.id].seconds}s`);
     if (!builds[build.id].ok) continue;
     for (const boot of prepared.boots.filter((entry) => entry.build === build.id)) {
-      boots[boot.id] = await bootOne(boot, builds[build.id], { temp: options.temp, preloadDir });
+      boots[boot.id] = await bootRetrying(boot, builds[build.id], { temp: options.temp, preloadDir });
       console.log(`Boot ${boot.environment} ${boot.workload}/${boot.container}${boot.side ? ` (${boot.side})` : ""}: ${boots[boot.id].status} in ${boots[boot.id].seconds ?? 0}s`);
     }
     await docker(["rmi", "-f", builds[build.id].tag]);

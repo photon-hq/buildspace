@@ -10,10 +10,10 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import config, { containerSpec, touchedContainers } from "../checks/config.mjs";
 import { workloads } from "../manifest.mjs";
-import { runArgs } from "./boot.mjs";
+import { bootRetrying, runArgs } from "./boot.mjs";
 import { judge, locate, parseEvents, printedError, REFUSED } from "./diagnose.mjs";
 import { checkRule, fakeValue, nkeySeed } from "./fakes.mjs";
-import { imageName, mountedSecrets, publishedImages, repositoryPath, runsNode } from "./images.mjs";
+import { imageBuild, imageName, imageTemplates, mountedSecrets, publishedImages, repositoryPath, runsNode } from "./images.mjs";
 
 const exec = promisify(execFile);
 const PRELOAD = fileURLToPath(new URL("./preload.mjs", import.meta.url));
@@ -401,4 +401,38 @@ test("reverse: a comparison the check cannot make is undecided, never a pass", a
   // The head rejects only the fake made up for the variable the change adds.
   const rejected = { status: "failed", message: "STRIPE_KEY must start with sk_", variables: [{ name: "STRIPE_KEY", state: "invalid" }], guessed: false };
   assert.deepEqual(await kinds({ builds: { b1: { ok: true } }, boots: { w1: { status: "listening" }, w2: rejected } }), [[], ["fake-rejected"]]);
+});
+
+test("an image whose Dockerfile a run-time matrix fills in is built from the Dockerfile in the directory it is named after", () => {
+  const workflows = { "docker.yml": `
+jobs:
+  publish:
+    strategy: { matrix: "\${{ fromJSON(needs.affected.outputs.matrix) }}" }
+    uses: photon-hq/buildspace/.github/workflows/publish-image.yml@0000000000000000000000000000000000000000
+    with: { image: "\${{ matrix.repo }}", dockerfile: "apps/\${{ matrix.name }}/Dockerfile" }
+    secrets:
+      build-secrets: |
+        npm_token=\${{ secrets.GITHUB_TOKEN }}
+` };
+  const paths = ["apps/api/Dockerfile", "apps/web/Dockerfile", "README.md"];
+  const build = imageBuild(publishedImages(workflows), imageTemplates(workflows), paths, "shop-api");
+  assert.deepEqual([build.dockerfile, build.context, build.secrets], ["apps/api/Dockerfile", ".", { npm_token: "packages" }]);
+  assert.equal(imageBuild(publishedImages(workflows), imageTemplates(workflows), paths, "redis"), undefined);
+});
+
+test("a boot that rejects only made-up secrets boots again with them in other shapes", async () => {
+  const boot = { env: { KEY: "hex", PORT: "1" }, fakes: ["KEY"] };
+  const tried = [];
+  // Accepts only base64url, the second shape tried.
+  const boot1 = async (entry) => {
+    tried.push(entry.env.KEY);
+    return /^[A-Za-z0-9_-]{43}$/.test(entry.env.KEY) ? { status: "listening" } : { status: "config-error", variables: [{ name: "KEY", state: "invalid" }], guessed: false };
+  };
+  assert.deepEqual(await bootRetrying(boot, {}, {}, boot1), { status: "listening" });
+  assert.equal(tried.length, 3);
+  // A variable it did not make up, or a guess, is not retried.
+  tried.length = 0;
+  const rejected = { status: "config-error", variables: [{ name: "PORT", state: "invalid" }], guessed: false };
+  assert.equal(await bootRetrying(boot, {}, {}, async () => { tried.push(1); return rejected; }), rejected);
+  assert.equal(tried.length, 1);
 });

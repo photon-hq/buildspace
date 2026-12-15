@@ -11,7 +11,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, matchesGlob } from "node:path";
 import { ENVIRONMENTS } from "../../package-consumers/consumers.mjs";
 import { parseYaml } from "../../blocks/check-production-dependencies/lockfiles.mjs";
+import { covers, dirsFor } from "../code.mjs";
 import { CONFIG_PATH } from "../config.mjs";
+import { imageName } from "../config-check/images.mjs";
 import { checkoutManifest, renderEnvironment, workloads } from "../manifest.mjs";
 import { authorize, meshIndex, resolveUrl, serviceFacts } from "../policy.mjs";
 import { ROOTS } from "../running.mjs";
@@ -26,11 +28,25 @@ export function runs(file, role, roles = {}) {
   return !claimed.length || (Boolean(role) && claimed.some(([name]) => name === role));
 }
 
+/**
+ * Which files a workload runs: by its role when the config maps roles, else
+ * by the code its images build (code.mjs). `known` is false when neither
+ * tells, and every file then counts.
+ */
+export function workloadCode(workload, usage, appConfig = {}) {
+  if (Object.keys(appConfig.roles ?? {}).length) {
+    const role = appConfig.workloads?.[workload.name]?.role;
+    return { known: true, runs: (file) => runs(file, role, appConfig.roles) };
+  }
+  const dirs = workload.containers.map((container) => dirsFor(usage.code, imageName(container.image))).filter(Boolean).flat();
+  return dirs.length ? { known: true, runs: (file) => covers(dirs, file) } : { known: false, runs: () => true };
+}
+
 /** The RPCs a workload's code calls, by proto service: Map<service, Map<rpc, sites>>. */
-function callsOf(usage, role, roles) {
+function callsOf(usage, runsFile) {
   const calls = new Map();
   for (const { rpc, sites } of usage.uses?.rpcs ?? []) {
-    const mine = sites.filter((site) => runs(site.file, role, roles));
+    const mine = sites.filter((site) => runsFile(site.file));
     if (!mine.length) continue;
     const service = serviceOf(rpc);
     if (!calls.has(service)) calls.set(service, new Map());
@@ -79,11 +95,14 @@ export function evaluateApp({ index, baseline, environment, app, workloads: list
   const findings = new Map();
   const inconclusive = new Map();
   const add = (map, finding) => { if (!map.has(finding.key)) map.set(finding.key, finding); };
+  // A repository that builds several images, none of which this workload is known to run: which calls are its is unknown.
+  const images = Object.keys(usage.code?.dockerfiles ?? {}).length;
   for (const workload of list) {
     const principal = `cluster.local/ns/${workload.namespace}/sa/${workload.serviceAccount}`;
-    const role = appConfig.workloads?.[workload.name]?.role;
+    const code = workloadCode(workload, usage, appConfig);
+    const unattributed = !code.known && images > 1;
     const base = { app, environment, workload: workload.name, principal };
-    for (const [service, rpcs] of callsOf(usage, role, appConfig.roles)) {
+    for (const [service, rpcs] of callsOf(usage, code.runs)) {
       const { untraced, targets } = targetsOf(usage, service, workload);
       if (untraced) {
         const [rpc, sites] = rpcs.entries().next().value;
@@ -116,7 +135,8 @@ export function evaluateApp({ index, baseline, environment, app, workloads: list
             reason: result.reason, location: at(sites[0]), sites: sites.length,
             key: `${environment}/${principal}->${resolved.key}${rpc}`,
           };
-          add(result.decision === "deny" ? findings : inconclusive, { kind: result.decision === "deny" ? "not-allowed" : "policy-undecided", ...finding });
+          if (result.decision === "deny" && unattributed) add(inconclusive, { ...finding, kind: "code-unattributed", key: `${environment}/${app}/unattributed${rpc}` });
+          else add(result.decision === "deny" ? findings : inconclusive, { kind: result.decision === "deny" ? "not-allowed" : "policy-undecided", ...finding });
         }
       }
     }
@@ -200,9 +220,9 @@ async function reverse(ctx, deps) {
       const deployment = ctx.deployments[environment]?.[app];
       const old = renderedBefore.get(app);
       if (!deployment) continue;
-      // After the change it does not build: what it calls cannot be checked.
+      // After the change it does not build: what it calls cannot be checked. One that did not build before either is not this change's.
       if (!Array.isArray(objects)) {
-        inconclusive.push({ kind: "app-unrendered", key: `${environment}/${app}`, app, environment, reason: objects?.error ?? "not in application-manifest" });
+        if (!old?.error) inconclusive.push({ kind: "app-unrendered", key: `${environment}/${app}`, app, environment, reason: objects?.error ?? "not in application-manifest" });
         continue;
       }
       if (!Array.isArray(old)) continue;
@@ -327,6 +347,10 @@ const GUIDANCE = {
   "callee-unrendered": (finding) => ({
     problem: `\`${finding.variable}\` names ${(finding.reason ?? "").replace(/^no Service /, "")}, and ${(finding.failed ?? []).join(", ")} did not render in ${finding.environment}`,
     action: "Fix the kustomize build of those apps, or exempt this finding",
+  }),
+  "code-unattributed": (finding) => ({
+    problem: `${finding.environment} ${finding.service} does not allow ${finding.app}'s \`${finding.workload}\` to call \`${finding.rpc}\`, and which of the repository's images that workload runs is unknown, so whether it makes this call is too`,
+    action: `Publish the image through buildspace's publish-image.yml, or map roles in ${CONFIG_PATH}`,
   }),
   "policy-undecided": (finding) => ({
     problem: `Whether ${finding.service} lets \`${finding.principal}\` call \`${finding.rpc}\` depends on what the manifest cannot tell${finding.policy ? ` (\`${finding.policy}\`)` : ""}${finding.reason ? `: ${finding.reason}` : ""}`,

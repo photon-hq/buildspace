@@ -11,7 +11,7 @@ import { CHECKS } from "./checks/index.mjs";
 import { callAllowlist } from "./checks/call-allowlist.mjs";
 import runningCommit from "./checks/running-commit.mjs";
 import {
-  annotations, checkContext, collect, isBlocking, MARKER, plan, publishComment, renderComment, runCheck,
+  annotations, checkContext, collect, groupRows, isBlocking, MARKER, plan, publishComment, renderComment, runCheck,
 } from "./compat.mjs";
 import { exempts, parseConfig } from "./config.mjs";
 import { ARGO, confirmed, deployedDigestsMatch, HISTORY, runningCommits } from "./running.mjs";
@@ -473,4 +473,14 @@ test("the command line can run produce, which imports this module back", async (
   // Node exits with 13 when a top-level await never settles.
   assert.equal(error.code, 1);
   assert.match(error.stderr, /offline/);
+});
+
+test("the comment merges rows of a check asking for the same action and folds undecided results; the summary keeps them all", () => {
+  const rows = [1, 2, 3].map((n) => ["Calls", `a${n}.ts`, { problem: `p${n}`, action: "same" }]).concat([["Calls", "b.ts", { problem: "q", action: "other" }], ["Config", "c.ts", { problem: "r", action: "same" }]]);
+  assert.deepEqual(groupRows(rows).map(([title, location, { problem }]) => [title, location, problem]),
+    [["Calls", "a1.ts", "p1 (and 2 more like it, listed in the job summary)"], ["Calls", "b.ts", "q"], ["Config", "c.ts", "r"]]);
+  const record = { problems: [], checks: [{ title: "Calls", status: "passed", findings: [], inconclusive: [1, 2, 3].map((n) => ({ location: `a${n}.ts`, problem: "p", action: "same" })) }] };
+  const comment = renderComment(record);
+  assert.match(comment, /passed, 3 not blocking yet[\s\S]*<details><summary>3 undecided<\/summary>[\s\S]*and 2 more like it/);
+  assert.equal((renderComment(record, { group: false }).match(/Undecided: p/g) ?? []).length, 3);
 });

@@ -31,7 +31,7 @@ export const parseObjects = (text) => parseAllDocuments(text).map((doc) => doc.t
 /**
  * Every app of `environment` in the application-manifest checkout `dir`: its
  * directory under the environment's root, built with kustomize. An app that
- * does not build (lago needs helm) maps to `{ error }`. `root` overrides the
+ * does not build maps to `{ error }`; Helm charts build through `helm`. `root` overrides the
  * environment's directory, for replaying a manifest from before a move.
  */
 export async function renderEnvironment(dir, environment, { root = ROOTS[environment], kustomize = "kustomize" } = {}) {
@@ -41,7 +41,7 @@ export async function renderEnvironment(dir, environment, { root = ROOTS[environ
     .map((entry) => entry.name).sort();
   const built = await mapLimit(apps, cpus().length, async (app) => {
     try {
-      const { stdout } = await exec(kustomize, ["build", join(dir, root, app)], { maxBuffer: 256 * 1024 * 1024 });
+      const { stdout } = await exec(kustomize, ["build", "--enable-helm", join(dir, root, app)], { maxBuffer: 256 * 1024 * 1024 });
       return parseObjects(stdout);
     } catch (error) {
       // No kustomize at all fails every app alike: not an app's problem.
