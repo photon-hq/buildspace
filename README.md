@@ -938,10 +938,14 @@ An organization ruleset requires it on pull requests. A repository's
   promoting. Once a check is required, an invalid `.github/compat.yaml` fails
   too, and so does a promotion whose report did not finish.
 - Each finding gives the location, the problem and what to do. Findings in the
-  repository's own files are also annotated on the diff. In the comment, three
-  or more hints or undecided rows of a check that ask for the same thing are
-  merged into one that lists their locations, and undecided rows are folded;
-  what blocks is listed row by row. Each job's summary lists every row, uncut.
+  repository's own files are also annotated on the diff. The comment opens with
+  a sentence on what was found and a numbered list of what to do, then each
+  check's findings, with what the checks could not decide folded at the end.
+  Findings that share a sentence (one principal denied several RPCs, one fake
+  rejected by several workloads) are one line that lists what differs and where;
+  three or more others of a check that ask for the same thing are merged too,
+  except what blocks. Each job's summary lists every result as a row, uncut,
+  with the commits each service runs.
 - Which code a workload runs follows from its image: the Dockerfile its
   `publish-image.yml` job names builds one workspace package (the one a
   `pnpm --filter`, `--scope` or `turbo prune` in it names, else the nearest

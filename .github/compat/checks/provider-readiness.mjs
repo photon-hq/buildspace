@@ -182,7 +182,7 @@ export function providerReadiness(overrides = {}) {
       const usage = deps.loadUsage(ctx);
       if (!usage) return { inconclusive: [{ kind: "usage-unavailable", repository: ctx.repository, sha: ctx.commit }] };
       const out = { findings: [], inconclusive: [], unmet: [] };
-      for (const gap of usageGaps(usage)) out.inconclusive.push({ kind: "usage-gap", key: `${gap.gap}/${gap.package ?? gap.service ?? gap.module ?? ""}`, ...gap, location: siteOf(gap).location });
+      for (const gap of usageGaps(usage)) out.inconclusive.push({ ...gap, kind: "usage-gap", key: `${gap.gap}/${gap.package ?? gap.service ?? gap.module ?? ""}`, location: siteOf(gap).location });
       for (const environment of ctx.environments) {
         await protoFindings(ctx, deps, usage, environment, out);
         await restateFindings(ctx, deps, usage, environment, out);
@@ -226,6 +226,12 @@ const GUIDANCE = {
   "restate-service-unseen": (finding) => ({
     problem: `No app running in ${finding.environment} is seen to define Restate service \`${finding.service}\`, which the code calls${finding.unavailable?.length ? `; usage lists not read: ${finding.unavailable.join(", ")}` : ""}`,
     action: "Check that the service is deployed there, or re-run if usage lists were not read",
+    group: {
+      key: `restate-service-unseen ${finding.environment} ${(finding.unavailable ?? []).join(",")}`,
+      summary: `No app running in ${finding.environment} is seen to define these Restate services, which the code calls${finding.unavailable?.length ? ` (usage lists not read: ${finding.unavailable.join(", ")})` : ""}`,
+      item: finding.key?.split("/")[2] ?? finding.service,
+      action: "Check that they are deployed there, or re-run if usage lists were not read",
+    },
   }),
   "restate-unread": (finding) => ({
     problem: `Every running app seen to define Restate service \`${finding.service}\` serves \`${finding.handler}\`, which the code calls; usage lists not read: ${(finding.unavailable ?? []).join(", ")}`,
@@ -259,6 +265,7 @@ const GUIDANCE = {
   }),
   "usage-gap": (finding) => ({
     problem: `The usage list cannot see some uses: ${finding.gap}${finding.package ? ` in \`${finding.package}\`` : ""}`,
+    group: { key: `usage-gap ${finding.gap} ${finding.package ?? ""}`, summary: `The usage list cannot see some uses: ${finding.gap}${finding.package ? ` in \`${finding.package}\`` : ""}` },
     action: finding.gap === "manifest-missing" ? "Release the wrapper again with Buildspace so it ships dist/proto-usage.json, and upgrade to it" : "See .github/compat/proto-usage for what the gap means",
   }),
 };

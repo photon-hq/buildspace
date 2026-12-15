@@ -199,3 +199,10 @@ test("applies to a service repository, not to application-manifest", () => {
   assert.equal(check().applies({ apps: [] }), false);
   assert.equal(check().applies({ apps: ["x"], manifest: { base: "a", head: "b" } }), false);
 });
+
+test("a usage gap stays a usage gap, whatever kind of Restate call it is about", async () => {
+  const usage = usageOf();
+  usage.gaps = [{ gap: "restate-service-unresolved", kind: "workflow", handler: "run", service: null, sites: [{ file: "src/q.ts", line: 9 }] }];
+  const result = await check(usage, {}).evaluate(context());
+  assert.deepEqual(result.inconclusive.map(({ kind, gap, location }) => [kind, gap, location]), [["usage-gap", "restate-service-unresolved", "src/q.ts:9"]]);
+});
