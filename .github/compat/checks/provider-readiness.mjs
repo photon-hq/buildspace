@@ -99,7 +99,14 @@ async function protoFindings(ctx, deps, usage, environment, out) {
   }
 }
 
-/** Restate: each handler called must be served by every running commit that defines its service. */
+// A namespaced name (`*-orders`) and a literal one (`orders`) are different services at runtime.
+const sameService = (a, b) => a.service === b.service && !a.namespaced === !b.namespaced;
+
+/**
+ * Restate: each handler called must be served by every running commit that defines its service,
+ * and by this commit when it defines the service itself (the two ship together, as a proto module
+ * the repository provides does, so its own running commits are not read).
+ */
 async function restateFindings(ctx, deps, usage, environment, out) {
   const calls = usage.uses?.restate ?? [];
   if (!calls.length) return;
@@ -125,15 +132,19 @@ async function restateFindings(ctx, deps, usage, environment, out) {
       out.inconclusive.push({ kind: "restate-service-from-env", key: `${environment}/restate/${call.serviceEnv}/${call.handler}`, ...where, variable: call.serviceEnv });
       continue;
     }
+    const own = (usage.provides?.restate ?? []).filter((definition) => sameService(definition, call));
+    const serving = definitions.filter((definition) => sameService(definition, call));
     // A generic call whose method the analysis cannot read names no handler to look for.
     if (call.handler === null) {
+      if (own.length && !serving.length) continue;
       out.inconclusive.push({ kind: "restate-handler-unread", key: `${environment}/restate/${call.namespaced ? "*-" : ""}${call.service}/?/${where.location ?? ""}`, ...where });
       continue;
     }
-    // A namespaced name (`*-orders`) and a literal one (`orders`) are different services at runtime.
-    const serving = definitions.filter((definition) => definition.service === call.service && !definition.namespaced === !call.namespaced);
     const key = `${environment}/restate/${call.namespaced ? "*-" : ""}${call.service}/${call.handler}`;
+    const undefinedHere = own.find((definition) => !definition.handlers?.includes(call.handler));
+    if (undefinedHere) out.findings.push({ kind: "restate-handler-undefined", key: `${key}#own`, ...where, handlers: undefinedHere.handlers });
     if (!serving.length) {
+      if (own.length) continue;
       out.inconclusive.push({ kind: "restate-service-unseen", key, ...where, unavailable });
       continue;
     }
@@ -141,7 +152,7 @@ async function restateFindings(ctx, deps, usage, environment, out) {
     if (lacking) {
       out.findings.push({ kind: "restate-handler-missing", key, ...where, app: lacking.app, sha: lacking.sha, repository: lacking.repository, handlers: lacking.handlers, ...(unavailable.length && { unavailable }) });
       out.unmet.push({ type: "provider-has", environment, restate: call.service, handler: call.handler });
-    } else if (unavailable.length) out.inconclusive.push({ kind: "restate-unread", key, ...where, unavailable });
+    } else if (unavailable.length && !own.length) out.inconclusive.push({ kind: "restate-unread", key, ...where, unavailable });
   }
 }
 
@@ -207,6 +218,10 @@ const GUIDANCE = {
   "restate-handler-missing": (finding) => ({
     problem: `The code calls Restate \`${finding.service}/${finding.handler}\`${via(finding)}; ${finding.environment} runs ${finding.app} at \`${short(finding.sha)}\`, which serves ${finding.service} without it (${(finding.handlers ?? []).map((name) => `\`${name}\``).join(", ") || "no handlers"})`,
     action: `Release ${finding.app} with the handler to ${finding.environment} first`,
+  }),
+  "restate-handler-undefined": (finding) => ({
+    problem: `The code calls Restate \`${finding.service}/${finding.handler}\`${via(finding)}, and this commit defines ${finding.service} without it (${(finding.handlers ?? []).map((name) => `\`${name}\``).join(", ") || "no handlers"})`,
+    action: "Define the handler, or call one the service has",
   }),
   "restate-service-unseen": (finding) => ({
     problem: `No app running in ${finding.environment} is seen to define Restate service \`${finding.service}\`, which the code calls${finding.unavailable?.length ? `; usage lists not read: ${finding.unavailable.join(", ")}` : ""}`,
