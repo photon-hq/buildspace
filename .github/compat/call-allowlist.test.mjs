@@ -272,6 +272,20 @@ test("a call one workload of the code is allowed is undecided for another it is 
   const twoImages = workloads(voice(undefined, worker.replace("image: voice", "image: voice-worker")));
   const byImage = evaluate(twoImages, { usage: { ...twoSites("apps/voice/a.ts", "apps/worker/w.ts"), code } });
   assert.deepEqual([byImage.findings.map(({ kind, workload }) => [kind, workload]), byImage.inconclusive], [[["not-allowed", "voice"]], []]);
+  // An allowance to call another Service says nothing about this one.
+  const other = parseObjects(`
+kind: Service
+metadata: { name: aerial-other, namespace: aerial, labels: { istio.io/use-waypoint: waypoint } }
+spec: { selector: { app: aerial, role: direct }, ports: [{ name: grpc, port: 4050, targetPort: grpc }] }
+---
+kind: AuthorizationPolicy
+metadata: { name: aerial-other-allow, namespace: aerial }
+spec:
+  targetRefs: [{ group: "", kind: Service, name: aerial-other }]
+  rules: [{ from: [{ source: { principals: [cluster.local/ns/aerial/sa/aerial-api] } }] }]`);
+  const elsewhere = evaluateApp({ index: index({ aerial: [...aerial(), ...other, ...workerAllow] }), environment: "staging", app: "voice",
+    workloads: workloads(voice({ AERIAL_URL: "http://aerial-other.aerial:4050" }, worker)), usage: usage([[`${RPC}/UpdateMessage`]]) });
+  assert.deepEqual(elsewhere.findings.map(({ kind, workload, service }) => [kind, workload, service]).filter(([, w]) => w === "voice"), [["not-allowed", "voice", "aerial/aerial-other"]]);
   // A workload whose image is unknown may run none of the denied sites: its allowance proves nothing.
   const unknownImage = workloads(voice(undefined, worker.replace("image: voice", "image: elsewhere")));
   const byUnknown = evaluate(unknownImage, { usage: { ...twoSites("apps/voice/a.ts", "apps/worker/w.ts"), code } });
@@ -417,6 +431,22 @@ test("revoking the last allowance never suggests the worker can still call", asy
   }));
   assert.deepEqual(result.findings.map(({ kind, workload }) => [kind, workload]), [["still-called", "voice-worker"]]);
   assert.deepEqual(result.inconclusive, []);
+});
+
+test("removing a workload's own allowance breaks it, though a sibling is still allowed", async () => {
+  const check = callAllowlist({
+    checkout: async (ctx, ref) => ref,
+    render: async (dir, environment) => environment === "staging" ? rendered({
+      aerial: dir === "base" ? [...aerial([`${RPC}/UpdateMessage`]), ...workerAllow] : [...aerial(), ...workerAllow],
+      voice: voice(undefined, worker),
+    }) : new Map(),
+    usageOf: async () => usage([[`${RPC}/UpdateMessage`]]),
+  });
+  const result = await check.evaluate(fakeCtx({
+    repository: "photon-hq/application-manifest", apps: [], manifest: { base: "base", head: "head" },
+    git: async () => "clusters/photon-staging-usw2/aerial/authorization-policy.yaml\n",
+  }));
+  assert.deepEqual([result.findings.map(({ kind, workload }) => [kind, workload]), result.inconclusive], [[["still-called", "voice"]], []]);
 });
 
 test("a call undecided before a change and denied after it stays undecided", async () => {

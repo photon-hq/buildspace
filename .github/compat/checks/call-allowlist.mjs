@@ -97,7 +97,7 @@ export function evaluateApp({ index, baseline, environment, app, workloads: list
   const findings = new Map();
   const inconclusive = new Map();
   const add = (map, finding) => { if (!map.has(finding.key)) map.set(finding.key, finding); };
-  // A denial is certain unless another workload is allowed the call from every site denied:
+  // A denial is certain unless another workload is allowed the same call (Service and RPC) from every site denied:
   // workloads of one image that split its code at run time (by role) differ only there.
   const siteKey = (site) => `${site.file}:${site.line}`;
   const allowed = new Map();
@@ -139,8 +139,9 @@ export function evaluateApp({ index, baseline, environment, app, workloads: list
           if (result.decision === "allow") {
             // A workload whose code is unknown is credited with no site: it may run none of them.
             if (unattributed) continue;
-            if (!allowed.has(rpc)) allowed.set(rpc, []);
-            allowed.get(rpc).push({ workload: workload.name, sites: new Set(sites.map(siteKey)) });
+            const call = `${resolved.key}${rpc}`;
+            if (!allowed.has(call)) allowed.set(call, []);
+            allowed.get(call).push({ workload: workload.name, sites: new Set(sites.map(siteKey)) });
             continue;
           }
           const finding = {
@@ -156,7 +157,7 @@ export function evaluateApp({ index, baseline, environment, app, workloads: list
     }
   }
   for (const { finding, unattributed, sites } of denied) {
-    const allowedFor = (allowed.get(finding.rpc) ?? [])
+    const allowedFor = (allowed.get(`${finding.service}${finding.rpc}`) ?? [])
       .find((other) => other.workload !== finding.workload && sites.every((site) => other.sites.has(siteKey(site))))?.workload;
     if (unattributed) add(inconclusive, { ...finding, kind: "code-unattributed" });
     else if (allowedFor) add(inconclusive, { ...finding, kind: "allowed-elsewhere", allowedFor });
@@ -290,7 +291,9 @@ async function reverse(ctx, deps) {
         const undecided = new Map(was.inconclusive
           .filter((finding) => finding.kind !== "allowed-elsewhere")
           .map((finding) => [finding.key, finding]));
-        for (const finding of now.findings) {
+        // A workload whose own allowance the change removes is broken, whichever sibling is still allowed.
+        const failing = [...now.findings, ...now.inconclusive.filter((finding) => finding.kind === "allowed-elsewhere").map((finding) => ({ ...finding, kind: "not-allowed" }))];
+        for (const finding of failing) {
           // Undecided before, failing after: whether the change broke it is undecided too.
           if (undecided.has(finding.key) && !was.findings.some((before) => before.key === finding.key)) {
             inconclusive.push({ ...undecided.get(finding.key), key: `${finding.key}@${sha}`, sha, location: undefined });
@@ -302,7 +305,7 @@ async function reverse(ctx, deps) {
           findings.push({ ...finding, kind: finding.kind === "not-allowed" ? "still-called" : "url-broken", key: `${finding.key}@${sha}`, sha, revision, repository: deployment.repository, callerLocation: finding.location, location });
           if (finding.kind === "not-allowed") unmet.push({ type: "not-called", environment, service: app, rpc: finding.rpc });
         }
-        for (const finding of now.inconclusive) if (!known.has(finding.key)) inconclusive.push({ ...finding, sha, location: undefined });
+        for (const finding of now.inconclusive) if (finding.kind !== "allowed-elsewhere" && !known.has(finding.key)) inconclusive.push({ ...finding, sha, location: undefined });
       }
     }
   }
