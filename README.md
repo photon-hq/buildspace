@@ -840,8 +840,9 @@ jobs:
   run computes the version again from the latest release. It needs
   `pull-requests: write` on the stage call; with only `pull-requests: read`,
   which the stage call always needs, the run passes and warns. A title or
-  `Release-As` edit without a push updates the comment on the next rerun (or
-  automatically if the trigger adds `edited`). Leave `announce-version` off where
+  `Release-As` edit updates the comment on the next new event, such as a push
+  or reopening the pull request (a rerun replays the original event payload),
+  or automatically if the trigger adds `edited`. Leave `announce-version` off where
   merging only stages a candidate.
 - **Only the stable version is published.** Upgrading a repository's BuildSpace
   pin to this version stops publishing `X.Y.Z-staging.*` packages and leaves the
