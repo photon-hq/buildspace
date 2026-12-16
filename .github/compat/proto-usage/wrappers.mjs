@@ -165,15 +165,17 @@ export function createWrappers(ctx) {
     return !(isMemberName(id) && memberNameOf(id.parent.parent) && id.parent.parent.expression === id.parent);
   };
   /** A value whose members code we cannot read will use: a plugin handed to a registry. */
-  function escapes(id, decl, pkg) {
-    const call = isCallee(id);
+  function escapes(id, decl, pkg, call) {
     if (call) {
       const returned = checker.getTypeAtLocation(call);
       const awaited = checker.getAwaitedType(returned) ?? returned;
       const declared = (awaited.getSymbol() ?? awaited.aliasSymbol)?.declarations?.[0];
       return !!declared && !!(awaited.flags & ts.TypeFlags.Object) && !real(declared.getSourceFile().fileName).startsWith(pkg.dir + "/");
     }
-    return isValueUse(id) && !ts.isFunctionDeclaration(decl);
+    if (!isValueUse(id) || ts.isFunctionDeclaration(decl)) return false;
+    if (project.published) return true;
+    const value = isMemberName(id) ? id.parent : id;
+    return !confined(value, [], pkg, { budget: 20_000, seen: new Map() });
   }
   /** A package whose members a manifest describes, other than this project and infrastructure. */
   const wrapperPackage = (decl) => {
@@ -190,11 +192,10 @@ export function createWrappers(ctx) {
   // parameters of this project's functions, and what those functions return.
   // Anything else (a list, code we cannot read, a cast, a spread of the value
   // itself, a dynamic key, a function handed on as a value, a module handed on
-  // whole) keeps every member. Decided after the walk, once all names are known.
+  // whole) keeps every member. Names are indexed on first use.
   // ponytail: a published package keeps every member, and so does an export of
   // a module nothing here imports: a runtime may take it.
 
-  const pending = [];
   const LOGICAL = new Set([ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken]);
   // Not `instanceof`: it hands the value to `Symbol.hasInstance`.
   const COMPARISONS = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken,
@@ -210,6 +211,7 @@ export function createWrappers(ctx) {
   let byDecl;
   const imported = new Set();
   const whole = new Set();
+  const readsArguments = new Set();
   function index() {
     if (byDecl) return;
     byDecl = new Map();
@@ -218,6 +220,10 @@ export function createWrappers(ctx) {
       if (ts.isIdentifier(n)) {
         const symbol = aliased(ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n
           ? checker.getShorthandAssignmentValueSymbol(n.parent) : checker.getSymbolAtLocation(n));
+        if (symbol && checker.isArgumentsSymbol(symbol)) {
+          // Arrows capture the enclosing function's arguments.
+          readsArguments.add(ts.findAncestor(n, (node) => ts.isFunctionLike(node) && !ts.isArrowFunction(node)));
+        }
         for (const decl of symbol?.declarations ?? []) if (decl.name !== n) (byDecl.get(decl) ?? byDecl.set(decl, []).get(decl)).push(n);
       }
       if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) {
@@ -282,10 +288,11 @@ export function createWrappers(ctx) {
     const at = skipWrappers(expr);
     const p = at.parent;
     const next = (to, at = path) => confined(to, at, pkg, state);
-    if (ts.isPropertyAccessExpression(p) && p.expression === at) {
+    const member = memberNameOf(p);
+    if (member && p.expression === at) {
       // Another field holds another value.
-      if (path.length) return nameText(p.name) !== path[0] || next(p, path.slice(1));
-      const decls = checker.getSymbolAtLocation(p.name)?.declarations ?? [];
+      if (path.length) return member.text !== path[0] || next(p, path.slice(1));
+      const decls = checker.getSymbolAtLocation(member)?.declarations ?? [];
       return decls.length > 0 && decls.every((d) => real(d.getSourceFile().fileName).startsWith(pkg.dir + "/"));
     }
     if (ts.isVariableDeclaration(p) && p.initializer === at) return bound(p, path, pkg, state);
@@ -295,9 +302,12 @@ export function createWrappers(ctx) {
     // Copied field by field into another object: the fields keep their names.
     if (ts.isSpreadAssignment(p)) return path.length > 0 && next(p.parent);
     if ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression !== at) {
+      const position = p.arguments.indexOf(at);
+      // A preceding spread may consume any number of parameters.
+      if (p.arguments.slice(0, position).some(ts.isSpreadElement)) return false;
       const callee = calleeDecl(p);
       const params = callee?.body ? callee.parameters.filter((param) => !(ts.isIdentifier(param.name) && param.name.text === "this")) : [];
-      const param = params[p.arguments.indexOf(at)];
+      const param = params[position];
       return !!param && !param.dotDotDotToken && bound(param, path, pkg, state);
     }
     if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === at)) {
@@ -320,8 +330,8 @@ export function createWrappers(ctx) {
   function bound(decl, path, pkg, state) {
     if (ts.isParameter(decl)) {
       // Kept on the instance (`constructor(private x)`), or read through `arguments`: not followed.
-      if (ts.isParameterPropertyDeclaration(decl, decl.parent)) return false;
-      if (/\barguments\b/.test(decl.parent.body?.getText() ?? "")) return false;
+      index();
+      if (ts.isParameterPropertyDeclaration(decl, decl.parent) || readsArguments.has(decl.parent)) return false;
     }
     if (ts.isIdentifier(decl.name)) return !!usesOf(decl)?.every((use) => confined(use, path, pkg, state));
     // Destructuring the value itself would take its members unseen; a field other than the one held is another value.
@@ -331,14 +341,6 @@ export function createWrappers(ctx) {
       if (element.dotDotDotToken || !(ts.isIdentifier(key) || ts.isStringLiteral(key))) return false;
       return key.text !== path[0] || bound(element, path.slice(1), pkg, state);
     });
-  }
-
-  /** Settle the values handed on as a whole: what they run is known now that every name has been walked. */
-  function finish() {
-    for (const { id, decl, pkg } of pending) {
-      const value = isMemberName(id) ? id.parent : id;
-      useMembers(id, decl, pkg, !confined(value, [], pkg, { budget: 20_000, seen: new Map() }));
-    }
   }
 
   const reported = new Set();
@@ -359,19 +361,11 @@ export function createWrappers(ctx) {
       }
       return;
     }
-    const deep = escapes(id, decl, pkg);
-    if (deep && !isCallee(id) && !project.published) pending.push({ id, decl, pkg });
-    else useMembers(id, decl, pkg, deep);
-  }
-  /** What the manifest says `decl` uses, at `id`: the member alone, or `deep`, everything it holds. */
-  function useMembers(id, decl, pkg, deep) {
-    const manifest = manifestFor(pkg);
-    const owner = ownerOf(id);
-    const name = `${pkg.name}@${pkg.version}`;
+    const call = isCallee(id);
+    const deep = escapes(id, decl, pkg, call);
     const member = memberKey(decl);
     const { called, members } = closure(manifest.nodes, member, deep);
     const via = `${name}#${member}`;
-    const call = isCallee(id);
     for (const key of members) {
       for (const index of manifest.nodes[key].uses) {
         const entry = manifest.entries[index];
@@ -399,5 +393,5 @@ export function createWrappers(ctx) {
     }
   }
 
-  return { foreignUse, finish, manifestFor, isValueUse, filesOf };
+  return { foreignUse, manifestFor, isValueUse, filesOf };
 }

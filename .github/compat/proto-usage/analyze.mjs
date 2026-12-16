@@ -35,9 +35,7 @@ export function analyzeProject(projectDir, { root = projectDir, manifests = new 
   const ctx = programContext({ program, dir, realRoot, project, manifests, ...graph });
   Object.assign(ctx, indexValues(ctx));
   Object.assign(ctx, createTracer(ctx));
-  const wrappers = createWrappers(ctx);
-  walkUses(ctx, wrappers);
-  wrappers.finish();
+  walkUses(ctx, createWrappers(ctx));
   unresolvedImports(ctx);
   return result();
 }

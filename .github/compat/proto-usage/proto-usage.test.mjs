@@ -296,6 +296,13 @@ export const run = async () => { const d = deps(clients()); return use(d.items);
 const run = (deps: Deps) => { const { name } = deps; if (!deps.items) return name; return deps.items.get(name); };
 const all = { ...clients(), name: "x" };
 export const start = () => run(all);`)), get);
+  // A literal key names a member just as precisely as a dot access.
+  assert.deepEqual(rpcs(usageOf('const c = clients(); c.items["get"]("1");')), get);
+  assert.deepEqual(rpcs(usageOf(`function use(c: Clients) {
+    console.log("invalid arguments");
+    return c.items.get("1");
+  }
+  use(clients());`)), get);
   // Handed on whole, however it gets there, any member may run.
   for (const handOn of [
     `export const registry = [hub.items];`,
@@ -327,6 +334,12 @@ export const start = () => run(all);`)), get);
     ["", { "make.ts": `import { clients } from "./clients.js";\nexport default function make() { return clients(); }`, "main.ts": `import load from "./make.js";\nexport const use = () => load().items.put("1");` }, put],
     ["export const items = hub.items;", { "main.ts": `import { items } from "./clients.js";\ndeclare const register: (value: unknown) => void;\nregister({ items });` }, both],
     ["export const { items } = clients();", { "main.ts": "export {};" }, both],
+    [`function take(c: Clients) { if (c) return () => register(arguments[0]); }\ntake(clients());`, {}, both],
+    [`function use(id: string, enabled: boolean, c: { items: { put(id: string): Promise<string> } }) {
+       if (enabled) c.items.put(id);
+     }
+     const args = ["1", true] as const;
+     use(...args, clients());`, {}, both],
     [`function take(c: Clients) { register(arguments[0]); }\ntake(clients());`, {}, both],
     [`function run(this: void, c: Clients) { register(c); }\nexport const go = () => run(clients());`, {}, both],
     [`class K { static [Symbol.hasInstance](v: unknown) { register(v); return true; } }\nconst c = clients();\nexport const is = () => c instanceof K;`, {}, both],
