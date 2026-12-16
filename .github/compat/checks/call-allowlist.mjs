@@ -137,6 +137,8 @@ export function evaluateApp({ index, baseline, environment, app, workloads: list
         for (const [rpc, sites] of rpcs) {
           const result = authorize(index, resolved, { principal, path: rpc });
           if (result.decision === "allow") {
+            // A workload whose code is unknown is credited with no site: it may run none of them.
+            if (unattributed) continue;
             if (!allowed.has(rpc)) allowed.set(rpc, []);
             allowed.get(rpc).push({ workload: workload.name, sites: new Set(sites.map(siteKey)) });
             continue;

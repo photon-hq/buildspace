@@ -119,7 +119,7 @@ function checkout(files) {
   return root;
 }
 const service = (files) => ({
-  "apps/svc/package.json": pkg("svc", { dependencies: { "@acme/wrapper": "workspace:*" } }),
+  "apps/svc/package.json": pkg("svc", { private: true, dependencies: { "@acme/wrapper": "workspace:*" } }),
   "apps/svc/tsconfig.json": TSCONFIG,
   ...Object.fromEntries(Object.entries(files).map(([path, content]) => [`apps/svc/src/${path}`, content])),
 });
@@ -242,7 +242,7 @@ test("a wrapper value handed on whole brings every member it holds", () => {
   assert.deepEqual(rpcs(extractUsage(root)), ["/acme.v1.AcmeService/Put"]);
 });
 
-test("a wrapper's own client kept under its type is followed to its calls; in a list or an argument it may run anything", () => {
+test("a wrapper's client that stays in this project's code runs only what is called on it; handed on, it may run anything", () => {
   const hub = `
 export interface Items { get(id: string): Promise<string>; put(id: string): Promise<string> }
 export interface Hub { items: Items }
@@ -251,23 +251,33 @@ export function createHub(options: Options): Hub {
   return { items: { get: (id) => acme.get(id), put: (id) => acme.put(id) } };
 }
 `;
-  const usageOf = (main) => extractUsage(linked(checkout({
+  const usageOf = (main, files = {}) => extractUsage(linked(checkout({
     ...WRAPPER,
     "packages/wrapper/src/index.ts": WRAPPER["packages/wrapper/src/index.ts"] + hub,
-    ...service({ "main.ts": `import { createHub, type Items } from "@acme/wrapper";\nconst hub = createHub({ baseUrl: process.env.ACME_URL! });\n${main}` }),
-  })));
-  const kept = usageOf(`interface Clients { items: Items }
+    ...service({
+      "clients.ts": `import { createHub, type Items } from "@acme/wrapper";
+const hub = createHub({ baseUrl: process.env.ACME_URL! });
+export interface Clients { items: Items }
 export const clients = (): Clients => ({ items: hub.items });
-export const run = (c: Clients) => c.items.get("1");`);
-  assert.deepEqual(rpcs(kept), ["/acme.v1.AcmeService/Get"]);
-  // Handed to a function of our own, it is still followed by type.
-  assert.deepEqual(rpcs(usageOf(`interface Clients { items: Items }
-const clients = (): Clients => ({ items: hub.items });
-const use = (c: Clients) => c.items.get("1");
-use(clients());`)), ["/acme.v1.AcmeService/Get"]);
-  // Handed to code we cannot read, however it gets there, any member may run.
+export type Narrow = Pick<Items, "get">;
+declare const register: (value: unknown) => void;
+${main}`,
+      "main.ts": `import "./clients.js";`,
+      ...files,
+    }),
+  })));
+  const get = ["/acme.v1.AcmeService/Get"];
   const both = ["/acme.v1.AcmeService/Get", "/acme.v1.AcmeService/Put"];
-  const opaque = `interface Clients { items: Items }\ndeclare const register: (value: Clients | Items | Items[]) => void;\nconst clients = (): Clients => ({ items: hub.items });\n`;
+  // Through a field, a variable, a narrower type and a parameter, only `get` is called.
+  assert.deepEqual(rpcs(usageOf(`const use = (items: Narrow) => items.get("1");
+const deps = (c: Clients): { items: Narrow } => ({ items: c.items });
+export const run = async () => { const d = deps(clients()); return use(d.items); };`)), get);
+  // Destructured for another field, spread into another object, tested: still only `get`.
+  assert.deepEqual(rpcs(usageOf(`interface Deps { items: Items; name: string }
+const run = (deps: Deps) => { const { name } = deps; if (!deps.items) return name; return deps.items.get(name); };
+const all = { ...clients(), name: "x" };
+export const start = () => run(all);`)), get);
+  // Handed on whole, however it gets there, any member may run.
   for (const handOn of [
     `export const registry = [hub.items];`,
     `register({ items: hub.items });`,
@@ -277,8 +287,17 @@ use(clients());`)), ["/acme.v1.AcmeService/Get"]);
     `const items: Items = hub.items;\nregister(items);`,
     `const items: Items = hub.items;\nexport const registry = [items];`,
     `register(clients());`,
-    `export const items = hub.items;`,
-  ]) assert.deepEqual(rpcs(usageOf(opaque + handOn)), both, handOn);
+    `const registry: Items[] = [];\nregistry.push(hub.items);`,
+    `const kept = new Map<string, Items>();\nkept.set("a", hub.items);`,
+    `function consume(c: { put(id: string): Promise<string> }) { return c.put("1"); }\nconsume(hub.items);`,
+    `const frozen: Readonly<Clients> = clients();\nregister(frozen);`,
+    `const { items } = clients();\nregister(items);`,
+    `const all = { ...hub.items };\nexport const use = () => all.get("1");`,
+    `const { items: { ...rest } } = clients();\nexport const use = () => rest.get("1");`,
+    `register(clients);`,
+  ]) assert.deepEqual(rpcs(usageOf(handOn)), both, handOn);
+  // Exported from a module nothing imports, it may be taken by what runs the module.
+  assert.deepEqual(rpcs(usageOf("", { "main.ts": `import { createHub } from "@acme/wrapper";\nexport const items = createHub({ baseUrl: process.env.ACME_URL! }).items;` })), both);
 });
 
 test("a published wrapper's manifest is read from its dist", () => {

@@ -271,6 +271,10 @@ spec:
   const twoImages = workloads(voice(undefined, worker.replace("image: voice", "image: voice-worker")));
   const byImage = evaluate(twoImages, { usage: { ...twoSites("apps/voice/a.ts", "apps/worker/w.ts"), code } });
   assert.deepEqual([byImage.findings.map(({ kind, workload }) => [kind, workload]), byImage.inconclusive], [[["not-allowed", "voice"]], []]);
+  // A workload whose image is unknown may run none of the denied sites: its allowance proves nothing.
+  const unknownImage = workloads(voice(undefined, worker.replace("image: voice", "image: elsewhere")));
+  const byUnknown = evaluate(unknownImage, { usage: { ...twoSites("apps/voice/a.ts", "apps/worker/w.ts"), code } });
+  assert.deepEqual([byUnknown.findings.map(({ kind, workload }) => [kind, workload]), byUnknown.inconclusive], [[["not-allowed", "voice"]], []]);
 });
 
 test("calls are checked per workload through the variable it sets; roles narrow the code a workload runs", () => {

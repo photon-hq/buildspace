@@ -1030,10 +1030,12 @@ callee Services leaves it undecided.
   (`code-unattributed`) under the denial's own key. So is a call denied to one
   workload when another workload, running every denied site, is allowed it
   (`allowed-elsewhere`): which of them runs that code decides.
-- A wrapper's own client in a slot typed as that client is followed to the
-  calls made on it. Wherever a value holding one is handed to code that cannot
-  be read (a function with no body in the repository, or a list), any of the
-  client's members may run.
+- A wrapper's client that stays in the repository's own code counts only the
+  members called on it. It is followed through variables, object fields,
+  parameters and return values of the repository's own functions; handed on in
+  any other way (a list, a function with no body in the repository, a cast, an
+  export nothing imports), or kept by a published package, any of its members
+  may run.
 
 #### Provider readiness
 

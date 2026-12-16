@@ -20,7 +20,10 @@ export function analyzeProject(projectDir, { root = projectDir, manifests = new 
   const dir = realpathSync(projectDir);
   const realRoot = realpathSync(root);
   const project = packageOf(join(dir, "package.json"));
-  project.deps = dependencyNames(JSON.parse(readFileSync(join(dir, "package.json"), "utf8")));
+  const manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+  project.deps = dependencyNames(manifest);
+  // Others may use what a published package exports, in ways this analysis does not see.
+  project.published = !manifest.private;
   const graph = memberGraph();
   const result = () => ({ project, nodes: graph.nodes, entries: graph.entries, satisfied: graph.satisfied });
 
@@ -32,7 +35,9 @@ export function analyzeProject(projectDir, { root = projectDir, manifests = new 
   const ctx = programContext({ program, dir, realRoot, project, manifests, ...graph });
   Object.assign(ctx, indexValues(ctx));
   Object.assign(ctx, createTracer(ctx));
-  walkUses(ctx, createWrappers(ctx));
+  const wrappers = createWrappers(ctx);
+  walkUses(ctx, wrappers);
+  wrappers.finish();
   unresolvedImports(ctx);
   return result();
 }

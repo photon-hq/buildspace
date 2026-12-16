@@ -14,7 +14,7 @@ const DEFINITIONS = { ServiceDefinition: "service", VirtualObjectDefinition: "ob
 /** Record what the sources of `ctx` use and provide, into its member graph. */
 export function walkUses(ctx, wrappers) {
   const { program, checker, sources, record, node, site, sdkOf, aliased, inPackage, isOwnDecl, calleeDecl, calleeName, trace, transportOrigins } = ctx;
-  const { foreignUse, handedOn, manifestFor, isValueUse } = wrappers;
+  const { foreignUse, manifestFor, isValueUse } = wrappers;
 
   const isMessageType = (type) => !!type && (type.isUnion() ? type.types : [type]).some((part) => part.getProperty?.("$typeName"));
   const messagesOfType = (type) => (type.isUnion() ? type.types : [type]).flatMap((part) => {
@@ -203,13 +203,6 @@ export function walkUses(ctx, wrappers) {
         if (ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n) reference(n, checker.getShorthandAssignmentValueSymbol(n.parent));
       }
       if (ts.isCallExpression(n)) handleCall(n);
-      // Handed to code we cannot read: a function with no body here (not the language's own), or a list.
-      if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
-        const decl = calleeDecl(n);
-        const unread = !decl || !(isOwnDecl(decl) && decl.body) && !program.isSourceFileDefaultLibrary(decl.getSourceFile());
-        if (unread) for (const arg of n.arguments ?? []) handedOn(arg);
-      }
-      if (ts.isArrayLiteralExpression(n)) for (const element of n.elements) handedOn(ts.isSpreadElement(element) ? element.expression : element);
       if ((ts.isSpreadAssignment(n) || ts.isSpreadElement(n)) && isMessageType(checker.getTypeAtLocation(n.expression))) wholeMessage(n.expression);
       if (ts.isElementAccessExpression(n) && !memberNameOf(n) && !ts.isNumericLiteral(n.argumentExpression)) dynamicMember(n);
       // An object literal implementing an interface declared here: the interface member reaches the implementation.
