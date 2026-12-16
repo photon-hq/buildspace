@@ -1028,11 +1028,12 @@ callee Services leaves it undecided.
   role claims runs only in that role's workloads. A denied call in a repository
   of several images, by a workload whose image's code is unknown, is undecided
   (`code-unattributed`) under the denial's own key. So is a call denied to one
-  workload but allowed to another that may run the same code
-  (`allowed-elsewhere`): which of them runs it decides.
-- A wrapper's own client kept in a field or variable typed as that client is
-  followed to the calls made on it; in a list, an argument or an untyped slot,
-  any of its members may run.
+  workload when another workload, running every denied site, is allowed it
+  (`allowed-elsewhere`): which of them runs that code decides.
+- A wrapper's own client in a slot typed as that client is followed to the
+  calls made on it. Wherever a value holding one is handed to code that cannot
+  be read (a function with no body in the repository, or a list), any of the
+  client's members may run.
 
 #### Provider readiness
 

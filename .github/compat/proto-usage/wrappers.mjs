@@ -80,7 +80,7 @@ function callsServices(pkgDir, cache, path = []) {
  * tracer; `satisfied` collects the deferred entries a call here fills.
  */
 export function createWrappers(ctx) {
-  const { program, checker, project, manifests, record, site, trace, transportOrigins, satisfied } = ctx;
+  const { program, checker, project, manifests, record, site, trace, transportOrigins, satisfied, isOwnDecl } = ctx;
 
   let byPackage;
   const filesOf = (pkgDir) => {
@@ -177,28 +177,61 @@ export function createWrappers(ctx) {
     const call = isCallee(id);
     if (call) return typeIn(checker.getTypeAtLocation(call), pkg).inside === false;
     if (!isValueUse(id) || ts.isFunctionDeclaration(decl)) return false;
-    // A client of the package's own class or interface, put in a field or variable typed as
-    // that client (`subscriptions: billing.subscriptions`): the calls made on it resolve to its
-    // members wherever they happen. In a list, an argument or an untyped slot it may run anything.
+    // A client of the package's own class or interface, in a slot typed as that client
+    // (`subscriptions: billing.subscriptions`): the calls made on it resolve to its members
+    // wherever they happen, and handing it to code we cannot read is caught there (handedOn).
     const value = isMemberName(id) ? id.parent : id;
-    if (!ts.isPropertyAssignment(value.parent) && !ts.isVariableDeclaration(value.parent)) return true;
-    let outer = value;
-    while (ts.isPropertyAssignment(outer.parent) || ts.isObjectLiteralExpression(outer.parent)) outer = outer.parent;
-    if (ts.isCallLikeExpression(outer.parent) || ts.isArrayLiteralExpression(outer.parent)) return true;
     const own = typeIn(checker.getTypeAtLocation(value), pkg);
-    if (!own.inside || !(own.symbol.flags & (ts.SymbolFlags.Class | ts.SymbolFlags.Interface))) return true;
+    if (!own.inside || !isClient(own.symbol)) return true;
     const held = checker.getContextualType(value);
     return !held || typeIn(held, pkg).symbol !== own.symbol;
+  }
+  const isClient = (symbol) => !!(symbol?.flags & (ts.SymbolFlags.Class | ts.SymbolFlags.Interface));
+  /** A package whose members a manifest describes, other than this project and infrastructure. */
+  const wrapperPackage = (decl) => {
+    const pkg = packageOf(real(decl.getSourceFile().fileName));
+    return pkg?.name && !INFRA.test(pkg.name) && pkg.dir !== project.dir ? pkg : undefined;
+  };
+
+  /**
+   * `expr` handed to code we cannot read (an argument of a function without a body
+   * here, or an element of a list): any member of a wrapper's client its type holds,
+   * in its own fields up to three deep, may run.
+   * ponytail: a client reaching unread code only through a module's exports is not seen.
+   */
+  function handedOn(expr) {
+    const seen = new Set();
+    const walk = (type, depth) => {
+      if (depth < 0 || seen.has(type)) return;
+      seen.add(type);
+      if (type.isUnionOrIntersection()) return type.types.forEach((part) => walk(part, depth));
+      if (!(type.flags & ts.TypeFlags.Object)) return;
+      const symbol = type.getSymbol() ?? type.aliasSymbol;
+      const decl = symbol?.declarations?.[0];
+      if (!decl) return;
+      // Promise<T>, T[], Map<K, V>: what they hold.
+      if (program.isSourceFileDefaultLibrary(decl.getSourceFile())) {
+        if (type.objectFlags & ts.ObjectFlags.Reference) for (const arg of checker.getTypeArguments(type)) walk(arg, depth);
+        return;
+      }
+      if (isOwnDecl(decl)) {
+        if (!callable(type)) for (const property of type.getProperties()) walk(checker.getTypeOfSymbol(property), depth - 1);
+        return;
+      }
+      const pkg = isClient(symbol) && wrapperPackage(decl);
+      if (pkg && manifestFor(pkg)?.nodes) useMembers(expr, decl, pkg, true);
+    };
+    walk(checker.getTypeAtLocation(expr), 3);
   }
 
   const reported = new Set();
   /** A name `id` that means `decl` of another package: what its manifest says that member uses, or a gap. */
   function foreignUse(id, decl) {
-    const pkg = packageOf(real(decl.getSourceFile().fileName));
-    if (!pkg?.name || INFRA.test(pkg.name) || pkg.dir === project.dir) return;
-    const owner = ownerOf(id);
+    const pkg = wrapperPackage(decl);
+    if (!pkg) return;
     const manifest = manifestFor(pkg);
     const name = `${pkg.name}@${pkg.version}`;
+    const owner = ownerOf(id);
     if (!manifest?.nodes) {
       // On every member that reaches it, so a consumer of any one of them inherits the gap.
       if (isWrapper(pkg.dir) && !reported.has(`${name} ${owner}`)) {
@@ -209,8 +242,15 @@ export function createWrappers(ctx) {
       }
       return;
     }
+    useMembers(id, decl, pkg, escapes(id, decl, pkg));
+  }
+  /** What the manifest says `decl` uses, at `id`: the member alone, or `deep`, everything it holds. */
+  function useMembers(id, decl, pkg, deep) {
+    const manifest = manifestFor(pkg);
+    const owner = ownerOf(id);
+    const name = `${pkg.name}@${pkg.version}`;
     const member = memberKey(decl);
-    const { called, members } = closure(manifest.nodes, member, escapes(id, decl, pkg));
+    const { called, members } = closure(manifest.nodes, member, deep);
     const via = `${name}#${member}`;
     const call = isCallee(id);
     for (const key of members) {
@@ -240,5 +280,5 @@ export function createWrappers(ctx) {
     }
   }
 
-  return { foreignUse, manifestFor, isValueUse, filesOf };
+  return { foreignUse, handedOn, manifestFor, isValueUse, filesOf };
 }

@@ -260,9 +260,25 @@ export function createHub(options: Options): Hub {
 export const clients = (): Clients => ({ items: hub.items });
 export const run = (c: Clients) => c.items.get("1");`);
   assert.deepEqual(rpcs(kept), ["/acme.v1.AcmeService/Get"]);
-  assert.deepEqual(rpcs(usageOf(`export const registry = [hub.items];`)), ["/acme.v1.AcmeService/Get", "/acme.v1.AcmeService/Put"]);
-  assert.deepEqual(rpcs(usageOf(`declare const register: (value: unknown) => void;\nregister({ items: hub.items });`)), ["/acme.v1.AcmeService/Get", "/acme.v1.AcmeService/Put"]);
-  assert.deepEqual(rpcs(usageOf(`export const items = hub.items;`)), ["/acme.v1.AcmeService/Get", "/acme.v1.AcmeService/Put"]);
+  // Handed to a function of our own, it is still followed by type.
+  assert.deepEqual(rpcs(usageOf(`interface Clients { items: Items }
+const clients = (): Clients => ({ items: hub.items });
+const use = (c: Clients) => c.items.get("1");
+use(clients());`)), ["/acme.v1.AcmeService/Get"]);
+  // Handed to code we cannot read, however it gets there, any member may run.
+  const both = ["/acme.v1.AcmeService/Get", "/acme.v1.AcmeService/Put"];
+  const opaque = `interface Clients { items: Items }\ndeclare const register: (value: Clients | Items | Items[]) => void;\nconst clients = (): Clients => ({ items: hub.items });\n`;
+  for (const handOn of [
+    `export const registry = [hub.items];`,
+    `register({ items: hub.items });`,
+    `register(({ items: hub.items }));`,
+    `register({ items: hub.items } satisfies Clients);`,
+    `register({ items: hub.items } as Clients);`,
+    `const items: Items = hub.items;\nregister(items);`,
+    `const items: Items = hub.items;\nexport const registry = [items];`,
+    `register(clients());`,
+    `export const items = hub.items;`,
+  ]) assert.deepEqual(rpcs(usageOf(opaque + handOn)), both, handOn);
 });
 
 test("a published wrapper's manifest is read from its dist", () => {

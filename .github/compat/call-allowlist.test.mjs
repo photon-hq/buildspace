@@ -258,6 +258,19 @@ spec:
   const split = check(workerAllow);
   assert.deepEqual([split.findings, split.inconclusive.map(({ kind, workload, allowedFor, key }) => [kind, workload, allowedFor, key])],
     [[], [["allowed-elsewhere", "voice", "voice-worker", denied.findings[0].key]]]);
+  // The allowed workload must run the denied site: by roles, or by the code its image builds.
+  const twoSites = (a, w) => ({ ...usage([]), uses: { rpcs: [{ rpc: `${RPC}/UpdateMessage`, sites: [{ file: a, line: 1 }, { file: w, line: 1 }] }] } });
+  const evaluate = (list, extra) => evaluateApp({ index: index({ aerial: [...aerial(), ...workerAllow] }), environment: "staging", app: "voice", workloads: list, ...extra });
+  const roles = { workloads: { voice: { role: "api" }, "voice-worker": { role: "worker" } }, roles: { api: { paths: ["src/api/**"] }, worker: { paths: ["src/worker/**"] } } };
+  const byRole = evaluate(workloads(voice(undefined, worker)), { usage: twoSites("src/api/a.ts", "src/worker/w.ts"), appConfig: roles });
+  assert.deepEqual([byRole.findings.map(({ kind, workload }) => [kind, workload]), byRole.inconclusive], [[["not-allowed", "voice"]], []]);
+  const code = {
+    images: { voice: "apps/voice/Dockerfile", "voice-worker": "apps/worker/Dockerfile" }, templates: [],
+    dockerfiles: { "apps/voice/Dockerfile": ["apps/voice"], "apps/worker/Dockerfile": ["apps/worker"] }, packages: ["apps/voice", "apps/worker"], count: 2,
+  };
+  const twoImages = workloads(voice(undefined, worker.replace("image: voice", "image: voice-worker")));
+  const byImage = evaluate(twoImages, { usage: { ...twoSites("apps/voice/a.ts", "apps/worker/w.ts"), code } });
+  assert.deepEqual([byImage.findings.map(({ kind, workload }) => [kind, workload]), byImage.inconclusive], [[["not-allowed", "voice"]], []]);
 });
 
 test("calls are checked per workload through the variable it sets; roles narrow the code a workload runs", () => {
