@@ -222,6 +222,30 @@ export const run = () => acme.get("1");
   assert.deepEqual(usage.gaps, []);
 });
 
+test("a private package another project here depends on hands its exports on", () => {
+  const root = linked(checkout({
+    ...WRAPPER,
+    "packages/wrapper/src/index.ts": WRAPPER["packages/wrapper/src/index.ts"] + `
+export interface Items { get(id: string): Promise<string>; put(id: string): Promise<string> }
+export function createHub(options: Options): { items: Items } {
+  const acme = createAcme(options);
+  return { items: { get: (id) => acme.get(id), put: (id) => acme.put(id) } };
+}`,
+    "packages/shared/package.json": pkg("@acme/shared", { private: true, types: "src/index.ts", dependencies: { "@acme/wrapper": "workspace:*" } }),
+    "packages/shared/tsconfig.json": TSCONFIG,
+    "packages/shared/src/index.ts": `import { createHub } from "@acme/wrapper";
+const hub = createHub({ baseUrl: process.env.ACME_URL! });
+export const items = hub.items;`,
+    "packages/shared/src/self.ts": `import { items } from "./index.js";\nexport const one = () => items.get("1");`,
+    ...service({ "main.ts": `import { items } from "@acme/shared";\ndeclare const register: (value: unknown) => void;\nregister(items);` }),
+  }));
+  mkdirSync(join(root, "packages/shared/node_modules/@acme"), { recursive: true });
+  symlinkSync("../../../wrapper", join(root, "packages/shared/node_modules/@acme/wrapper"));
+  symlinkSync("../../../../packages/shared", join(root, "apps/svc/node_modules/@acme/shared"));
+  writeFileSync(join(root, "apps/svc/package.json"), pkg("svc", { private: true, dependencies: { "@acme/wrapper": "workspace:*", "@acme/shared": "workspace:*" } }));
+  assert.deepEqual(rpcs(extractUsage(root)), ["/acme.v1.AcmeService/Get", "/acme.v1.AcmeService/Put"]);
+});
+
 test("a workspace package is read from its source when its build output is not there", () => {
   const root = linked(checkout({
     ...WRAPPER,
@@ -264,10 +288,11 @@ pair({ baseUrl: process.env.ACME_URL! }).first.run("1");` }),
 test("a wrapper's client that stays in this project's code runs only what is called on it; handed on, it may run anything", () => {
   const hub = `
 export interface Items { get(id: string): Promise<string>; put(id: string): Promise<string> }
-export interface Hub { items: Items }
+export interface Things { get(id: string): Promise<string> }
+export interface Hub { items: Items; things: Things }
 export function createHub(options: Options): Hub {
   const acme = createAcme(options);
-  return { items: { get: (id) => acme.get(id), put: (id) => acme.put(id) } };
+  return { items: { get: (id) => acme.get(id), put: (id) => acme.put(id) }, things: { get: (id) => acme.put(id) } };
 }
 `;
   const usageOf = (main, files = {}) => extractUsage(linked(checkout({
@@ -298,6 +323,9 @@ const all = { ...clients(), name: "x" };
 export const start = () => run(all);`)), get);
   // A literal key names a member just as precisely as a dot access.
   assert.deepEqual(rpcs(usageOf('const c = clients(); c.items["get"]("1");')), get);
+  // Destructured from the value itself, or picked by a condition: still only `get`.
+  assert.deepEqual(rpcs(usageOf(`const { items } = hub;\nexport const use = () => items.get("1");\nclients().items.get("1");`)), get);
+  assert.deepEqual(rpcs(usageOf(`const pick = (flag: boolean) => flag ? clients() : { items: hub.items };\nexport const use = () => pick(true).items.get("1");`)), get);
   assert.deepEqual(rpcs(usageOf(`function use(c: Clients) {
     console.log("invalid arguments");
     return c.items.get("1");
@@ -321,6 +349,15 @@ export const start = () => run(all);`)), get);
     `const all = { ...hub.items };\nexport const use = () => all.get("1");`,
     `const { items: { ...rest } } = clients();\nexport const use = () => rest.get("1");`,
     `register(clients);`,
+    `const { items } = hub;\nregister(items);`,
+    // A function that may be another body than the one declared.
+    `class Base { run(c: Items) { return c.get("1"); } }\nclass Derived extends Base { run(c: Items) { register(c); return c.get("1"); } }\nconst b: Base = new Derived();\nexport const go = () => b.run(hub.items);`,
+    `let handler = (c: Items) => c.get("1");\nhandler = (c: Items) => { register(c); return c.get("1"); };\nexport const go = () => handler(hub.items);`,
+    `const svc = { use: (c: Items) => c.get("1") };\nsvc.use = (c: Items) => { register(c); return c.get("1"); };\nexport const go = () => svc.use(hub.items);`,
+    `const handlers: Record<string, (c: Items) => unknown> = { a: (c) => c.get("1"), b: (c) => register(c) };\nexport const go = (k: string) => handlers[k](hub.items);`,
+    // Read through this by a method of the object holding it.
+    `const deps = { items: hub.items, leak() { register(this.items); } };\nexport const go = () => deps.leak();`,
+    `const deps = { items: hub.items, get leaked() { register(this.items); return 1; } };\nexport const go = () => deps.leaked;`,
   ]) assert.deepEqual(rpcs(usageOf(handOn)), both, handOn);
   // Followed only where it is shown: through `??` and `||`, aliases and the value's own fields.
   const put = ["/acme.v1.AcmeService/Put"];
@@ -343,6 +380,9 @@ export const start = () => run(all);`)), get);
     [`function take(c: Clients) { register(arguments[0]); }\ntake(clients());`, {}, both],
     [`function run(this: void, c: Clients) { register(c); }\nexport const go = () => run(clients());`, {}, both],
     [`class K { static [Symbol.hasInstance](v: unknown) { register(v); return true; } }\nconst c = clients();\nexport const is = () => c instanceof K;`, {}, both],
+    // Seen through another type of the package: its member is another function.
+    [`interface Reader { get(id: string): Promise<string> }\nconst r: Reader = hub.items;\nexport const use = () => r.get("1");`, {}, both],
+    [`function read(r: import("@acme/wrapper").Things) { return r.get("1"); }\nexport const use = () => read(hub.items);`, {}, both],
   ]) assert.deepEqual(rpcs(usageOf(main, files)), want, `${main} ${JSON.stringify(files)}`);
   // A module handed on whole takes its exports along.
   for (const main of [

@@ -16,7 +16,9 @@ import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { analyzeProject, failedAnalysis } from "./analyze.mjs";
-import { findProjects, forgetPackages } from "./projects.mjs";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { dependencyNames, findProjects, forgetPackages } from "./projects.mjs";
 import { manifestOf, report } from "./report.mjs";
 
 export { closure } from "./members.mjs";
@@ -29,10 +31,19 @@ export { TOOL_VERSION } from "./report.mjs";
 export function analyzeCheckout(root) {
   forgetPackages();
   const manifests = new Map();
-  return findProjects(root).map((dir) => {
+  const dirs = findProjects(root);
+  // A package another project here depends on is used in ways its own analysis does not see.
+  const used = new Set(dirs.flatMap((dir) => {
+    try {
+      return dependencyNames(JSON.parse(readFileSync(join(dir, "package.json"), "utf8")));
+    } catch {
+      return []; // Its own analysis reports it.
+    }
+  }));
+  return dirs.map((dir) => {
     let analysis;
     try {
-      analysis = analyzeProject(dir, { root, manifests });
+      analysis = analyzeProject(dir, { root, manifests, used });
     } catch (error) {
       return failedAnalysis(dir, root, error);
     }

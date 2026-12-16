@@ -1028,14 +1028,17 @@ callee Services leaves it undecided.
   role claims runs only in that role's workloads. A denied call in a repository
   of several images, by a workload whose image's code is unknown, is undecided
   (`code-unattributed`) under the denial's own key. So is a call denied to one
-  workload when another workload, running every denied site, is allowed it
-  (`allowed-elsewhere`): which of them runs that code decides.
+  workload when another workload, running every denied site, is allowed the
+  same RPC of the same Service (`allowed-elsewhere`): which of them runs that
+  code decides. A change that removes a workload's own allowance still fails.
 - A wrapper's client that stays in the repository's own code counts only the
-  members called on it. It is followed through variables, object fields,
-  parameters and return values of the repository's own functions; handed on in
-  any other way (a list, a function with no body in the repository, a cast, an
-  export nothing imports), or kept by a published package, any of its members
-  may run.
+  members of its own type called on it. It is followed through variables,
+  destructuring, object fields, conditions, parameters and return values of the
+  repository's own functions that no other body can replace; handed on in any
+  other way (a list, a method, a reassignable function, a function with no body
+  in the repository, a cast, an object whose methods may read it through
+  `this`, an export nothing imports), or kept by a published package or one
+  another project of the repository depends on, any of its members may run.
 
 #### Provider readiness
 

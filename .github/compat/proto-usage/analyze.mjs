@@ -15,15 +15,15 @@ import { createWrappers } from "./wrappers.mjs";
  * `manifests` maps a package directory to its manifest, for the repository's
  * own packages analyzed before this one. Sites are relative to `root`.
  */
-export function analyzeProject(projectDir, { root = projectDir, manifests = new Map() } = {}) {
+export function analyzeProject(projectDir, { root = projectDir, manifests = new Map(), used = new Set() } = {}) {
   // TypeScript names files by the path it was given; compare real paths throughout.
   const dir = realpathSync(projectDir);
   const realRoot = realpathSync(root);
   const project = packageOf(join(dir, "package.json"));
   const manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
   project.deps = dependencyNames(manifest);
-  // Others may use what a published package exports, in ways this analysis does not see.
-  project.published = !manifest.private;
+  // Others may use what a published package exports, or one a project here depends on, in ways this analysis does not see.
+  project.published = !manifest.private || used.has(manifest.name);
   const graph = memberGraph();
   const result = () => ({ project, nodes: graph.nodes, entries: graph.entries, satisfied: graph.satisfied });
 

@@ -174,14 +174,13 @@ export function createWrappers(ctx) {
     }
     if (!isValueUse(id) || ts.isFunctionDeclaration(decl)) return false;
     if (project.published) return true;
+    index();
+    const state = { budget: 20_000, seen: new Map() };
+    // Destructured into a name of its own: followed there.
+    if (ts.isBindingElement(id.parent)) return !bound(id.parent, [], checker.getTypeAtLocation(id.parent), state);
     const value = isMemberName(id) ? id.parent : id;
-    return !confined(value, [], pkg, { budget: 20_000, seen: new Map() });
+    return !confined(value, [], checker.getTypeAtLocation(value), state);
   }
-  /** A package whose members a manifest describes, other than this project and infrastructure. */
-  const wrapperPackage = (decl) => {
-    const pkg = packageOf(real(decl.getSourceFile().fileName));
-    return pkg?.name && !INFRA.test(pkg.name) && pkg.dir !== project.dir ? pkg : undefined;
-  };
 
   // ---- a value of another package that stays in this project's own code ----
   //
@@ -189,10 +188,11 @@ export function createWrappers(ctx) {
   // reaches here only calls members of its package, those calls are recorded
   // where they happen and the value adds nothing. It is followed through
   // variables, fields of object literals (with the path of fields it sits at),
-  // parameters of this project's functions, and what those functions return.
-  // Anything else (a list, code we cannot read, a cast, a spread of the value
-  // itself, a dynamic key, a function handed on as a value, a module handed on
-  // whole) keeps every member. Names are indexed on first use.
+  // parameters of functions here with one body, and what those functions return.
+  // Anything else (a list, code we cannot read, a cast, a spread or destructuring
+  // of the value itself, a dynamic key, a method or reassignable function, an
+  // object with methods that may read it through `this`, a module handed on
+  // whole) keeps every member.
   // ponytail: a published package keeps every member, and so does an export of
   // a module nothing here imports: a runtime may take it.
 
@@ -247,7 +247,6 @@ export function createWrappers(ctx) {
    */
   function usesOf(decl) {
     if (!decl?.name || !ts.isIdentifier(decl.name) || !isOwnDecl(decl)) return null;
-    index();
     const file = decl.getSourceFile();
     if (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Export && (!imported.has(file) || whole.has(file))) return null;
     const uses = [];
@@ -272,49 +271,58 @@ export function createWrappers(ctx) {
     }
     return calls.length ? calls : null;
   }
-  /** Whether a call's result is awaited where it is made. */
-  const awaited = (call) => {
-    let at = call;
-    while (ts.isParenthesizedExpression(at.parent)) at = at.parent;
-    return ts.isAwaitExpression(at.parent);
+  /** A function no other body can replace: a declaration never assigned, a constructor, or a `const` one. */
+  const fixed = (fn) => {
+    if (!fn?.body) return false;
+    if (ts.isConstructorDeclaration(fn)) return true;
+    if (ts.isFunctionDeclaration(fn)) return !(byDecl.get(fn) ?? []).some((n) => ts.isBinaryExpression(n.parent) && n.parent.left === n);
+    return (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) && ts.isVariableDeclaration(fn.parent) && fn.parent.initializer === fn &&
+      !!(ts.getCombinedNodeFlags(fn.parent) & ts.NodeFlags.Const);
   };
+  /** An object literal whose functions may read what it holds through `this`. */
+  const hasMethods = (literal) => literal.properties.some((q) => ts.isMethodDeclaration(q) || ts.isAccessor(q) ||
+    (ts.isPropertyAssignment(q) && ts.isFunctionExpression(q.initializer)));
 
-  /** Whether the value of `expr`, at `path` of its fields, only has members of `pkg` called on it here. */
-  function confined(expr, path, pkg, state) {
+  /** Whether the value of `expr`, at `path` of its fields, only has members of its `type` called on it here. */
+  function confined(expr, path, type, state) {
     if (--state.budget < 0) return false;
     const paths = state.seen.get(expr) ?? state.seen.set(expr, new Set()).get(expr);
     if (paths.has(path.join("."))) return true;
     paths.add(path.join("."));
     const at = skipWrappers(expr);
     const p = at.parent;
-    const next = (to, at = path) => confined(to, at, pkg, state);
+    const next = (to, fields = path) => confined(to, fields, type, state);
     const member = memberNameOf(p);
     if (member && p.expression === at) {
       // Another field holds another value.
       if (path.length) return member.text !== path[0] || next(p, path.slice(1));
+      // Its own member, as its type declares it: one of another type here is another function.
       const decls = checker.getSymbolAtLocation(member)?.declarations ?? [];
-      return decls.length > 0 && decls.every((d) => real(d.getSourceFile().fileName).startsWith(pkg.dir + "/"));
+      const own = type.getProperty(member.text)?.declarations ?? [];
+      return decls.length > 0 && decls.every((d) => own.includes(d));
     }
-    if (ts.isVariableDeclaration(p) && p.initializer === at) return bound(p, path, pkg, state);
+    if (ts.isVariableDeclaration(p) && p.initializer === at) return bound(p, path, type, state);
     if ((ts.isPropertyAssignment(p) && p.initializer === at) || (ts.isShorthandPropertyAssignment(p) && p.name === at)) {
-      return !ts.isComputedPropertyName(p.name) && next(p.parent, [nameText(p.name), ...path]);
+      return !ts.isComputedPropertyName(p.name) && !hasMethods(p.parent) && next(p.parent, [nameText(p.name), ...path]);
     }
     // Copied field by field into another object: the fields keep their names.
-    if (ts.isSpreadAssignment(p)) return path.length > 0 && next(p.parent);
+    if (ts.isSpreadAssignment(p)) return path.length > 0 && !hasMethods(p.parent) && next(p.parent);
+    // Either branch is the value of the whole.
+    if (ts.isConditionalExpression(p) && p.condition !== at) return next(p);
     if ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression !== at) {
       const position = p.arguments.indexOf(at);
       // A preceding spread may consume any number of parameters.
       if (p.arguments.slice(0, position).some(ts.isSpreadElement)) return false;
       const callee = calleeDecl(p);
-      const params = callee?.body ? callee.parameters.filter((param) => !(ts.isIdentifier(param.name) && param.name.text === "this")) : [];
+      const params = fixed(callee) ? callee.parameters.filter((param) => !(ts.isIdentifier(param.name) && param.name.text === "this")) : [];
       const param = params[position];
-      return !!param && !param.dotDotDotToken && bound(param, path, pkg, state);
+      return !!param && !param.dotDotDotToken && bound(param, path, type, state);
     }
     if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === at)) {
       const fn = ts.isArrowFunction(p) ? p : ts.findAncestor(p, ts.isFunctionLike);
       // An async function's value is in a Promise until awaited; a generator's is not what it returns.
       const async = !!(ts.getCombinedModifierFlags(fn) & ts.ModifierFlags.Async);
-      return !!fn?.body && !fn.asteriskToken && !!callsOf(fn)?.every((call) => (!async || awaited(call)) && next(call));
+      return !!fn?.body && !fn.asteriskToken && !!callsOf(fn)?.every((call) => (!async || ts.isAwaitExpression(ts.walkUpParenthesizedExpressions(call.parent))) && next(call));
     }
     // `x && y` is y whenever x is an object; `x || y` and `x ?? y` may be x.
     if (ts.isBinaryExpression(p) && LOGICAL.has(p.operatorToken.kind)) return (p.left === at && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) || next(p);
@@ -325,29 +333,33 @@ export function createWrappers(ctx) {
     ts.isExpressionStatement(p) || ts.isTypeOfExpression(p) ||
     (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) ||
     (ts.isBinaryExpression(p) && COMPARISONS.has(p.operatorToken.kind)) ||
-    ((ts.isIfStatement(p) || ts.isWhileStatement(p)) && p.expression === at);
+    ((ts.isIfStatement(p) || ts.isWhileStatement(p)) && p.expression === at) ||
+    (ts.isConditionalExpression(p) && p.condition === at);
   /** A value held by a variable or parameter: each use of its name, or the field a destructuring takes. */
-  function bound(decl, path, pkg, state) {
+  function bound(decl, path, type, state) {
     if (ts.isParameter(decl)) {
       // Kept on the instance (`constructor(private x)`), or read through `arguments`: not followed.
-      index();
       if (ts.isParameterPropertyDeclaration(decl, decl.parent) || readsArguments.has(decl.parent)) return false;
     }
-    if (ts.isIdentifier(decl.name)) return !!usesOf(decl)?.every((use) => confined(use, path, pkg, state));
-    // Destructuring the value itself would take its members unseen; a field other than the one held is another value.
-    if (!ts.isObjectBindingPattern(decl.name) || !path.length) return false;
+    if (ts.isIdentifier(decl.name)) return !!usesOf(decl)?.every((use) => confined(use, path, type, state));
+    if (!ts.isObjectBindingPattern(decl.name)) return false;
     return decl.name.elements.every((element) => {
       const key = element.propertyName ?? element.name;
       if (element.dotDotDotToken || !(ts.isIdentifier(key) || ts.isStringLiteral(key))) return false;
-      return key.text !== path[0] || bound(element, path.slice(1), pkg, state);
+      // A field other than the one held is another value.
+      if (path.length) return key.text !== path[0] || bound(element, path.slice(1), type, state);
+      // Taken from the value itself: a member of its own, followed as a value of the member's type.
+      const prop = type.getProperty(key.text);
+      return !!prop && bound(element, [], checker.getTypeOfSymbolAtLocation(prop, element), state);
     });
   }
 
   const reported = new Set();
   /** A name `id` that means `decl` of another package: what its manifest says that member uses, or a gap. */
   function foreignUse(id, decl) {
-    const pkg = wrapperPackage(decl);
-    if (!pkg) return;
+    // A package whose members a manifest describes, other than this project and infrastructure.
+    const pkg = packageOf(real(decl.getSourceFile().fileName));
+    if (!pkg?.name || INFRA.test(pkg.name) || pkg.dir === project.dir) return;
     const manifest = manifestFor(pkg);
     const name = `${pkg.name}@${pkg.version}`;
     const owner = ownerOf(id);
@@ -364,6 +376,8 @@ export function createWrappers(ctx) {
     const call = isCallee(id);
     const deep = escapes(id, decl, pkg, call);
     const member = memberKey(decl);
+    // Not handed on and not called: what is called on it is recorded where that happens.
+    if (!deep && !call && !Object.hasOwn(manifest.nodes, member)) return;
     const { called, members } = closure(manifest.nodes, member, deep);
     const via = `${name}#${member}`;
     for (const key of members) {
