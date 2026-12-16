@@ -286,7 +286,10 @@ async function reverse(ctx, deps) {
         const was = evaluateApp({ index: indexBefore, environment, app, workloads: pick(factsBefore.list), usage, appConfig });
         const now = evaluateApp({ index: indexAfter, baseline: indexBefore, environment, app, workloads: pick(factsAfter.list), usage, appConfig });
         const known = new Set([...was.findings, ...was.inconclusive].map((finding) => finding.key));
-        const undecided = new Map(was.inconclusive.map((finding) => [finding.key, finding]));
+        // Keep the old denial in known, but never replay a sibling's obsolete allowance.
+        const undecided = new Map(was.inconclusive
+          .filter((finding) => finding.kind !== "allowed-elsewhere")
+          .map((finding) => [finding.key, finding]));
         for (const finding of now.findings) {
           // Undecided before, failing after: whether the change broke it is undecided too.
           if (undecided.has(finding.key) && !was.findings.some((before) => before.key === finding.key)) {
