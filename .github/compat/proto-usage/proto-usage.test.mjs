@@ -296,6 +296,12 @@ export const start = () => run(all);`)), get);
     `const { items: { ...rest } } = clients();\nexport const use = () => rest.get("1");`,
     `register(clients);`,
   ]) assert.deepEqual(rpcs(usageOf(handOn)), both, handOn);
+  // A module handed on whole takes its exports along.
+  for (const main of [
+    `import * as all from "./clients.js";\ndeclare const register: (value: unknown) => void;\nregister(all);`,
+    `export * from "./clients.js";`,
+    `import "./clients.js";\nexport const load = () => import("./clients.js");`,
+  ]) assert.deepEqual(rpcs(usageOf("export const items = hub.items;", { "main.ts": main })), both, main);
   // Exported from a module nothing imports, it may be taken by what runs the module.
   assert.deepEqual(rpcs(usageOf("", { "main.ts": `import { createHub } from "@acme/wrapper";\nexport const items = createHub({ baseUrl: process.env.ACME_URL! }).items;` })), both);
 });

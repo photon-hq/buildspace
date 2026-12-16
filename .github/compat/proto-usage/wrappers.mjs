@@ -189,12 +189,13 @@ export function createWrappers(ctx) {
   // variables, fields of object literals (with the path of fields it sits at),
   // parameters of this project's functions, and what those functions return.
   // Anything else (a list, code we cannot read, a cast, a spread of the value
-  // itself, a dynamic key, a function handed on as a value) keeps every member. Decided after
-  // the walk, once all names are known.
-  // ponytail: a published package keeps every member, and a value returned to
-  // a runtime through an export is not followed: who uses those is not seen.
+  // itself, a dynamic key, a function handed on as a value, a module handed on
+  // whole) keeps every member. Decided after the walk, once all names are known.
+  // ponytail: a published package keeps every member, and so does an export of
+  // a module nothing here imports: a runtime may take it.
 
   const pending = [];
+  const LOGICAL = new Set([ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken]);
   const COMPARISONS = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken,
     ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.InstanceOfKeyword]);
   const skipWrappers = (n) => {
@@ -202,62 +203,72 @@ export function createWrappers(ctx) {
     while (ts.isParenthesizedExpression(at.parent) || ts.isSatisfiesExpression(at.parent) || ts.isNonNullExpression(at.parent) || ts.isAwaitExpression(at.parent)) at = at.parent;
     return at;
   };
+
+  // Every identifier by name, the modules imported by name, and those handed on as one object.
   let byName;
   const imported = new Set();
-  const usesCache = new Map();
-  /** Every name in this project's sources that means `decl`. */
-  function usesOf(decl) {
-    if (!usesCache.has(decl)) usesCache.set(decl, namesMeaning(decl));
-    return usesCache.get(decl);
-  }
-  function namesMeaning(decl) {
-    if (!byName) {
-      byName = new Map();
-      const visit = (n) => {
-        if (ts.isIdentifier(n)) (byName.get(n.text) ?? byName.set(n.text, []).get(n.text)).push(n);
-        const specifier = (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) && n.moduleSpecifier;
-        const target = specifier && checker.getSymbolAtLocation(specifier)?.declarations?.[0]?.getSourceFile();
+  const whole = new Set();
+  function index() {
+    if (byName) return;
+    byName = new Map();
+    const moduleOf = (specifier) => specifier && checker.getSymbolAtLocation(specifier)?.declarations?.[0]?.getSourceFile();
+    const visit = (n) => {
+      if (ts.isIdentifier(n)) (byName.get(n.text) ?? byName.set(n.text, []).get(n.text)).push(n);
+      if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) {
+        const target = moduleOf(n.moduleSpecifier);
+        const bindings = ts.isImportDeclaration(n) ? n.importClause?.namedBindings : n.exportClause;
         if (target) imported.add(target);
-        ts.forEachChild(n, visit);
-      };
-      for (const sf of sources) visit(sf);
-    }
-    return (byName.get(decl.name.text) ?? []).filter((n) => {
-      if (n === decl.name) return false;
-      const symbol = ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n
-        ? checker.getShorthandAssignmentValueSymbol(n.parent) : aliased(checker.getSymbolAtLocation(n));
-      return !!symbol?.declarations?.includes(decl);
-    });
+        // `import * as m`, `export *`, `export * as m`: every export rides along unseen.
+        if (target && (ts.isExportDeclaration(n) ? !bindings || ts.isNamespaceExport(bindings) : bindings && ts.isNamespaceImport(bindings))) whole.add(target);
+      }
+      if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        const target = moduleOf(n.arguments[0]);
+        if (target) whole.add(target);
+      }
+      ts.forEachChild(n, visit);
+    };
+    for (const sf of sources) visit(sf);
   }
-  /** Each use of a variable, parameter or function name, or null when one hands it on in a way not followed. */
-  function namesOf(decl) {
+  const meanings = new Map();
+  /** Every identifier in this project's sources that means `decl`. */
+  function meaning(decl) {
+    index();
+    if (!meanings.has(decl)) {
+      meanings.set(decl, (byName.get(decl.name.text) ?? []).filter((n) => {
+        if (n === decl.name) return false;
+        const symbol = ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n
+          ? checker.getShorthandAssignmentValueSymbol(n.parent) : aliased(checker.getSymbolAtLocation(n));
+        return !!symbol?.declarations?.includes(decl);
+      }));
+    }
+    return meanings.get(decl);
+  }
+  /** Where a variable, parameter or function is used, or null when it may be taken where no name shows it. */
+  function usesOf(decl) {
     if (!decl?.name || !ts.isIdentifier(decl.name) || !isOwnDecl(decl)) return null;
-    const uses = [];
-    const names = usesOf(decl);
-    // Exported from a module nothing here imports: what runs it may take the export.
+    index();
     const statement = ts.isVariableDeclaration(decl) ? decl.parent.parent : decl;
     const exported = ts.canHaveModifiers(statement) && ts.getModifiers(statement)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
-    if (exported && !imported.has(decl.getSourceFile())) return null;
-    for (const name of names) {
-      if (ts.isTypeQueryNode(name.parent)) continue;
-      // `import { name }` brings uses of the same name, found with the rest.
-      if (ts.isImportSpecifier(name.parent) && !name.parent.propertyName) continue;
-      if (ts.isImportSpecifier(name.parent) || ts.isExportSpecifier(name.parent) || ts.isExportAssignment(name.parent)) return null;
-      // Written to: what is written is its own value.
-      if (ts.isBinaryExpression(name.parent) && name.parent.left === name && name.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) continue;
+    const file = decl.getSourceFile();
+    if (exported && (!imported.has(file) || whole.has(file))) return null;
+    const uses = [];
+    for (const name of meaning(decl)) {
+      const p = name.parent;
+      // A type, an import of the same name (its uses are found with the rest), or a write: not the value.
+      if (ts.isTypeQueryNode(p) || (ts.isImportSpecifier(p) && !p.propertyName)) continue;
+      if (ts.isBinaryExpression(p) && p.left === name && p.operatorToken.kind === ts.SyntaxKind.EqualsToken) continue;
+      if (ts.isImportSpecifier(p) || ts.isExportSpecifier(p) || ts.isExportAssignment(p)) return null;
       uses.push(name);
     }
     return uses;
   }
-  /** Where a function's result goes: its calls, or null when the function is handed on as a value. */
+  /** The calls of a function, or null when the function itself is handed on. */
   function callsOf(fn) {
     const decl = ts.isFunctionDeclaration(fn) ? fn : ts.isVariableDeclaration(fn.parent) && fn.parent.initializer === fn ? fn.parent : null;
-    const names = namesOf(decl);
-    if (!names) return null;
     const calls = [];
-    for (const name of names) {
-      const at = skipWrappers(name);
-      if (!ts.isCallExpression(at.parent) || at.parent.expression !== at) return null;
+    for (const name of usesOf(decl) ?? [null]) {
+      const at = name && skipWrappers(name);
+      if (!at || !ts.isCallExpression(at.parent) || at.parent.expression !== at) return null;
       calls.push(at.parent);
     }
     return calls;
@@ -271,55 +282,47 @@ export function createWrappers(ctx) {
     state.seen.add(key);
     const at = skipWrappers(expr);
     const p = at.parent;
-    const all = (list) => !!list && list.every((next) => confined(next, path, pkg, state));
-    /** Stored in a variable or parameter: its uses, or the fields a destructuring takes. */
-    const bound = (decl, name, at) => {
-      if (ts.isIdentifier(name)) return all(namesOf(decl));
-      // Destructured: the value's own members would leave unseen; a field other than the one held is another value.
-      if (!ts.isObjectBindingPattern(name) || !at.length) return false;
-      return name.elements.every((element) => {
-        const key = element.propertyName ?? element.name;
-        if (element.dotDotDotToken || !(ts.isIdentifier(key) || ts.isStringLiteral(key))) return false;
-        return key.text !== at[0] || boundTo(element, at.slice(1));
-      });
-    };
-    const boundTo = (decl, at) => {
-      if (ts.isIdentifier(decl.name)) return !!namesOf(decl)?.every((next) => confined(next, at, pkg, state));
-      return bound(decl, decl.name, at);
-    };
+    const next = (to, at = path) => confined(to, at, pkg, state);
     if (ts.isPropertyAccessExpression(p) && p.expression === at) {
-      if (!path.length) {
-        const decls = checker.getSymbolAtLocation(p.name)?.declarations ?? [];
-        return decls.length > 0 && decls.every((d) => real(d.getSourceFile().fileName).startsWith(pkg.dir + "/"));
-      }
       // Another field holds another value.
-      return nameText(p.name) !== path[0] || confined(p, path.slice(1), pkg, state);
+      if (path.length) return nameText(p.name) !== path[0] || next(p, path.slice(1));
+      const decls = checker.getSymbolAtLocation(p.name)?.declarations ?? [];
+      return decls.length > 0 && decls.every((d) => real(d.getSourceFile().fileName).startsWith(pkg.dir + "/"));
     }
-    if (ts.isVariableDeclaration(p) && p.initializer === at) return boundTo(p, path);
+    if (ts.isVariableDeclaration(p) && p.initializer === at) return bound(p, path, pkg, state);
     if ((ts.isPropertyAssignment(p) && p.initializer === at) || (ts.isShorthandPropertyAssignment(p) && p.name === at)) {
-      return !ts.isComputedPropertyName(p.name) && confined(p.parent, [nameText(p.name), ...path], pkg, state);
-    }
-    if ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression !== at) {
-      const callee = calleeDecl(p);
-      const param = callee?.body && callee.parameters[p.arguments.indexOf(at)];
-      return !!param && !param.dotDotDotToken && boundTo(param, path);
+      return !ts.isComputedPropertyName(p.name) && next(p.parent, [nameText(p.name), ...path]);
     }
     // Copied field by field into another object: the fields keep their names.
-    if (ts.isSpreadAssignment(p) && path.length) return confined(p.parent, path, pkg, state);
-    // Tested, not handed on: `!x`, `typeof x`, `x === undefined`, `if (x)`.
-    if ((ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) || ts.isTypeOfExpression(p)) return true;
-    if (ts.isBinaryExpression(p) && COMPARISONS.has(p.operatorToken.kind)) return true;
-    if ((ts.isIfStatement(p) || ts.isWhileStatement(p)) && p.expression === at) return true;
-    if (ts.isConditionalExpression(p) && p.condition === at) return true;
+    if (ts.isSpreadAssignment(p)) return path.length > 0 && next(p.parent);
+    if ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression !== at) {
+      const param = calleeDecl(p)?.body && calleeDecl(p).parameters[p.arguments.indexOf(at)];
+      return !!param && !param.dotDotDotToken && bound(param, path, pkg, state);
+    }
     if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === at)) {
       const fn = ts.isArrowFunction(p) ? p : ts.findAncestor(p, ts.isFunctionLike);
-      return !!fn?.body && all(callsOf(fn));
+      return !!fn?.body && !!callsOf(fn)?.every((call) => next(call));
     }
     // `x && y` is y whenever x is an object; `x || y` and `x ?? y` may be x.
-    if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken && p.left === at) return true;
-    if (ts.isBinaryExpression(p) && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken].includes(p.operatorToken.kind)) return confined(p, path, pkg, state);
-    // Evaluated and dropped.
-    return ts.isExpressionStatement(p);
+    if (ts.isBinaryExpression(p) && LOGICAL.has(p.operatorToken.kind)) return (p.left === at && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) || next(p);
+    return onlyTested(p, at);
+  }
+  /** Read without being handed on: dropped, tested or compared. */
+  const onlyTested = (p, at) =>
+    ts.isExpressionStatement(p) || ts.isTypeOfExpression(p) ||
+    (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) ||
+    (ts.isBinaryExpression(p) && COMPARISONS.has(p.operatorToken.kind)) ||
+    ((ts.isIfStatement(p) || ts.isWhileStatement(p)) && p.expression === at);
+  /** A value held by a variable or parameter: each use of its name, or the field a destructuring takes. */
+  function bound(decl, path, pkg, state) {
+    if (ts.isIdentifier(decl.name)) return !!usesOf(decl)?.every((use) => confined(use, path, pkg, state));
+    // Destructuring the value itself would take its members unseen; a field other than the one held is another value.
+    if (!ts.isObjectBindingPattern(decl.name) || !path.length) return false;
+    return decl.name.elements.every((element) => {
+      const key = element.propertyName ?? element.name;
+      if (element.dotDotDotToken || !(ts.isIdentifier(key) || ts.isStringLiteral(key))) return false;
+      return key.text !== path[0] || bound(element, path.slice(1), pkg, state);
+    });
   }
 
   /** Settle the values handed on as a whole: what they run is known now that every name has been walked. */
