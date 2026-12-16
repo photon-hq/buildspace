@@ -296,6 +296,22 @@ export const start = () => run(all);`)), get);
     `const { items: { ...rest } } = clients();\nexport const use = () => rest.get("1");`,
     `register(clients);`,
   ]) assert.deepEqual(rpcs(usageOf(handOn)), both, handOn);
+  // Followed only where it is shown: through `??` and `||`, aliases and the value's own fields.
+  const put = ["/acme.v1.AcmeService/Put"];
+  for (const [main, files, want] of [
+    [`const c = clients();\nregister(c ?? { items: hub.items });`, {}, both],
+    [`register(clients() || null);`, {}, both],
+    [`function f(c?: Clients) { return c ?? { items: hub.items }; }\nconst v: { items: Pick<Items, "put"> } = f(clients());\nexport const use = () => v.items.put("1");`, {}, put],
+    [`class S { constructor(public x: Clients) {} }\nconst s = new S(clients());\nexport const use = () => s.x.items.put("1");`, {}, both],
+    [`async function ready() { return clients(); }\nexport const use = () => ready().then((c: Clients) => c.items.put("1"));`, {}, both],
+    [`async function ready() { return clients(); }\nexport const use = () => ready().then(register);`, {}, both],
+    ["", { "make.ts": `import { clients } from "./clients.js";\nexport default function make() { return clients(); }`, "main.ts": `import load from "./make.js";\nexport const use = () => load().items.put("1");` }, put],
+    ["export const items = hub.items;", { "main.ts": `import { items } from "./clients.js";\ndeclare const register: (value: unknown) => void;\nregister({ items });` }, both],
+    ["export const { items } = clients();", { "main.ts": "export {};" }, both],
+    [`function take(c: Clients) { register(arguments[0]); }\ntake(clients());`, {}, both],
+    [`function run(this: void, c: Clients) { register(c); }\nexport const go = () => run(clients());`, {}, both],
+    [`class K { static [Symbol.hasInstance](v: unknown) { register(v); return true; } }\nconst c = clients();\nexport const is = () => c instanceof K;`, {}, both],
+  ]) assert.deepEqual(rpcs(usageOf(main, files)), want, `${main} ${JSON.stringify(files)}`);
   // A module handed on whole takes its exports along.
   for (const main of [
     `import * as all from "./clients.js";\ndeclare const register: (value: unknown) => void;\nregister(all);`,
