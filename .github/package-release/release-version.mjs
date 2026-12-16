@@ -29,6 +29,24 @@ export function classify({ title, body = "" }) {
   };
 }
 
+/**
+ * Whether two copies of a pull request ask for the same release and produce
+ * the same pull request comment: edits that leave the version and warnings
+ * alone, such as a bot appending a footer or summary to the description,
+ * count as the same.
+ */
+export function sameReleaseMetadata(left, right) {
+  const before = classify(left);
+  const after = classify(right);
+  return (
+    before.level === after.level &&
+    before.conventional === after.conventional &&
+    (before.conventional || left.title === right.title) &&
+    before.releaseAs.length === after.releaseAs.length &&
+    before.releaseAs.every((version, index) => version === after.releaseAs[index])
+  );
+}
+
 const describe = (change) => (change.number ? `#${change.number}` : change.sha.slice(0, 12));
 const higher = (left, right) => LEVELS.indexOf(left) > LEVELS.indexOf(right);
 

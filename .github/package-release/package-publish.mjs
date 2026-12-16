@@ -8,7 +8,7 @@ import {
   exec, logLayers, MANIFEST, notFound, NPMJS, readManifest, registryMetadata, releaseNames,
   SHA, stagingVersion, verifyManifest,
 } from "./package-artifacts.mjs";
-import { bumpNotes } from "./release-version.mjs";
+import { bumpNotes, sameReleaseMetadata } from "./release-version.mjs";
 
 const CHANNELS = ["staging", "production"];
 const execFileAsync = promisify(execFile);
@@ -405,10 +405,11 @@ export function upsertComment({ repository, number, key, body, run = exec }) {
 
 /**
  * Whether a pull request moved on from `pull`, the copy its run started from:
- * a push, or an edited title or description, which can change the version.
- * Its newer run then reports instead.
+ * a push, or a title or description edit that changes the release it asks for
+ * or its warnings. Edits that leave those unchanged, such as a bot appending a
+ * footer or review summary, still let this run comment.
  */
 export function pullRequestMoved({ repository, pull, run = exec }) {
   const current = JSON.parse(run("gh", ["api", `repos/${repository}/pulls/${pull.number}`]));
-  return current.head?.sha !== pull.head?.sha || current.title !== pull.title || (current.body ?? "") !== (pull.body ?? "");
+  return current.head?.sha !== pull.head?.sha || !sameReleaseMetadata(pull, current);
 }

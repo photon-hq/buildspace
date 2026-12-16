@@ -699,15 +699,19 @@ source commit, and moves `latest`.
   it is merged, when it touches `paths`. A crate it changes must already carry
   the version the merged build needs: a crate released as `0.1.0` that a
   `feat:` pull request changes must be `0.2.0`. The publish job never runs outside `main`, so the
-  write permissions the call grants are not used. Add `edited` to re-check
-  when the title changes. A workflow with a concurrency group gives pull
-  request runs one of their own, so they never queue with staging.
+  write permissions the call grants are not used. Leave `edited` out of the
+  trigger by default: GitHub fires it on every description edit, including bot
+  footers and review summaries, which restarts or cancels in-flight dry runs;
+  add `edited` only where a title or `Release-As` edit must re-run the check
+  (such as a repository that checks crate versions). A workflow with a
+  concurrency group gives pull request runs one of their own, so they never
+  queue with staging.
   ```yaml
   on:
     push:
       branches: [main]
     pull_request:
-      types: [opened, synchronize, reopened, edited]
+      types: [opened, synchronize, reopened]
   jobs:
     stage:
       uses: photon-hq/buildspace/.github/workflows/package-stage.yml@<reviewed-commit-sha>
@@ -763,7 +767,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
 concurrency:
   # One release of this repository at a time. A merge waiting behind it is
   # replaced by a newer one, whose build carries both. A pull request's newer
@@ -822,16 +826,23 @@ jobs:
   `v0.7.2`.``, with a warning when the title is not a Conventional Commit and
   so counts as a patch, or when `level-check` raised the version. The comment is updated on every run and removed when
   merging would publish nothing, except that with `skip-unchanged` it says
-  merging publishes nothing because the packages are unchanged; a run whose pull request was pushed to or
-  edited after it started leaves it to the newer run. A run whose build fails
+  merging publishes nothing because the packages are unchanged; a run whose
+  pull request was pushed to, or had its release level, Conventional Commit
+  warning, or `Release-As` footers changed after it started, leaves the comment
+  alone, while edits that leave those unchanged (such as bot footers,
+  description prose, or rewording a Conventional Commit title at the same
+  level) still let it comment. A run whose build fails
   leaves the comment as the last successful run wrote it, naming the commit it
   was computed for. The version is computed against `main` as the run found it:
   a release from another merge since then shows only once the pull request runs
-  again, after a push, an edit or a rerun of its latest run. The merge's own
+  again, after a push or a rerun of its latest run (or an edit when the
+  trigger includes `edited`). The merge's own
   run computes the version again from the latest release. It needs
   `pull-requests: write` on the stage call; with only `pull-requests: read`,
-  which the stage call always needs, the run passes and warns. Add `edited` to
-  the trigger so a title change updates it. Leave `announce-version` off where
+  which the stage call always needs, the run passes and warns. A title or
+  `Release-As` edit updates the comment on the next new event, such as a push
+  or reopening the pull request (a rerun replays the original event payload),
+  or automatically if the trigger adds `edited`. Leave `announce-version` off where
   merging only stages a candidate.
 - **Only the stable version is published.** Upgrading a repository's BuildSpace
   pin to this version stops publishing `X.Y.Z-staging.*` packages and leaves the

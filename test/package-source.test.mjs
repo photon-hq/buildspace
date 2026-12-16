@@ -401,16 +401,21 @@ test("a pull request keeps one version comment, found by its key", () => {
   assert.throws(() => upsertComment({ repository: REPOSITORY, number: 8, key: "a-->b", body: "x", run: comments().run }), /comment key/);
 });
 
-test("a run comments only while its pull request is as it started", () => {
+test("a run comments while its pull request still asks for the same release on the same commit", () => {
   const pull = { number: 8, title: "feat: add a field", body: null, head: { sha: HEAD } };
-  const moved = (current) => pullRequestMoved({ repository: REPOSITORY, pull, run: (command, args) => {
+  const moved = (current, started = pull) => pullRequestMoved({ repository: REPOSITORY, pull: started, run: (command, args) => {
     assert.deepEqual([command, ...args], ["gh", "api", "repos/photon-hq/adapter/pulls/8"]);
-    return JSON.stringify({ ...pull, body: "", ...current });
+    return JSON.stringify({ ...started, body: "", ...current });
   } });
   assert.equal(moved({}), false);
+  assert.equal(moved({ body: "Summary\n\n<!-- codesmith:footer -->\n<!-- walkthrough_start -->" }), false);
+  assert.equal(moved({ title: "feat(api): add a field", body: "- [x] checked" }), false);
   assert.equal(moved({ head: { sha: "c".repeat(40) } }), true);
   assert.equal(moved({ title: "fix: add a field" }), true);
+  assert.equal(moved({ body: "BREAKING CHANGE: removed" }), true);
   assert.equal(moved({ body: "Release-As: 2.0.0" }), true);
+  assert.equal(moved({ title: "Add a field" }), true);
+  assert.equal(moved({ title: "Add fields" }, { ...pull, title: "Add a field" }), true);
 });
 
 test("the packages a build job reports are this release's", () => {

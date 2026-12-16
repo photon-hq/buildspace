@@ -257,7 +257,7 @@ async function main() {
       });
       try {
         if (pullRequestMoved({ repository, pull })) {
-          console.log("The pull request changed after this run started; its newer run comments");
+          console.log("The pull request changed after this run started; leaving the version comment alone");
           return;
         }
         console.log(`Version comment ${upsertComment({ repository, number: pull.number, key: `package-version:${names.primary}`, body })}`);
