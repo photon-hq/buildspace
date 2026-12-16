@@ -97,6 +97,10 @@ export function evaluateApp({ index, baseline, environment, app, workloads: list
   const findings = new Map();
   const inconclusive = new Map();
   const add = (map, finding) => { if (!map.has(finding.key)) map.set(finding.key, finding); };
+  // A denial is certain only when no workload that may run the code is allowed the call:
+  // workloads of one image that split its code at run time (by role) differ only there.
+  const allowed = new Map();
+  const denied = [];
   // A repository that builds several images, none of which this workload is known to run: which calls are its is unknown.
   const images = usage.code?.count ?? 0;
   for (const workload of list) {
@@ -131,18 +135,24 @@ export function evaluateApp({ index, baseline, environment, app, workloads: list
         }
         for (const [rpc, sites] of rpcs) {
           const result = authorize(index, resolved, { principal, path: rpc });
-          if (result.decision === "allow") continue;
+          if (result.decision === "allow") { if (!allowed.has(rpc)) allowed.set(rpc, workload.name); continue; }
           const finding = {
             ...base, variable, service: resolved.key, rpc, hop: result.hop, policy: result.policy, allows: result.allows,
             reason: result.reason, location: at(sites[0]), sites: sites.length,
             key: `${environment}/${principal}->${resolved.key}${rpc}`,
           };
           // The key stays the denial's, so a change that tells the code apart compares with it.
-          if (result.decision === "deny" && unattributed) add(inconclusive, { ...finding, kind: "code-unattributed" });
-          else add(result.decision === "deny" ? findings : inconclusive, { kind: result.decision === "deny" ? "not-allowed" : "policy-undecided", ...finding });
+          if (result.decision === "deny") denied.push({ finding, unattributed });
+          else add(inconclusive, { kind: "policy-undecided", ...finding });
         }
       }
     }
+  }
+  for (const { finding, unattributed } of denied) {
+    const allowedFor = allowed.get(finding.rpc);
+    if (unattributed) add(inconclusive, { ...finding, kind: "code-unattributed" });
+    else if (allowedFor) add(inconclusive, { ...finding, kind: "allowed-elsewhere", allowedFor });
+    else add(findings, { kind: "not-allowed", ...finding });
   }
   return { findings: [...findings.values()], inconclusive: [...inconclusive.values()] };
 }
@@ -369,6 +379,15 @@ const GUIDANCE = {
     group: {
       key: `code-unattributed ${finding.environment} ${finding.app} ${finding.workload} ${finding.service} ${rpcParts(finding.rpc).service}`,
       summary: `${finding.environment} \`${finding.service}\` does not allow ${finding.app}'s \`${finding.workload}\` to call these RPCs of \`${rpcParts(finding.rpc).service}\`, and which of the repository's images that workload runs is unknown`,
+      item: rpcParts(finding.rpc).method,
+    },
+  }),
+  "allowed-elsewhere": (finding) => ({
+    problem: `${finding.environment} ${finding.service} does not allow ${finding.app}'s \`${finding.workload}\` to call \`${finding.rpc}\`, but \`${finding.allowedFor}\` may make that call from the same code, so it depends on which of them runs it`,
+    action: `If \`${finding.workload}\` runs this code, allow the call for \`${finding.principal}\` in application-manifest first; if not, map roles in ${CONFIG_PATH}`,
+    group: {
+      key: `allowed-elsewhere ${finding.environment} ${finding.app} ${finding.workload} ${finding.allowedFor} ${finding.service} ${rpcParts(finding.rpc).service}`,
+      summary: `${finding.environment} \`${finding.service}\` does not allow ${finding.app}'s \`${finding.workload}\` to call these RPCs of \`${rpcParts(finding.rpc).service}\`, which \`${finding.allowedFor}\` may call from the same code`,
       item: rpcParts(finding.rpc).method,
     },
   }),

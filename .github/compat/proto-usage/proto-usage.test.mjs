@@ -242,6 +242,29 @@ test("a wrapper value handed on whole brings every member it holds", () => {
   assert.deepEqual(rpcs(extractUsage(root)), ["/acme.v1.AcmeService/Put"]);
 });
 
+test("a wrapper's own client kept under its type is followed to its calls; in a list or an argument it may run anything", () => {
+  const hub = `
+export interface Items { get(id: string): Promise<string>; put(id: string): Promise<string> }
+export interface Hub { items: Items }
+export function createHub(options: Options): Hub {
+  const acme = createAcme(options);
+  return { items: { get: (id) => acme.get(id), put: (id) => acme.put(id) } };
+}
+`;
+  const usageOf = (main) => extractUsage(linked(checkout({
+    ...WRAPPER,
+    "packages/wrapper/src/index.ts": WRAPPER["packages/wrapper/src/index.ts"] + hub,
+    ...service({ "main.ts": `import { createHub, type Items } from "@acme/wrapper";\nconst hub = createHub({ baseUrl: process.env.ACME_URL! });\n${main}` }),
+  })));
+  const kept = usageOf(`interface Clients { items: Items }
+export const clients = (): Clients => ({ items: hub.items });
+export const run = (c: Clients) => c.items.get("1");`);
+  assert.deepEqual(rpcs(kept), ["/acme.v1.AcmeService/Get"]);
+  assert.deepEqual(rpcs(usageOf(`export const registry = [hub.items];`)), ["/acme.v1.AcmeService/Get", "/acme.v1.AcmeService/Put"]);
+  assert.deepEqual(rpcs(usageOf(`declare const register: (value: unknown) => void;\nregister({ items: hub.items });`)), ["/acme.v1.AcmeService/Get", "/acme.v1.AcmeService/Put"]);
+  assert.deepEqual(rpcs(usageOf(`export const items = hub.items;`)), ["/acme.v1.AcmeService/Get", "/acme.v1.AcmeService/Put"]);
+});
+
 test("a published wrapper's manifest is read from its dist", () => {
   const manifest = packageManifests(checkout(WRAPPER)).get("@acme/wrapper");
   assert.equal(manifest.package, "@acme/wrapper@1.0.0");

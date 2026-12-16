@@ -239,6 +239,27 @@ test("without roles, a workload runs the code its image builds; an unknown image
   assert.deepEqual([result.findings, result.inconclusive.map((finding) => [finding.kind, finding.key])], [[], [["code-unattributed", known.key]]]);
 });
 
+test("a call one workload of the code is allowed is undecided for another it is denied: which of them runs it decides", () => {
+  const worker = `
+---
+kind: Deployment
+metadata: { name: voice-worker, namespace: voice }
+spec: { template: { metadata: { labels: { app: voice } }, spec: { serviceAccountName: voice-worker, containers: [{ name: worker, image: voice, env: [{ name: AERIAL_URL, value: "http://aerial-voice-rpc.aerial:4050" }] }] } } }`;
+  const workerAllow = parseObjects(`
+kind: AuthorizationPolicy
+metadata: { name: aerial-voice-worker-allow, namespace: aerial }
+spec:
+  targetRefs: [{ group: "", kind: Service, name: aerial-voice-rpc }]
+  rules: [{ from: [{ source: { principals: [cluster.local/ns/voice/sa/voice-worker] } }], to: [{ operation: { paths: ["${RPC}/UpdateMessage"] } }] }]
+`);
+  const check = (policies) => evaluateApp({ index: index({ aerial: [...aerial(), ...policies] }), environment: "staging", app: "voice", workloads: workloads(voice(undefined, worker)), usage: usage([[`${RPC}/UpdateMessage`]]) });
+  const denied = check([]);
+  assert.deepEqual(denied.findings.map(({ kind, workload }) => [kind, workload]), [["not-allowed", "voice"], ["not-allowed", "voice-worker"]]);
+  const split = check(workerAllow);
+  assert.deepEqual([split.findings, split.inconclusive.map(({ kind, workload, allowedFor, key }) => [kind, workload, allowedFor, key])],
+    [[], [["allowed-elsewhere", "voice", "voice-worker", denied.findings[0].key]]]);
+});
+
 test("calls are checked per workload through the variable it sets; roles narrow the code a workload runs", () => {
   const mesh = index({ aerial: aerial() });
   const list = workloads(voice());

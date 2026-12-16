@@ -164,16 +164,31 @@ export function createWrappers(ctx) {
     if (memberNameOf(id.parent) && id.parent.expression === id) return false;
     return !(isMemberName(id) && memberNameOf(id.parent.parent) && id.parent.parent.expression === id.parent);
   };
+  /** The symbol of an object type, awaited, and whether `pkg` declares it. */
+  const typeIn = (type, pkg) => {
+    const awaited = checker.getAwaitedType(type) ?? type;
+    const symbol = awaited.getSymbol() ?? awaited.aliasSymbol;
+    const declared = symbol?.declarations?.[0];
+    if (!declared || !(awaited.flags & ts.TypeFlags.Object)) return { symbol };
+    return { symbol, inside: real(declared.getSourceFile().fileName).startsWith(pkg.dir + "/") };
+  };
   /** A value whose members code we cannot read will use: a plugin handed to a registry. */
   function escapes(id, decl, pkg) {
     const call = isCallee(id);
-    if (call) {
-      const returned = checker.getTypeAtLocation(call);
-      const awaited = checker.getAwaitedType(returned) ?? returned;
-      const declared = (awaited.getSymbol() ?? awaited.aliasSymbol)?.declarations?.[0];
-      return !!declared && !!(awaited.flags & ts.TypeFlags.Object) && !real(declared.getSourceFile().fileName).startsWith(pkg.dir + "/");
-    }
-    return isValueUse(id) && !ts.isFunctionDeclaration(decl);
+    if (call) return typeIn(checker.getTypeAtLocation(call), pkg).inside === false;
+    if (!isValueUse(id) || ts.isFunctionDeclaration(decl)) return false;
+    // A client of the package's own class or interface, put in a field or variable typed as
+    // that client (`subscriptions: billing.subscriptions`): the calls made on it resolve to its
+    // members wherever they happen. In a list, an argument or an untyped slot it may run anything.
+    const value = isMemberName(id) ? id.parent : id;
+    if (!ts.isPropertyAssignment(value.parent) && !ts.isVariableDeclaration(value.parent)) return true;
+    let outer = value;
+    while (ts.isPropertyAssignment(outer.parent) || ts.isObjectLiteralExpression(outer.parent)) outer = outer.parent;
+    if (ts.isCallLikeExpression(outer.parent) || ts.isArrayLiteralExpression(outer.parent)) return true;
+    const own = typeIn(checker.getTypeAtLocation(value), pkg);
+    if (!own.inside || !(own.symbol.flags & (ts.SymbolFlags.Class | ts.SymbolFlags.Interface))) return true;
+    const held = checker.getContextualType(value);
+    return !held || typeIn(held, pkg).symbol !== own.symbol;
   }
 
   const reported = new Set();
