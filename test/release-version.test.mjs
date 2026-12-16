@@ -14,6 +14,7 @@ import {
   releaseChanges,
   releaseLevel,
   requireLevel,
+  sameReleaseMetadata,
   sourceCommit,
   tagVersion,
   unchangedBump,
@@ -55,6 +56,50 @@ test("Release-As lines in a description ask for a version", () => {
   assert.deepEqual(classify({ title: "chore: prepare 2.0", body: "Notes.\n\nRelease-As: 2.0.0\n" }).releaseAs, ["2.0.0"]);
   assert.deepEqual(classify({ title: "chore: x", body: "release-as: v3.1.0\r\nRelease-As:  4.0.0  " }).releaseAs, ["3.1.0", "4.0.0"]);
   assert.deepEqual(classify({ title: "chore: x", body: "We could Release-As: 2.0.0 later" }).releaseAs, []);
+});
+
+test("sameReleaseMetadata ignores edits that leave the release and warnings unchanged", () => {
+  const base = { title: "feat: add retry", body: null };
+  for (const same of [
+    { title: "feat: add retry", body: "" },
+    { title: "feat: add retry", body: "Summary\n\n<!-- codesmith:footer -->\n<!-- walkthrough_start -->" },
+    { title: "feat(api): add retry with backoff", body: "- [x] tested" },
+  ])
+    assert.equal(sameReleaseMetadata(base, same), true);
+  assert.equal(sameReleaseMetadata({ title: "fix: retry", body: "" }, { title: "chore(deps): bump", body: "Notes" }), true);
+  assert.equal(sameReleaseMetadata({ title: "fix: retry", body: "" }, { title: 'Revert "feat: retry"', body: "" }), true);
+  assert.equal(sameReleaseMetadata({ title: "feat!: drop", body: "" }, { title: "feat!: drop", body: "BREAKING CHANGE: gone" }), true);
+  assert.equal(
+    sameReleaseMetadata({ title: "fix: a", body: "Release-As: v2.0.0" }, { title: "fix: b", body: "Notes\n\nrelease-as:  2.0.0  " }),
+    true
+  );
+
+  for (const changed of [
+    { title: "fix: add retry", body: "" },
+    { title: "feat!: add retry", body: "" },
+    { title: "feat: add retry", body: "BREAKING CHANGE: removed" },
+    { title: "feat: add retry", body: "Release-As: 2.0.0" },
+    { title: "feat: add retry", body: "Release-As: 2.0" },
+    { title: "Add retry", body: "" },
+  ])
+    assert.equal(sameReleaseMetadata(base, changed), false);
+  assert.equal(sameReleaseMetadata({ title: "Add retry", body: "" }, { title: "Add retries", body: "" }), false);
+  assert.equal(sameReleaseMetadata({ title: "Add retry", body: "" }, { title: "fix: add retry", body: "" }), false);
+  assert.equal(
+    sameReleaseMetadata({ title: "fix: a", body: "Release-As: 2.0.0" }, { title: "fix: a", body: "Release-As: 3.0.0" }),
+    false
+  );
+  assert.equal(
+    sameReleaseMetadata({ title: "fix: a", body: "Release-As: 2.0.0" }, { title: "fix: a", body: "" }),
+    false
+  );
+  assert.equal(
+    sameReleaseMetadata(
+      { title: "fix: a", body: "Release-As: 2.0.0\nRelease-As: 3.0.0" },
+      { title: "fix: a", body: "Release-As: 3.0.0\nRelease-As: 2.0.0" }
+    ),
+    false
+  );
 });
 
 test("the largest change since the latest release decides the next version", () => {

@@ -397,11 +397,19 @@ test("comment CLI takes the build's word that nothing changed over the level it 
   assert.match(changed.calls.at(-1).pop(), /\*\*1\.5\.0\*\*, a minor release after/);
 });
 
-test("comment CLI leaves the comment to the newer run of a pull request that moved on", () => {
+test("comment CLI leaves the comment alone when a pull request moved on", () => {
   const result = comment({ pull: { ...PULL, title: "fix: add a field" } });
   assert.equal(result.status, 0, result.log);
   assert.match(result.log, /The pull request changed after this run started/);
   assert.deepEqual(result.calls, [["api", "repos/photon-hq/adapter/pulls/8"]]);
+});
+
+test("comment CLI still comments after a non-semantic description edit", () => {
+  const result = comment({ pull: { ...PULL, body: "Summary\n\n<!-- codesmith:footer -->" } });
+  assert.equal(result.status, 0, result.log);
+  assert.match(result.log, /Version comment created/);
+  assert.equal(result.calls.length, 3);
+  assert.deepEqual(result.calls.at(-1).slice(0, 4), ["api", "--method", "POST", "repos/photon-hq/adapter/issues/8/comments"]);
 });
 
 test("comment CLI warns when the call cannot write to pull requests", () => {
