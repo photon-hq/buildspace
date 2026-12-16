@@ -242,6 +242,25 @@ test("a wrapper value handed on whole brings every member it holds", () => {
   assert.deepEqual(rpcs(extractUsage(root)), ["/acme.v1.AcmeService/Put"]);
 });
 
+test("same-named methods on separate local clients keep their own RPCs", () => {
+  const root = linked(checkout({
+    ...WRAPPER,
+    "packages/wrapper/src/index.ts": WRAPPER["packages/wrapper/src/index.ts"] + `
+interface First { run(id: string): Promise<string> }
+interface Second { run(id: string): Promise<string> }
+export function pair(options: Options) {
+  const client = createAcme(options);
+  const first: First = { run: client.get };
+  const second: Second = { run: client.put };
+  return { first, second };
+}`,
+    ...service({ "main.ts": `
+import { pair } from "@acme/wrapper";
+pair({ baseUrl: process.env.ACME_URL! }).first.run("1");` }),
+  }));
+  assert.deepEqual(rpcs(extractUsage(root)), ["/acme.v1.AcmeService/Get"]);
+});
+
 test("a wrapper's client that stays in this project's code runs only what is called on it; handed on, it may run anything", () => {
   const hub = `
 export interface Items { get(id: string): Promise<string>; put(id: string): Promise<string> }
@@ -320,6 +339,21 @@ export const start = () => run(all);`)), get);
   ]) assert.deepEqual(rpcs(usageOf("export const items = hub.items;", { "main.ts": main })), both, main);
   // Exported from a module nothing imports, it may be taken by what runs the module.
   assert.deepEqual(rpcs(usageOf("", { "main.ts": `import { createHub } from "@acme/wrapper";\nexport const items = createHub({ baseUrl: process.env.ACME_URL! }).items;` })), both);
+});
+
+test("an inferred return type exposes the members without the local variable name", () => {
+  const manifest = packageManifests(checkout({
+    ...WRAPPER,
+    "packages/wrapper/src/index.ts": WRAPPER["packages/wrapper/src/index.ts"] + `
+export function build(options: Options) {
+  const client = createAcme(options);
+  const result = { read: client.get, write: client.put };
+  return result;
+}`,
+  })).get("@acme/wrapper");
+  const { members } = closure(manifest.nodes, "build.read", false);
+  assert.deepEqual([...members].flatMap((name) => manifest.nodes[name].uses)
+    .map((i) => manifest.entries[i].rpc).filter(Boolean), ["/acme.v1.AcmeService/Get"]);
 });
 
 test("a published wrapper's manifest is read from its dist", () => {
