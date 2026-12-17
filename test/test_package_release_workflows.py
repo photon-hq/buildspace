@@ -42,6 +42,18 @@ def without_level_gate(value):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_only_the_stage_build_can_opt_in_to_blacksmith(self):
+        option = STAGE['on']['workflow_call']['inputs']['use-blacksmith']
+        self.assertEqual(option['type'], 'boolean')
+        self.assertEqual(option['default'], 'false')
+        self.assertEqual(
+            STAGE['jobs']['build']['runs-on'],
+            "${{ inputs.use-blacksmith && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}",
+        )
+        for name, job in STAGE['jobs'].items():
+            if name != 'build':
+                self.assertEqual(job['runs-on'], 'ubuntu-24.04', name)
+
     def test_actions_are_pinned_and_inputs_never_reach_a_shell_directly(self):
         for workflow in (STAGE, PROMOTE):
             for job in workflow['jobs'].values():
