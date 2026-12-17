@@ -80,7 +80,7 @@ function callsServices(pkgDir, cache, path = []) {
  * tracer; `satisfied` collects the deferred entries a call here fills.
  */
 export function createWrappers(ctx) {
-  const { program, checker, project, manifests, record, site, trace, transportOrigins, satisfied, isOwnDecl, sources, calleeDecl, aliased } = ctx;
+  const { program, checker, project, manifests, record, site, trace, transportOrigins, satisfied, isOwnDecl, sources, aliased } = ctx;
 
   let byPackage;
   const filesOf = (pkgDir) => {
@@ -184,15 +184,14 @@ export function createWrappers(ctx) {
 
   // ---- a value of another package that stays in this project's own code ----
   //
-  // Handed on whole, a value may have any member run. When every place it
-  // reaches here only calls members of its package, those calls are recorded
-  // where they happen and the value adds nothing. It is followed through
-  // variables, fields of object literals (with the path of fields it sits at),
-  // parameters of functions here with one body, and what those functions return.
-  // Anything else (a list, code we cannot read, a cast, a spread or destructuring
-  // of the value itself, a dynamic key, a method or reassignable function, an
-  // object with methods that may read it through `this`, a module handed on
-  // whole) keeps every member.
+  // Handed on whole, a value may have any member run. It is narrowed to the
+  // members called on it only when every place it reaches is one of a few
+  // shapes: a call of its own member; a variable, or a destructuring of its
+  // fields; a field of an object literal none of whose fields may read it as
+  // `this` (with the path of fields it sits at); an argument of a function the
+  // callee names directly (a declaration never reassigned, a `const` function
+  // or a class); the return of such a function; a condition, `&&`, `||`, `??`,
+  // `await` or a test. Any other place keeps every member.
   // ponytail: a published package keeps every member, and so does an export of
   // a module nothing here imports: a runtime may take it.
 
@@ -229,7 +228,11 @@ export function createWrappers(ctx) {
       if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) {
         const target = moduleOf(n.moduleSpecifier);
         const bindings = ts.isImportDeclaration(n) ? n.importClause?.namedBindings : n.exportClause;
-        if (target) imported.add(target);
+        // `import type` and `export type` are erased: they take nothing at run time.
+        const erased = (ts.isImportDeclaration(n) ? n.importClause?.isTypeOnly : n.isTypeOnly) ||
+          (!!bindings && (ts.isNamedImports(bindings) || ts.isNamedExports(bindings)) && !n.importClause?.name &&
+            bindings.elements.length > 0 && bindings.elements.every((element) => element.isTypeOnly));
+        if (target && !erased) imported.add(target);
         // `import * as m`, `export *`, `export * as m`: every export rides along unseen.
         if (target && (ts.isExportDeclaration(n) ? !bindings || ts.isNamespaceExport(bindings) : bindings && ts.isNamespaceImport(bindings))) whole.add(target);
       }
@@ -271,17 +274,31 @@ export function createWrappers(ctx) {
     }
     return calls.length ? calls : null;
   }
-  /** A function no other body can replace: a declaration never assigned, a constructor, or a `const` one. */
-  const fixed = (fn) => {
-    if (!fn?.body) return false;
-    if (ts.isConstructorDeclaration(fn)) return true;
-    if (ts.isFunctionDeclaration(fn)) return !(byDecl.get(fn) ?? []).some((n) => ts.isBinaryExpression(n.parent) && n.parent.left === n);
-    return (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) && ts.isVariableDeclaration(fn.parent) && fn.parent.initializer === fn &&
-      !!(ts.getCombinedNodeFlags(fn.parent) & ts.NodeFlags.Const);
+  /** The one body a call runs: its callee names a function declared here and never reassigned, a `const` function, or a class. */
+  const bodyOf = (call) => {
+    const callee = ts.skipParentheses(call.expression);
+    const decls = ts.isIdentifier(callee) ? aliased(checker.getSymbolAtLocation(callee))?.declarations ?? [] : [];
+    const [decl] = decls;
+    if (decls.length && decls.every(ts.isFunctionDeclaration)) {
+      const body = decls.find((d) => d.body);
+      return body && !(byDecl.get(decl) ?? []).some((n) => ts.isBinaryExpression(n.parent) && n.parent.left === n) ? body : null;
+    }
+    if (decls.length !== 1) return null;
+    if (ts.isVariableDeclaration(decl) && ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) {
+      const fn = decl.initializer && ts.skipParentheses(decl.initializer);
+      return fn && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) ? fn : null;
+    }
+    if (ts.isClassDeclaration(decl) && ts.isNewExpression(call)) return decl.members.find((m) => ts.isConstructorDeclaration(m) && m.body) ?? null;
+    return null;
   };
-  /** An object literal whose functions may read what it holds through `this`. */
-  const hasMethods = (literal) => literal.properties.some((q) => ts.isMethodDeclaration(q) || ts.isAccessor(q) ||
-    (ts.isPropertyAssignment(q) && ts.isFunctionExpression(q.initializer)));
+  // Called through the object it sits in, a function other than an arrow may read that object as `this`.
+  const mayReadThis = (type) => (type.isUnion() ? type.types : [type]).some((t) => t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ||
+    t.getCallSignatures().some((sig) => sig.thisParameter || !sig.declaration || !(ts.isArrowFunction(sig.declaration) || ts.isFunctionTypeNode(sig.declaration))));
+  /** An object literal none of whose fields can read it: no getter, setter or method, and no field that may be such a function. */
+  const plain = (literal) => literal.properties.every((q) => {
+    if (ts.isSpreadAssignment(q)) return !checker.getTypeAtLocation(q.expression).getProperties().some((prop) => mayReadThis(checker.getTypeOfSymbolAtLocation(prop, q)));
+    return (ts.isPropertyAssignment(q) || ts.isShorthandPropertyAssignment(q)) && !mayReadThis(checker.getTypeAtLocation(q.name));
+  });
 
   /** Whether the value of `expr`, at `path` of its fields, only has members of its `type` called on it here. */
   function confined(expr, path, type, state) {
@@ -303,18 +320,18 @@ export function createWrappers(ctx) {
     }
     if (ts.isVariableDeclaration(p) && p.initializer === at) return bound(p, path, type, state);
     if ((ts.isPropertyAssignment(p) && p.initializer === at) || (ts.isShorthandPropertyAssignment(p) && p.name === at)) {
-      return !ts.isComputedPropertyName(p.name) && !hasMethods(p.parent) && next(p.parent, [nameText(p.name), ...path]);
+      return !ts.isComputedPropertyName(p.name) && plain(p.parent) && next(p.parent, [nameText(p.name), ...path]);
     }
     // Copied field by field into another object: the fields keep their names.
-    if (ts.isSpreadAssignment(p)) return path.length > 0 && !hasMethods(p.parent) && next(p.parent);
+    if (ts.isSpreadAssignment(p)) return path.length > 0 && plain(p.parent) && next(p.parent);
     // Either branch is the value of the whole.
     if (ts.isConditionalExpression(p) && p.condition !== at) return next(p);
     if ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression !== at) {
       const position = p.arguments.indexOf(at);
       // A preceding spread may consume any number of parameters.
       if (p.arguments.slice(0, position).some(ts.isSpreadElement)) return false;
-      const callee = calleeDecl(p);
-      const params = fixed(callee) ? callee.parameters.filter((param) => !(ts.isIdentifier(param.name) && param.name.text === "this")) : [];
+      const body = bodyOf(p);
+      const params = body ? body.parameters.filter((param) => !(ts.isIdentifier(param.name) && param.name.text === "this")) : [];
       const param = params[position];
       return !!param && !param.dotDotDotToken && bound(param, path, type, state);
     }
@@ -376,8 +393,6 @@ export function createWrappers(ctx) {
     const call = isCallee(id);
     const deep = escapes(id, decl, pkg, call);
     const member = memberKey(decl);
-    // Not handed on and not called: what is called on it is recorded where that happens.
-    if (!deep && !call && !Object.hasOwn(manifest.nodes, member)) return;
     const { called, members } = closure(manifest.nodes, member, deep);
     const via = `${name}#${member}`;
     for (const key of members) {
