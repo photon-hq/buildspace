@@ -60,6 +60,10 @@ on:
       node-version:
         default: '24'
         type: string
+      runner:
+        description: Linux runner label for the build job only (install, verify and pack)
+        default: ubuntu-24.04
+        type: string
       setup-pnpm:
         description: Set up the repository's pinned pnpm; disable for npm-only repositories
         default: true
@@ -171,7 +175,7 @@ jobs:
   build:
     needs: version
     if: github.ref == 'refs/heads/main' || inputs.dry-run
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
     permissions:
       contents: read

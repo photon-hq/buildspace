@@ -42,6 +42,15 @@ def without_level_gate(value):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_only_the_stage_build_uses_the_callers_runner(self):
+        runner = STAGE['on']['workflow_call']['inputs']['runner']
+        self.assertEqual(runner['type'], 'string')
+        self.assertEqual(runner['default'], 'ubuntu-24.04')
+        self.assertEqual(STAGE['jobs']['build']['runs-on'], '${{ inputs.runner }}')
+        for name, job in STAGE['jobs'].items():
+            if name != 'build':
+                self.assertEqual(job['runs-on'], 'ubuntu-24.04', name)
+
     def test_actions_are_pinned_and_inputs_never_reach_a_shell_directly(self):
         for workflow in (STAGE, PROMOTE):
             for job in workflow['jobs'].values():

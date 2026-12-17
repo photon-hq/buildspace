@@ -461,6 +461,12 @@ source commit, and moves `latest`.
   `INSTALL_TOKEN` secret and use it in `install`, for example
   `install: pnpm install --frozen-lockfile --config.//registry.example/:_authToken="$INSTALL_TOKEN"`.
   Only the install script sees it; `verify` and `pack` do not.
+- **Build runner.** Set `runner` under `with` on the stage call to choose a
+  Linux runner label for install, verify and pack, for example
+  `runner: blacksmith-4vcpu-ubuntu-2404`. It defaults to `ubuntu-24.04`.
+  Choose a runner that can safely execute pull request code as well as main
+  builds. Only the read-only `build` job uses this label; versioning,
+  commenting and publishing stay on GitHub-hosted runners.
 - **npm-only repositories.** Set `setup-pnpm: false` and `install: npm ci`.
   Node supplies npm; the workflow skips pnpm's package-manager-field check.
   Existing callers still set up their pinned pnpm by default, and `bun-version`
