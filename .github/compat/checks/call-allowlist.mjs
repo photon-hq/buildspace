@@ -97,7 +97,7 @@ export function evaluateApp({ index, baseline, environment, app, workloads: list
   const findings = new Map();
   const inconclusive = new Map();
   const add = (map, finding) => { if (!map.has(finding.key)) map.set(finding.key, finding); };
-  // A denial is certain unless another workload is allowed the same call (Service and RPC) from every site denied:
+  // A denial is certain unless another workload is allowed the same call (Service, port and RPC) from every site denied:
   // workloads of one image that split its code at run time (by role) differ only there.
   const siteKey = (site) => `${site.file}:${site.line}`;
   const allowed = new Map();
@@ -135,11 +135,11 @@ export function evaluateApp({ index, baseline, environment, app, workloads: list
           continue;
         }
         for (const [rpc, sites] of rpcs) {
+          const call = `${resolved.key}:${resolved.port.port}${rpc}`;
           const result = authorize(index, resolved, { principal, path: rpc });
           if (result.decision === "allow") {
             // A workload whose code is unknown is credited with no site: it may run none of them.
             if (unattributed) continue;
-            const call = `${resolved.key}${rpc}`;
             if (!allowed.has(call)) allowed.set(call, []);
             allowed.get(call).push({ workload: workload.name, sites: new Set(sites.map(siteKey)) });
             continue;
@@ -150,14 +150,14 @@ export function evaluateApp({ index, baseline, environment, app, workloads: list
             key: `${environment}/${principal}->${resolved.key}${rpc}`,
           };
           // The key stays the denial's, so a change that tells the code apart compares with it.
-          if (result.decision === "deny") denied.push({ finding, unattributed, sites });
+          if (result.decision === "deny") denied.push({ finding, unattributed, sites, call });
           else add(inconclusive, { kind: "policy-undecided", ...finding });
         }
       }
     }
   }
-  for (const { finding, unattributed, sites } of denied) {
-    const allowedFor = (allowed.get(`${finding.service}${finding.rpc}`) ?? [])
+  for (const { finding, unattributed, sites, call } of denied) {
+    const allowedFor = (allowed.get(call) ?? [])
       .find((other) => other.workload !== finding.workload && sites.every((site) => other.sites.has(siteKey(site))))?.workload;
     if (unattributed) add(inconclusive, { ...finding, kind: "code-unattributed" });
     else if (allowedFor) add(inconclusive, { ...finding, kind: "allowed-elsewhere", allowedFor });

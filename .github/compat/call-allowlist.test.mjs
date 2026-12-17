@@ -286,6 +286,28 @@ spec:
   const elsewhere = evaluateApp({ index: index({ aerial: [...aerial(), ...other, ...workerAllow] }), environment: "staging", app: "voice",
     workloads: workloads(voice({ AERIAL_URL: "http://aerial-other.aerial:4050" }, worker)), usage: usage([[`${RPC}/UpdateMessage`]]) });
   assert.deepEqual(elsewhere.findings.map(({ kind, workload, service }) => [kind, workload, service]).filter(([, w]) => w === "voice"), [["not-allowed", "voice", "aerial/aerial-other"]]);
+  // Nor does one on another port of the Service.
+  const otherPort = parseObjects(`
+kind: AuthorizationPolicy
+metadata: { name: aerial-voice-worker-allow, namespace: aerial }
+spec:
+  action: ALLOW
+  targetRefs: [{ group: "", kind: Service, name: aerial-voice-rpc }]
+  rules: [{ from: [{ source: { principals: [cluster.local/ns/voice/sa/voice-worker] } }], to: [{ operation: { methods: [POST], ports: ["4051"], paths: ["${RPC}/UpdateMessage"] } }] }]`);
+  const twoPorts = parseObjects(`
+kind: Service
+metadata: { name: aerial-voice-rpc, namespace: aerial, labels: { istio.io/use-waypoint: waypoint } }
+spec: { selector: { app: aerial, role: direct }, ports: [{ name: grpc, port: 4050, targetPort: 4050 }, { name: grpc2, port: 4051, targetPort: 4051 }] }
+---
+kind: AuthorizationPolicy
+metadata: { name: aerial-api-direct-allow-4051, namespace: aerial }
+spec:
+  selector: { matchLabels: { app: aerial, role: direct } }
+  rules: [{ from: [{ source: { principals: [cluster.local/ns/aerial/sa/waypoint] } }], to: [{ operation: { ports: ["4051"] } }] }]`)
+    .concat(aerial().filter((o) => o.kind !== "Service" || o.metadata.name !== "aerial-voice-rpc"));
+  const byPort = evaluateApp({ index: index({ aerial: [...twoPorts, ...otherPort] }), environment: "staging", app: "voice",
+    workloads: workloads(voice(undefined, worker.replace("aerial-voice-rpc.aerial:4050", "aerial-voice-rpc.aerial:4051"))), usage: usage([[`${RPC}/UpdateMessage`]]) });
+  assert.deepEqual(byPort.findings.filter(({ workload }) => workload === "voice").map(({ kind }) => kind), ["not-allowed"]);
   // A workload whose image is unknown may run none of the denied sites: its allowance proves nothing.
   const unknownImage = workloads(voice(undefined, worker.replace("image: voice", "image: elsewhere")));
   const byUnknown = evaluate(unknownImage, { usage: { ...twoSites("apps/voice/a.ts", "apps/worker/w.ts"), code } });
