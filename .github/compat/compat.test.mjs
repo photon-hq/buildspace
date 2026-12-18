@@ -11,7 +11,7 @@ import { CHECKS } from "./checks/index.mjs";
 import { callAllowlist } from "./checks/call-allowlist.mjs";
 import runningCommit from "./checks/running-commit.mjs";
 import {
-  annotations, checkContext, collect, groupFindings, isBlocking, MARKER, plan, publishComment, renderComment, runCheck, summaryText,
+  annotations, checkContext, collect, groupFindings, isBlocking, MARKER, plan, publishComment, renderComment, runCheck, startsComment, summaryText,
 } from "./compat.mjs";
 import { exempts, parseConfig } from "./config.mjs";
 import { ARGO, confirmed, deployedDigestsMatch, HISTORY, runningCommits } from "./running.mjs";
@@ -414,6 +414,15 @@ function commentStore(initial = []) {
   };
 }
 
+test("a pull request is told when nothing could be checked, and a missing plan only updates a comment already there", () => {
+  const context = { repository: REPO, target: "staging", commit: "a".repeat(40), head: "a".repeat(40), pr: 7, checks: [], skipped: [], config: {} };
+  const unreadable = collect({ ...context, problems: [{ kind: "manifest-unreadable", message: "GitHub rate limit reached (HTTP 403); it resets at 11:55 UTC" }] }, [], { target: "staging" });
+  assert.deepEqual([startsComment(unreadable), unreadable.blocking], [true, false]);
+  assert.match(renderComment(unreadable), /^<!-- compat -->\n## Compatibility checks: not checked\n[\s\S]*### Compat\n\n- Cannot read application-manifest: GitHub rate limit reached \(HTTP 403\); it resets at 11:55 UTC\. Re-run;/);
+  assert.equal(startsComment(collect({ ...context, problems: [] }, [], { target: "staging" })), false);
+  assert.equal(startsComment(collect(undefined, [], { target: "staging" })), false);
+});
+
 test("one comment: created when there is something to say, updated in place, never another author's", async () => {
   const store = commentStore([{ id: 1, user: { login: "someone" }, body: `${MARKER}\nquoted` }]);
   const publish = (body, create) => publishComment({ ...store, repository: REPO, pr: 7, body, create });
@@ -439,8 +448,7 @@ test("end to end: plan, run the sample check, report, then a push that merges th
       runCheck(CHECKS.find((check) => check.id === id), JSON.parse(JSON.stringify(context)), { api, git: f.git })));
     const record = JSON.parse(JSON.stringify(collect(context, JSON.parse(JSON.stringify(results)), { target: "staging" })));
     const body = renderComment(record);
-    const create = record.checks.some((check) => ["fail", "inconclusive"].includes(check.status));
-    return { record, body, published: await publishComment({ ...store, repository: REPO, pr: 7, body, create }) };
+    return { record, body, published: await publishComment({ ...store, repository: REPO, pr: 7, body, create: startsComment(record) }) };
   };
 
   const first = await push(f.P);

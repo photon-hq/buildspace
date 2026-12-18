@@ -372,7 +372,8 @@ export function renderComment(record, { full = false, runUrl } = {}) {
   const notYet = sections.filter((section) => !section.blocking).reduce((sum, section) => sum + section.findings.length, 0);
   const undecided = sections.filter((section) => !section.blocking).flatMap((section) => groupFindings(section.undecided).map((group) => ({ ...group, title: section.title })));
   const undecidedCount = sections.filter((section) => !section.blocking).reduce((sum, section) => sum + section.undecided.length, 0);
-  const headline = toFix ? `${toFix} to fix before ${before}` : notYet || undecidedCount ? `passed, ${notYet + undecidedCount} not blocking yet` : checks.length ? "passed" : "nothing to check";
+  // A problem of the framework's own means no check ran: that is not a pass.
+  const headline = toFix ? `${toFix} to fix before ${before}` : record.problems.length ? "not checked" : notYet || undecidedCount ? `passed, ${notYet + undecidedCount} not blocking yet` : checks.length ? "passed" : "nothing to check";
   const lines = [MARKER, `## Compatibility checks: ${headline}`, ""];
   if ((notYet || undecidedCount) && !toFix && !checks.some((check) => check.mode === "required"))
     lines.push(`> **Not blocking yet.** These checks are new, so they only report. Nothing here blocks ${before}.`, "");
@@ -491,6 +492,16 @@ export function githubWriter(token, fetchImpl = fetch) {
  * Keep one comment on the pull request: update ours in place, create it only
  * when there is something to report, and never touch another author's.
  */
+/**
+ * Whether a pull request with no comment yet gets one: something blocks, a
+ * check found or could not decide something, or nothing was checked because
+ * the config is invalid or application-manifest could not be read. A plan
+ * that left no result only updates a comment already there.
+ */
+export const startsComment = (record) => record.blocking
+  || record.problems.some((problem) => ["config-invalid", "manifest-unreadable"].includes(problem.kind))
+  || record.checks.some((check) => ["fail", "inconclusive"].includes(check.status) || check.exempted?.length);
+
 export async function publishComment({ api, write, repository, pr, body, create }) {
   let ours;
   for (let page = 1; !ours; page++) {
@@ -578,10 +589,7 @@ async function main([command, id]) {
     await output("blocking", String(record.blocking));
     const pr = context?.pr ?? (Number(env.PR_NUMBER) || undefined);
     if (pr && env.GH_TOKEN) {
-      // A missing secret or an unreadable manifest only updates a comment already there.
-      const create = record.blocking || record.problems.some((problem) => problem.kind === "config-invalid")
-        || record.checks.some((check) => ["fail", "inconclusive"].includes(check.status) || check.exempted?.length);
-      console.log(`Comment: ${await publishComment({ api, write: githubWriter(env.GH_TOKEN), repository: env.GITHUB_REPOSITORY, pr, body, create })}`);
+      console.log(`Comment: ${await publishComment({ api, write: githubWriter(env.GH_TOKEN), repository: env.GITHUB_REPOSITORY, pr, body, create: startsComment(record) })}`);
     }
     console.log(body);
   } else if (command === "produce") {

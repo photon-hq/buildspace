@@ -188,6 +188,9 @@ export function github(token, fetchImpl = fetch) {
       });
       if (response.status === 404) return undefined;
       if (response.ok) return accept.endsWith("+json") && !accept.includes("raw") ? response.json() : response.text();
+      // GitHub answers 403 or 429 once the token's requests for the hour are spent.
+      const reset = response.headers?.get("x-ratelimit-remaining") === "0" && Number(response.headers.get("x-ratelimit-reset"));
+      if (reset) throw new Error(`GitHub rate limit reached (HTTP ${response.status}); it resets at ${new Date(reset * 1000).toISOString().slice(11, 16)} UTC`);
       if (attempt === 3 || ![429, 500, 502, 503, 504].includes(response.status))
         throw new Error(`HTTP ${response.status}`);
       await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
