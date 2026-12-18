@@ -242,6 +242,62 @@ test("a wrapper value handed on whole brings every member it holds", () => {
   assert.deepEqual(rpcs(extractUsage(root)), ["/acme.v1.AcmeService/Put"]);
 });
 
+// Members of one function's locals share a key, so whichever local a caller is handed, its call is listed.
+test("a function's locals keep their calls reachable through its return type, inline or named", () => {
+  const usageOf = (wrapper) => extractUsage(linked(checkout({
+    ...WRAPPER,
+    "packages/wrapper/src/index.ts": WRAPPER["packages/wrapper/src/index.ts"] + wrapper,
+    ...service({ "main.ts": `
+import { choose } from "@acme/wrapper";
+choose({ baseUrl: process.env.ACME_URL! }).run("1");` }),
+  })));
+  for (const wrapper of [`
+export function choose(options: Options): { run(id: string): Promise<string> } {
+  const client = createAcme(options);
+  const first: { run(id: string): Promise<string> } = { run: client.get };
+  const second = { run: client.put };
+  return options.baseUrl ? first : second;
+}`, `
+export interface Runner { run(id: string): Promise<string> }
+export function choose(options: Options): Runner {
+  const client = createAcme(options);
+  const first: Runner = { run: client.get };
+  const second = { run: client.put };
+  return options.baseUrl ? first : second;
+}`]) assert.deepEqual(rpcs(usageOf(wrapper)), ["/acme.v1.AcmeService/Get", "/acme.v1.AcmeService/Put"], wrapper);
+});
+
+// The list may hold a call the code never makes, never miss one it does: no
+// following of the value decides which members run.
+test("a wrapper's client used as a value may run any member, however the code around it reads", () => {
+  const usageOf = (main) => extractUsage(linked(checkout({
+    ...WRAPPER,
+    "packages/wrapper/src/index.ts": WRAPPER["packages/wrapper/src/index.ts"] + `
+export interface Items { get(id: string): Promise<string>; put(id: string): Promise<string> }
+export function createHub(options: Options): { items: Items } {
+  const acme = createAcme(options);
+  return { items: { get: (id) => acme.get(id), put: (id) => acme.put(id) } };
+}`,
+    ...service({ "main.ts": `import { createHub, type Items } from "@acme/wrapper";
+const hub = createHub({ baseUrl: process.env.ACME_URL! });
+${main}` }),
+  })));
+  const put = `function (this: { items: Items }) { return this.items.put("1"); }`;
+  for (const main of [
+    // A function that reads its holder as this, behind an arrow type, Function, a cast, or any.
+    `const run: () => Promise<string> = ${put};\nconst o = { items: hub.items, run };\nexport const go = () => o.run();`,
+    `const run: Function = ${put};\nconst o = { items: hub.items, run };\nexport const go = () => o.run();`,
+    `const impl = ${put};\nconst o = { items: hub.items, run: impl as () => Promise<string> };\nexport const go = () => o.run();`,
+    `declare const extra: any;\nconst o = { items: hub.items, ...extra };\nexport const go = () => o.run();`,
+    // Assigned after the literal is built.
+    `const o: { items: Items; run?: () => Promise<string> } = { items: hub.items };\no.run = ${put};\nexport const go = () => o.run!();`,
+    // A class its decorator replaces, and a function rebound by destructuring.
+    `function swap(_: unknown, _context: ClassDecoratorContext): any { return class { constructor(c: Items) { c.put("1"); } }; }
+@swap class Keeper { constructor(c: Items) { c.get("1"); } }\nexport const go = () => new Keeper(hub.items);`,
+    `let use = (c: Items) => c.get("1");\n[use] = [(c: Items) => c.put("1")];\nexport const go = () => use(hub.items);`,
+  ]) assert.deepEqual(rpcs(usageOf(main)), ["/acme.v1.AcmeService/Get", "/acme.v1.AcmeService/Put"], main);
+});
+
 test("a published wrapper's manifest is read from its dist", () => {
   const manifest = packageManifests(checkout(WRAPPER)).get("@acme/wrapper");
   assert.equal(manifest.package, "@acme/wrapper@1.0.0");
