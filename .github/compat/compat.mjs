@@ -3,6 +3,7 @@
 // .github/workflows/compat.yml runs `plan`, then `check <id>` once per
 // applicable check in parallel jobs, then `report`.
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { appendFile, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -144,11 +145,12 @@ export const cacheKey = (kind, repository, sha) => {
  * `writable` says whether this job may write.
  */
 export function s3Store({ bucket = process.env.COMPAT_CACHE_BUCKET, env = process.env, run = exec, dir = env.RUNNER_TEMP ?? tmpdir(), log = console.log } = {}) {
-  if (!bucket) return undefined;
   const write = env.COMPAT_CACHE_WRITE_ACCESS_KEY_ID && {
     ...env, AWS_ACCESS_KEY_ID: env.COMPAT_CACHE_WRITE_ACCESS_KEY_ID,
     AWS_SECRET_ACCESS_KEY: env.COMPAT_CACHE_WRITE_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN: env.COMPAT_CACHE_WRITE_SESSION_TOKEN,
   };
+  // A job that assumed no role has no cache: it computes, rather than fail every read.
+  if (!bucket || !(env.AWS_ACCESS_KEY_ID || write)) return undefined;
   const aws = (args, options) => run("aws", args, { ...options, timeout: 60_000 });
   const file = () => join(dir, `cache-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
   return {
@@ -192,6 +194,36 @@ export function checkContext(context, check, { api, git, collect, store = s3Stor
   const running = new Map();
   const cache = new Map();
   const looked = [];
+  /**
+   * Compute once per repository commit; `kind` names the tool and its
+   * version. Kept in memory for the job and, with a store, in S3 for every
+   * job. The checked commit's own result is never stored: it is the
+   * caller's code, and only commits an environment runs are.
+   */
+  const cached = (kind, { repository, sha }, compute) => {
+    const key = cacheKey(kind, repository, sha);
+    if (!cache.has(key)) {
+      const own = sha === context.commit || sha === context.head;
+      cache.set(key, (async () => {
+        const hit = await store?.get(key);
+        if (hit !== undefined) return hit;
+        const value = await compute();
+        // An analysis that hit a passing failure is not what that commit is: never stored.
+        if (!own && !value?.transient) await store?.put(key, value);
+        return value;
+      })().catch((error) => { cache.delete(key); throw error; }));
+    }
+    return cache.get(key);
+  };
+  // ArgoCD's confirmation of a deployment never changes, so GitHub is asked for it once, for
+  // every job; a deployment not confirmed yet is asked about again. Two requests a service saved.
+  // ponytail: one S3 read a service; a single index object if the reads get slow.
+  const confirmedOnce = (environment, service) => async (entry, ask) => {
+    const images = createHash("sha256").update([...entry.digests].sort().join(",")).digest("hex").slice(0, 16);
+    const answer = await cached(`confirmed@1/${environment}/${service}/${images}`, { repository: entry.repository, sha: entry.ref },
+      async () => (await ask()) ? { confirmed: true } : { transient: true });
+    return answer.confirmed === true;
+  };
   return {
     repository: context.repository, target: context.target, commit: context.commit, head: context.head,
     base: context.base, branch: context.branch, pr: context.pr, apps: context.apps,
@@ -205,34 +237,14 @@ export function checkContext(context, check, { api, git, collect, store = s3Stor
       if (!running.has(key)) {
         const deployment = context.deployments[environment]?.[service];
         if (!deployment) throw new Error(`${service} is not deployed in ${environment}`);
-        running.set(key, runningCommits(api, environment, service, deployment).then((result) => {
+        running.set(key, runningCommits(api, environment, service, deployment, store && confirmedOnce(environment, service)).then((result) => {
           looked.push({ environment, service, ...result });
           return result;
         }, (error) => { running.delete(key); throw error; }));
       }
       return running.get(key);
     },
-    /**
-     * Compute once per repository commit; `kind` names the tool and its
-     * version. Kept in memory for the job and, with a store, in S3 for every
-     * job. The checked commit's own result is never stored: it is the
-     * caller's code, and only commits an environment runs are.
-     */
-    cached(kind, { repository, sha }, compute) {
-      const key = cacheKey(kind, repository, sha);
-      if (!cache.has(key)) {
-        const own = sha === context.commit || sha === context.head;
-        cache.set(key, (async () => {
-          const hit = await store?.get(key);
-          if (hit !== undefined) return hit;
-          const value = await compute();
-          // An analysis that hit a passing failure is not what that commit is: never stored.
-          if (!own && !value?.transient) await store?.put(key, value);
-          return value;
-        })().catch((error) => { cache.delete(key); throw error; }));
-      }
-      return cache.get(key);
-    },
+    cached,
     readFile: (repository, sha, path) =>
       api(`repos/${repository}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${sha}`, raw),
     async listFiles(repository, sha) {

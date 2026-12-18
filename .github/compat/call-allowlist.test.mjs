@@ -501,6 +501,7 @@ test("the S3 store reads with the job's role, writes once with the write role, a
   // A write that failed for another reason is not cached, and Produce must know.
   await assert.rejects(store.put("denied", {}), /write of denied failed: An error occurred \(AccessDenied\)/);
   assert.equal(s3Store({ bucket: "", env }), undefined);
+  assert.equal(s3Store({ bucket: "b", env: {} }), undefined);
   calls.length = 0;
   await s3Store({ bucket: "b", env: { AWS_ACCESS_KEY_ID: "read" }, run, dir: process.env.TMPDIR ?? "/tmp" }).put("k", {});
   assert.deepEqual(calls, []);

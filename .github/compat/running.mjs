@@ -50,10 +50,11 @@ export const HISTORY = 20;
  * `previousUnknown` means a commit that may still run is missing from
  * `commits`: the history was unreadable, its last HISTORY changes held no
  * confirmed deployment, or an earlier one came from another repository.
+ * `remember(entry, ask)` may answer for `ask` from what an earlier run learned.
  */
-export async function runningCommits(api, environment, service, deployment) {
+export async function runningCommits(api, environment, service, deployment, remember = (entry, ask) => ask()) {
   // An unreadable Deployment counts as unconfirmed: it can only add commits.
-  const isConfirmed = (entry) => confirmed(api, environment, service, entry).catch(() => undefined);
+  const isConfirmed = (entry) => remember(entry, () => confirmed(api, environment, service, entry)).catch(() => undefined);
   const latest = await isConfirmed(deployment);
   if (latest) return { commits: [deployment.ref], confirmation: "confirmed" };
   const confirmation = latest === false ? "unconfirmed" : "unknown";

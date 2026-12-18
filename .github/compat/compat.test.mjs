@@ -401,6 +401,42 @@ test("ctx.cached computes once per repository commit and kind", async () => {
   ]), [1, 1, 2]);
 });
 
+test("a confirmed deployment is asked of GitHub once for every job; one not confirmed yet is asked again", async (t) => {
+  const f = await fixture(t);
+  const stored = new Map();
+  const store = { get: async (key) => stored.get(key), put: async (key, value) => { stored.set(key, value); } };
+  const deployments = await declared(f.table)();
+  const context = { repository: "photon-hq/application-manifest", deployments, config: { exemptions: [] }, target: "staging" };
+  const job = (api, overrides = {}) => checkContext({ ...context, ...overrides }, runningCommit, { api, git: f.git, store });
+  const first = fakeApi(f.table);
+  assert.deepEqual(await job(first).runningCommits("production", "svc"), { commits: [f.H], confirmation: "confirmed" });
+  assert.equal(first.calls.length, 2);
+  assert.deepEqual([...stored.values()], [{ confirmed: true }]);
+  assert.match([...stored.keys()][0], new RegExp(`^compat/v1/confirmed%401%2Fproduction%2Fsvc%2F[0-9a-f]{16}/photon-hq/svc/${f.H}\\.json$`));
+  // The next job asks nothing, even with GitHub out of reach.
+  const later = fakeApi({});
+  assert.deepEqual(await job(later).runningCommits("production", "svc"), { commits: [f.H], confirmation: "confirmed" });
+  assert.deepEqual(later.calls, []);
+  // Other images of the same commit are another deployment.
+  const rebuilt = { ...deployments, production: { svc: { ...deployments.production.svc, digests: [digest(8)] } } };
+  const again = fakeApi({});
+  assert.equal((await job(again, { deployments: rebuilt }).runningCommits("production", "svc")).confirmation, "unconfirmed");
+  assert.ok(again.calls.length > 0);
+  // Staging's B is not confirmed yet: nothing is stored, so its confirmation is seen when it comes.
+  assert.deepEqual((await job(fakeApi(f.table)).runningCommits("staging", "svc")).commits, [f.B, f.A]);
+  assert.equal(stored.size, 1);
+  const confirmedNow = fakeApi({ ...f.table,
+    [`repos/${REPO}/deployments?sha=${f.B}&environment=staging%2Fsvc&per_page=100`]: [{ id: 2, creator: { login: ARGO } }],
+    [`repos/${REPO}/deployments/2/statuses?per_page=100`]: [{ creator: { login: ARGO }, state: "success", description: `Deployed ecr/x@sha256:${digest(2)}` }],
+  });
+  assert.deepEqual(await job(confirmedNow).runningCommits("staging", "svc"), { commits: [f.B], confirmation: "confirmed" });
+  assert.equal(stored.size, 2);
+  // Without a store every job asks, as before.
+  const plain = fakeApi(f.table);
+  await checkContext(context, runningCommit, { api: plain, git: f.git, store: undefined }).runningCommits("production", "svc");
+  assert.equal(plain.calls.length, 2);
+});
+
 test("the report blocks on a missing plan only when a promotion has required checks", () => {
   assert.equal(collect(undefined, [], { target: "production", checks: [{ mode: "hint" }] }).blocking, false);
   assert.equal(collect(undefined, [], { target: "production", checks: [{ mode: "required" }] }).blocking, true);
