@@ -239,6 +239,38 @@ test("without roles, a workload runs the code its image builds; an unknown image
   assert.deepEqual([result.findings, result.inconclusive.map((finding) => [finding.kind, finding.key])], [[], [["code-unattributed", known.key]]]);
 });
 
+test("roles narrow the code a workload's image builds, never widen it", () => {
+  const code = {
+    images: { voice: "apps/voice/Dockerfile", worker: "apps/worker/Dockerfile" }, templates: [],
+    dockerfiles: { "apps/voice/Dockerfile": ["apps/voice", "packages/shared"], "apps/worker/Dockerfile": ["apps/worker"] }, packages: ["apps/voice", "apps/worker", "packages/shared"], count: 2,
+  };
+  const appConfig = { workloads: { voice: { role: "api" } }, roles: { api: { paths: ["apps/voice/api/**"] }, jobs: { paths: ["apps/voice/jobs/**"] } } };
+  const kinds = (file) => evaluateApp({ index: index({ aerial: aerial() }), environment: "staging", app: "voice", workloads: workloads(voice()), usage: { ...usage([[`${RPC}/UpdateMessage`, file]]), code }, appConfig })
+    .findings.map((finding) => finding.kind);
+  // Its role's code, and code of its image no role claims.
+  assert.deepEqual(kinds("apps/voice/api/update.ts"), ["not-allowed"]);
+  assert.deepEqual(kinds("packages/shared/update.ts"), ["not-allowed"]);
+  // Another role's code of the same image, and code no role claims that another image builds.
+  assert.deepEqual(kinds("apps/voice/jobs/update.ts"), []);
+  assert.deepEqual(kinds("apps/worker/update.ts"), []);
+});
+
+test("a denial on one port of a Service is not the denial on another", () => {
+  const twoPorts = parseObjects(`
+kind: Service
+metadata: { name: aerial-voice-rpc, namespace: aerial, labels: { istio.io/use-waypoint: waypoint } }
+spec: { selector: { app: aerial, role: direct }, ports: [{ name: grpc, port: 4050, targetPort: 4050 }, { name: grpc2, port: 4051, targetPort: 4051 }] }`)
+    .concat(aerial().filter((object) => object.kind !== "Service"));
+  // Two workloads of one service account, each calling its own port.
+  const second = `
+---
+kind: Deployment
+metadata: { name: voice-second, namespace: voice }
+spec: { template: { metadata: { labels: { app: voice } }, spec: { serviceAccountName: voice, containers: [{ name: second, image: voice, env: [{ name: AERIAL_URL, value: "http://aerial-voice-rpc.aerial:4051" }] }] } } }`;
+  const result = evaluateApp({ index: index({ aerial: twoPorts }), environment: "staging", app: "voice", workloads: workloads(voice(undefined, second)), usage: usage([[`${RPC}/UpdateMessage`]]) });
+  assert.deepEqual(result.findings.map(({ kind, workload, key }) => [kind, workload, key.includes(":4051/")]), [["not-allowed", "voice", false], ["not-allowed", "voice-second", true]]);
+});
+
 test("calls are checked per workload through the variable it sets; roles narrow the code a workload runs", () => {
   const mesh = index({ aerial: aerial() });
   const list = workloads(voice());
