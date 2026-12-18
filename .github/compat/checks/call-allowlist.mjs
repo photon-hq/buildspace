@@ -29,19 +29,17 @@ export function runs(file, role, roles = {}) {
 }
 
 /**
- * Which files a workload runs: by its role when the config maps roles, else
- * by the code its images build (code.mjs). `known` is false when neither
- * tells, and every file then counts.
+ * Which files a workload runs: those its images build (code.mjs), and of
+ * them, when the config maps roles, those of its role. `known` is false when
+ * neither tells, and every file then counts.
  */
 export function workloadCode(workload, usage, appConfig = {}) {
-  if (Object.keys(appConfig.roles ?? {}).length) {
-    const role = appConfig.workloads?.[workload.name]?.role;
-    return { known: true, runs: (file) => runs(file, role, appConfig.roles) };
-  }
   const found = workload.containers.map((container) => dirsFor(usage.code, imageName(container.image))).filter(Boolean);
-  if (!found.length) return { known: false, runs: () => true };
   const dirs = found.flat();
-  return { known: true, runs: (file) => runsIn(usage.code, dirs, file) };
+  const built = found.length ? (file) => runsIn(usage.code, dirs, file) : () => true;
+  if (!Object.keys(appConfig.roles ?? {}).length) return { known: found.length > 0, runs: built };
+  const role = appConfig.workloads?.[workload.name]?.role;
+  return { known: true, runs: (file) => built(file) && runs(file, role, appConfig.roles) };
 }
 
 /** The RPCs a workload's code calls, by proto service: Map<service, Map<rpc, sites>>. */
@@ -135,7 +133,8 @@ export function evaluateApp({ index, baseline, environment, app, workloads: list
           const finding = {
             ...base, variable, service: resolved.key, rpc, hop: result.hop, policy: result.policy, allows: result.allows,
             reason: result.reason, location: at(sites[0]), sites: sites.length,
-            key: `${environment}/${principal}->${resolved.key}${rpc}`,
+            // The port too: a denial on one port is not the denial on another.
+            key: `${environment}/${principal}->${resolved.key}:${resolved.port.port}${rpc}`,
           };
           // The key stays the denial's, so a change that tells the code apart compares with it.
           if (result.decision === "deny" && unattributed) add(inconclusive, { ...finding, kind: "code-unattributed" });
