@@ -192,8 +192,37 @@ export function walkUses(ctx, wrappers) {
     } else if (!program.isSourceFileDefaultLibrary(sf) && !isGeneratedFile(sf)) foreignUse(id, decl);
   }
 
+  /**
+   * A value given to a place of a declared type: each member of the type
+   * reaches the value's member of that name, and so on through their types and
+   * type arguments. The value's path there needs no following: every place
+   * that changes its type links the two.
+   * ponytail: four levels down, and no link through `any`, `unknown` or what a
+   * signature returns; such a value's members are reached only as before.
+   */
+  function reaches(to, from, depth = 0) {
+    const args = (type) => (type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : type.aliasTypeArguments) ?? [];
+    for (const part of to.isUnion() ? to.types : [to]) {
+      const target = part.getNonNullableType();
+      if (target === from || !(target.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) || depth > 3) continue;
+      args(target).forEach((arg, i) => args(from)[i] && reaches(arg, args(from)[i], depth + 1));
+      for (const property of checker.getPropertiesOfType(target)) {
+        const declared = (property.declarations ?? []).filter(isOwnDecl);
+        const given = declared.length ? checker.getPropertyOfType(from, property.name) : undefined;
+        if (!given) continue;
+        for (const impl of (given.declarations ?? []).filter(isOwnDecl))
+          for (const decl of declared) if (memberKey(decl) !== memberKey(impl)) node(memberKey(decl)).aliases.add(memberKey(impl));
+        reaches(checker.getTypeOfSymbol(property), checker.getTypeOfSymbol(given), depth + 1);
+      }
+    }
+  }
+
   for (const sf of sources) {
     const visit = (n) => {
+      if (ts.isExpression(n) && !ts.isObjectLiteralExpression(n) && !inTypePosition(n)) {
+        const to = checker.getContextualType(n);
+        if (to) reaches(to, checker.getTypeAtLocation(n));
+      }
       if ((ts.isIdentifier(n) || (ts.isStringLiteralLike(n) && (isMemberName(n) || isQuotedKey(n)))) && !inTypePosition(n)) {
         const symbol = resolveName(n);
         const generated = (symbol?.declarations ?? []).filter((decl) => tagOf(decl));
@@ -209,8 +238,8 @@ export function walkUses(ctx, wrappers) {
       if ((ts.isPropertyAssignment(n) || ts.isMethodDeclaration(n) || ts.isShorthandPropertyAssignment(n)) && ts.isObjectLiteralExpression(n.parent) &&
         !inArgument(n.parent) && n.name && !ts.isComputedPropertyName(n.name)) {
         const contextual = checker.getContextualType(n.parent);
-        const property = contextual && checker.getPropertyOfType(contextual.getNonNullableType(), nameText(n.name));
-        for (const decl of property?.declarations ?? []) {
+        const parts = !contextual ? [] : contextual.isUnion() ? contextual.types : [contextual];
+        for (const decl of parts.flatMap((part) => checker.getPropertyOfType(part.getNonNullableType(), nameText(n.name))?.declarations ?? [])) {
           if (!isOwnDecl(decl) || decl === n) continue;
           const from = memberKey(decl);
           const to = memberKey(n);
