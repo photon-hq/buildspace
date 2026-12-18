@@ -257,6 +257,12 @@ export ${returns.startsWith("Promise") ? "async " : ""}function choose(options: 
     [choose("Promise<Runner>", `return { run: client.put };`), `choose(o).then((r) => r.run("1"));`],
     [choose("Promise<Runner>", `const local = { run: client.put };\n  return local;`), `choose(o).then((r) => r.run("1"));`],
     [choose("Runner", `const local = { run: client.put };\n  const out: Runner = local;\n  return out;`), `choose(o).run("1");`],
+    // A promise taken as another promise type: the two pair their type arguments by position.
+    [`${runner}
+export function choose(options: Options): PromiseLike<Runner> {
+  const local = { run: createAcme(options).put };
+  return Promise.resolve(local);
+}`, `choose(o).then((r) => r.run("1"));`],
     [choose("Runner", `const base = { run: client.put };\n  return { ...base };`), `choose(o).run("1");`],
     [choose("Runner[]", `const list = [{ run: client.put }];\n  return list;`), `choose(o)[0]!.run("1");`],
     // Under another member: a shorthand property, and an object inside the local.
