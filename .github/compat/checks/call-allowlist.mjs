@@ -21,7 +21,7 @@ import { CONFIG_PATH } from "../config.mjs";
 import { imageName } from "../config-check/images.mjs";
 import { checkoutManifest, renderEnvironment, workloads } from "../manifest.mjs";
 import { authorize, meshIndex, resolveUrl, serviceFacts } from "../policy.mjs";
-import { ROOTS } from "../running.mjs";
+import { inAll, ROOTS, runningUsage } from "../running.mjs";
 
 const short = (sha) => (sha ?? "").slice(0, 7);
 const at = (site) => site ? `${site.file}:${site.line}` : undefined;
@@ -177,26 +177,14 @@ const gapPlace = (gap) => `gap:${gapKey(gap)}@${gap.sites?.[0]?.file ?? ""}`;
 
 /**
  * The keys of what every commit the environment may run shows too, given
- * `evaluate(usage)` for the same manifest and workloads. Empty when one of
- * them is unknown or unreadable: then nothing is known to have been there.
+ * `evaluate(usage)` for the same manifest and workloads.
  */
 async function alreadyThere(ctx, deps, environment, app, evaluate) {
-  const running = await ctx.runningCommits(environment, app);
-  if (running.previousUnknown) return new Set();
-  let keys;
-  for (const sha of running.commits) {
-    let usage;
-    try {
-      usage = await deps.usageOf(ctx, ctx.deployments[environment][app].repository, sha);
-    } catch (error) {
-      console.log(`::notice::Call allowlist: ${environment}/${app} runs ${sha.slice(0, 7)}, whose usage list cannot be read, so every result is reported (${error.message.split("\n")[0]})`);
-      return new Set();
-    }
+  const lists = await runningUsage(ctx, deps.usageOf, environment, app);
+  return inAll((lists ?? []).map((usage) => {
     const was = evaluate(usage);
-    const these = new Set([...was.findings, ...was.inconclusive].map((finding) => finding.key).concat(usageGaps(usage).map(gapPlace)));
-    keys = keys ? new Set([...keys].filter((key) => these.has(key))) : these;
-  }
-  return keys ?? new Set();
+    return new Set([...was.findings, ...was.inconclusive].map((finding) => finding.key).concat(usageGaps(usage).map(gapPlace)));
+  }));
 }
 
 async function forward(ctx, deps) {

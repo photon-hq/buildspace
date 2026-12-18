@@ -1068,7 +1068,9 @@ declares the module is its provider. The check runs `buf build` on each running
 commit of the provider (`.github/compat/proto.mjs`, shared with the proto
 compatibility check). The code compiled against its SDK, so only what it uses
 and the provider lacks is reported: an SDK newer than the provider is fine
-while the new parts are unused.
+while the new parts are unused. As in the call allowlist, only what the change
+adds is reported: a result that each commit the environment runs of this
+repository shows too is counted under "Not this change's".
 
 - Reported: a symbol the provider does not have (`rpc-missing`,
   `message-missing`, `field-missing`, `enum-value-missing`), a field or enum

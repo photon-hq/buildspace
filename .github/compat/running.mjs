@@ -74,3 +74,26 @@ export async function runningCommits(api, environment, service, deployment) {
     return unknown;
   }
 }
+
+/**
+ * The usage list of every commit `app` may run in `environment`, for a check
+ * that reports only what a change adds. Undefined when one of them is unknown
+ * or cannot be read: then nothing is known to have been there before.
+ */
+export async function runningUsage(ctx, usageOf, environment, app) {
+  const running = await ctx.runningCommits(environment, app).catch(() => ({ previousUnknown: true }));
+  if (running.previousUnknown) return undefined;
+  const lists = [];
+  for (const sha of running.commits) {
+    try {
+      lists.push(await usageOf(ctx, ctx.deployments[environment][app].repository, sha));
+    } catch (error) {
+      console.log(`::notice::${environment}/${app} runs ${sha.slice(0, 7)}, whose usage list cannot be read, so every result is reported (${error.message.split("\n")[0]})`);
+      return undefined;
+    }
+  }
+  return lists;
+}
+
+/** What every one of `sets` holds; nothing when there is none. */
+export const inAll = (sets) => sets.length ? sets.reduce((all, set) => new Set([...all].filter((key) => set.has(key)))) : new Set();
