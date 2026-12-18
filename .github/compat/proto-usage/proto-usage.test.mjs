@@ -242,38 +242,29 @@ test("a wrapper value handed on whole brings every member it holds", () => {
   assert.deepEqual(rpcs(extractUsage(root)), ["/acme.v1.AcmeService/Put"]);
 });
 
-test("same-named methods on separate local clients keep their own RPCs", () => {
-  const root = linked(checkout({
+// Members of one function's locals share a key, so whichever local a caller is handed, its call is listed.
+test("a function's locals keep their calls reachable through its return type, inline or named", () => {
+  const usageOf = (wrapper) => extractUsage(linked(checkout({
     ...WRAPPER,
-    "packages/wrapper/src/index.ts": WRAPPER["packages/wrapper/src/index.ts"] + `
-interface First { run(id: string): Promise<string> }
-interface Second { run(id: string): Promise<string> }
-export function pair(options: Options) {
-  const client = createAcme(options);
-  const first: First = { run: client.get };
-  const second: Second = { run: client.put };
-  return { first, second };
-}`,
+    "packages/wrapper/src/index.ts": WRAPPER["packages/wrapper/src/index.ts"] + wrapper,
     ...service({ "main.ts": `
-import { pair } from "@acme/wrapper";
-pair({ baseUrl: process.env.ACME_URL! }).first.run("1");` }),
-  }));
-  assert.deepEqual(rpcs(extractUsage(root)), ["/acme.v1.AcmeService/Get"]);
-});
-
-test("an inferred return type exposes the members without the local variable name", () => {
-  const manifest = packageManifests(checkout({
-    ...WRAPPER,
-    "packages/wrapper/src/index.ts": WRAPPER["packages/wrapper/src/index.ts"] + `
-export function build(options: Options) {
+import { choose } from "@acme/wrapper";
+choose({ baseUrl: process.env.ACME_URL! }).run("1");` }),
+  })));
+  for (const wrapper of [`
+export function choose(options: Options): { run(id: string): Promise<string> } {
   const client = createAcme(options);
-  const result = { read: client.get, write: client.put };
-  return result;
-}`,
-  })).get("@acme/wrapper");
-  const { members } = closure(manifest.nodes, "build.read", false);
-  assert.deepEqual([...members].flatMap((name) => manifest.nodes[name].uses)
-    .map((i) => manifest.entries[i].rpc).filter(Boolean), ["/acme.v1.AcmeService/Get"]);
+  const first: { run(id: string): Promise<string> } = { run: client.get };
+  const second = { run: client.put };
+  return options.baseUrl ? first : second;
+}`, `
+export interface Runner { run(id: string): Promise<string> }
+export function choose(options: Options): Runner {
+  const client = createAcme(options);
+  const first: Runner = { run: client.get };
+  const second = { run: client.put };
+  return options.baseUrl ? first : second;
+}`]) assert.deepEqual(rpcs(usageOf(wrapper)), ["/acme.v1.AcmeService/Get", "/acme.v1.AcmeService/Put"], wrapper);
 });
 
 // The list may hold a call the code never makes, never miss one it does: no

@@ -49,10 +49,9 @@ export function memberKey(decl) {
   for (let node = decl; node && !ts.isSourceFile(node); node = node.parent) {
     if (ts.isExportAssignment(node)) names.push("default");
     else if (NAMED.has(node.kind)) {
-      // Typed locals have interface aliases, so distinguish operations.get from
-      // entitlements.get. Inferred returns expose only the member in the .d.ts.
-      if (ts.isVariableDeclaration(node) && !isHead(node) && !(node.type && names.length)) continue;
-      names.push(declaredDefault(node) ? "default" : nameText(node.name));
+      // A local is named only when it is a unit of its own: a function inside a function.
+      const local = (ts.isFunctionDeclaration(node) || ts.isVariableDeclaration(node)) && !isTopLevel(node);
+      if (!local || isHead(node)) names.push(declaredDefault(node) ? "default" : nameText(node.name));
     }
   }
   return names.reverse().join(".") || "(module)";
