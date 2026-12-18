@@ -324,6 +324,8 @@ spec: { template: { metadata: { labels: { app: voice, photon.codes/callback-revi
     loadUsage: () => usage([[`${RPC}/GetMessage`], [`${RPC}/UpdateMessage`]]),
     checkout: async () => "dir",
     render: async () => rendered({ aerial: aerial(), voice: voice(undefined, retained) }),
+    // The commit staging runs made neither call.
+    usageOf: async () => usage([]),
   });
   const result = await check.evaluate(fakeCtx());
   assert.deepEqual(result.findings.map((finding) => [finding.kind, finding.rpc, finding.workload]), [["not-allowed", `${RPC}/UpdateMessage`, "voice"]]);
@@ -637,6 +639,37 @@ const INCIDENTS = {
   },
 };
 
+test("a service pull request is told only what it adds to the commit the environment runs", async () => {
+  const [get, update] = [`${RPC}/GetMessage`, `${RPC}/UpdateMessage`];
+  const gap = { gap: "module-unresolved", package: "@acme/hub", sites: [{ file: "src/hub.ts", line: 2 }] };
+  const candidate = { ...usage([[get], [update]]), gaps: [gap] };
+  const asked = [];
+  const run = (lists, ctx = {}) => callAllowlist({
+    loadUsage: () => candidate, checkout: async () => "dir",
+    render: async () => rendered({ aerial: aerial(), voice: voice() }),
+    usageOf: async (_, repository, sha) => { asked.push([repository, sha]); const list = lists[sha]; if (!list) throw new Error("not cached"); return list; },
+  }).evaluate(fakeCtx({ runningCommits: async () => ({ commits: Object.keys(lists), confirmation: "confirmed" }), ...ctx }));
+  const [e, d] = ["e".repeat(40), "d".repeat(40)];
+  const shape = (result) => [result.findings.map((finding) => finding.rpc), result.inconclusive.map((finding) => finding.kind), result.existing.map((finding) => finding.rpc ?? finding.gap), result.unmet.length];
+
+  // The running commit has the same denied call and the same gap: neither is this change's.
+  assert.deepEqual(shape(await run({ [e]: candidate })), [[], [], [update, "module-unresolved"], 0]);
+  assert.deepEqual(asked, [["photon-hq/voice", e]]);
+  // It made the call that is allowed, not the denied one: the denial is new, and so is the gap.
+  assert.deepEqual(shape(await run({ [e]: usage([[get]]) })), [[update], ["usage-gap"], [], 1]);
+  // The same gap in another file is a new one.
+  assert.deepEqual(shape(await run({ [e]: { ...candidate, gaps: [{ ...gap, sites: [{ file: "src/other.ts", line: 2 }] }] } })), [[], ["usage-gap"], [update], 0]);
+  // Two commits may run: what only one of them has may still be new to the environment.
+  assert.deepEqual(shape(await run({ [e]: candidate, [d]: usage([[get]]) })), [[update], ["usage-gap"], [], 1]);
+  assert.deepEqual(shape(await run({ [e]: candidate, [d]: candidate })), [[], [], [update, "module-unresolved"], 0]);
+  // A running commit that is unknown or unreadable proves nothing was there.
+  assert.deepEqual(shape(await run({ [e]: candidate }, { runningCommits: async () => ({ commits: [e], previousUnknown: true }) })), [[update], ["usage-gap"], [], 1]);
+  assert.deepEqual(shape(await run({ [e]: undefined })), [[update], ["usage-gap"], [], 1]);
+  // The roles are the candidate's for both commits, so mapping them is never a new call.
+  const mapped = { apps: { voice: { roles: { other: { paths: ["src/calls.ts"] } }, workloads: { voice: { role: "service" } } } }, exemptions: [] };
+  assert.deepEqual(shape(await run({ [e]: candidate }, { config: mapped })), [[], [], ["module-unresolved"], 0]);
+});
+
 for (const [name, incident] of Object.entries(INCIDENTS)) {
   test(`incident, ${name}: the call fails before the fix and passes after`, async () => {
     const rpc = `${STORE}/ListItems`;
@@ -648,6 +681,8 @@ for (const [name, incident] of Object.entries(INCIDENTS)) {
     const forward = async (label) => (await callAllowlist({
       loadUsage: () => calls, checkout: async () => label,
       render: async (dir) => rendered(manifests[dir]),
+      // The incident's commit is the first to make the call.
+      usageOf: async () => usage([]),
     }).evaluate(fakeCtx({ apps: ["shop"], deployments, config: { apps: { shop: incident.appConfig }, exemptions: [] } }))).findings;
     const before = await forward("before");
     const after = await forward("after");

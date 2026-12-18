@@ -273,6 +273,8 @@ export async function runCheck(check, context, { api, git, collect, store, today
     findings, inconclusive, exempted, unmet: outcome.unmet ?? [], running: ctx.looked,
     // What the check confirmed safe, worth a reviewer's eye (e.g. a DROP no running version uses).
     ...(outcome.passed?.length && { passed: outcome.passed }),
+    // What the commit the environment runs shows too: not this change's, so only counted.
+    ...(outcome.existing?.length && { existing: outcome.existing.length }),
   };
 }
 
@@ -429,6 +431,8 @@ function exemptionLines(record, checks) {
     ...record.unanalyzedAdded.map((name) => `- ${code(name)}`), "");
   const kept = exempted.length - added.length;
   if (kept) lines.push(`Exempted by ${CONFIG_PATH}: ${kept} finding${kept === 1 ? "" : "s"}.`, "");
+  for (const check of checks.filter((entry) => entry.existing))
+    lines.push(`Not this change's: ${check.title} has ${check.existing} result${check.existing === 1 ? "" : "s"} that the commit ${record.target} runs has too.`, "");
   const confirmed = checks.flatMap((check) => (check.passed ?? []).map((entry) => `- ${check.title} ${code(entry.location)}: ${cell(entry.note)}`));
   if (confirmed.length) lines.push("Checked and safe:", "", ...confirmed, "");
   return lines;

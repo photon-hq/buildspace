@@ -1027,6 +1027,14 @@ callee Services leaves it undecided.
 - A call is reported when a policy denies it (`not-allowed`) or its URL names no
   Service (`url-no-service`); the finding names the policy to add the path to.
   A variable no workload sets is the config check's to report.
+- Only what the change adds is reported. The usage list holds every call the
+  code may make, so it also holds calls that are never made. The check
+  evaluates the usage list of each commit the environment runs against the same
+  manifest, workloads and roles; a result every one of them shows too is not
+  this change's, and the comment only counts it ("Not this change's"). When a
+  running commit is unknown or its usage list cannot be read, everything is
+  reported. A call that is denied and really made by the running commit is
+  therefore not repeated on later pull requests: the environment shows it.
 - Undecided: a URL from a Secret or built at run time, or a variable a source of
   unknown keys may set, a client whose base URL is not an env var or literal,
   `ipBlocks` and `when` conditions, CUSTOM policies, an app that did not render,
