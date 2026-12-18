@@ -13,7 +13,9 @@ import runningCommit from "./checks/running-commit.mjs";
 import {
   annotations, checkContext, collect, groupFindings, isBlocking, MARKER, plan, publishComment, renderComment, runCheck, startsComment, summaryText,
 } from "./compat.mjs";
+import { readDeployments } from "../package-consumers/consumers.mjs";
 import { exempts, parseConfig } from "./config.mjs";
+import { deploymentsIn } from "./manifest.mjs";
 import { ARGO, confirmed, deployedDigestsMatch, HISTORY, runningCommits } from "./running.mjs";
 
 const MANIFEST = "repos/photon-hq/application-manifest";
@@ -74,10 +76,13 @@ async function fixture(t) {
   return { dir, git, table, A, B, H, P };
 }
 
+// What a table declares as deployed; the plan itself reads a checkout of application-manifest.
+const declared = (table) => () => readDeployments(fakeApi(table));
+
 // The framework's tests run the sample check alone; each check tests itself.
 const planFor = (f, overrides = {}) => plan({
   api: fakeApi(f.table), git: f.git, repository: REPO, target: "staging", commit: f.P, head: f.P,
-  base: f.B, branch: "main", pr: 7, checks: [runningCommit], ...overrides,
+  base: f.B, branch: "main", pr: 7, checks: [runningCommit], deployments: declared(f.table), ...overrides,
 });
 
 test("plan awaits an applies that has to read something, and tells it the repository", async (t) => {
@@ -135,7 +140,7 @@ test("an unreadable history during a rollout is undecided, and blocks a promotio
   const table = { ...f.table, [`${MANIFEST}/contents/clusters/photon-production-usw2/svc/deployment-ref.yaml?ref=main`]: ref(REPO, f.B, 1) };
   table[`repos/${REPO}/deployments?sha=${f.B}&environment=production-usw2%2Fsvc&per_page=100`] = [];
   table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`] = new Error("HTTP 502");
-  const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main" });
+  const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main", deployments: declared(table) });
   const result = await runCheck({ ...runningCommit, mode: "required" }, context, { api: fakeApi(table), git: f.git });
   assert.deepEqual([result.status, result.blocking], ["inconclusive", true]);
   assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.environment, finding.sha]), [["history-unavailable", "production", f.B]]);
@@ -240,10 +245,42 @@ test("the plan finds the repository's apps and the checks that apply", async (t)
   }
 });
 
+test("what is deployed is read from a checkout of application-manifest, the same answer as a request per service", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "manifest-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sha = (n) => String(n).repeat(40);
+  const files = {
+    "clusters/photon-production-usw2/svc/deployment-ref.yaml": ref(REPO, sha(1), 1),
+    "clusters/photon-staging-usw2/svc/deployment-ref.yaml": ref(REPO, sha(2), 2),
+    "clusters/photon-staging-usw2/other/deployment-ref.yaml": ref("photon-hq/other", sha(3), 3),
+    // A placeholder, a directory with no deployment and a file beside the services are not deployments.
+    "clusters/photon-staging-usw2/soon/deployment-ref.yaml": "deployment: {}\n",
+    "clusters/photon-staging-usw2/shared/kustomization.yaml": "resources: []\n",
+    "clusters/photon-staging-usw2/README.md": "x\n",
+  };
+  const table = {};
+  for (const [path, text] of Object.entries(files)) {
+    await mkdir(join(dir, path, ".."), { recursive: true });
+    await writeFile(join(dir, path), text);
+    const [root, name] = [path.split("/").slice(0, 2).join("/"), path.split("/")[2]];
+    (table[`${MANIFEST}/contents/${root}?ref=main`] ??= []).push({ type: path.split("/").length > 3 ? "dir" : "file", name });
+    if (path.endsWith("deployment-ref.yaml")) table[`${MANIFEST}/contents/${path}?ref=main`] = text;
+  }
+  const found = await deploymentsIn(dir);
+  assert.deepEqual(found, await readDeployments(fakeApi(table)));
+  assert.deepEqual([Object.keys(found.production), Object.keys(found.staging)], [["svc"], ["other", "svc"]]);
+  assert.deepEqual(found.staging.svc, { repository: REPO, ref: sha(2), digests: [digest(2)] });
+  // An environment that is not there is an error, never "nothing is deployed".
+  await rm(join(dir, "clusters/photon-production-usw2"), { recursive: true });
+  await assert.rejects(deploymentsIn(dir), /ENOENT/);
+});
+
 test("the plan turns an unreadable manifest or a wrong config into a problem, never a throw", async (t) => {
   const f = await fixture(t);
-  const unreadable = await plan({ api: fakeApi({}), git: f.git, repository: REPO, target: "staging", commit: f.P });
-  assert.equal(unreadable.problems[0].kind, "manifest-unreadable");
+  // A failed fetch names its cause on stderr.
+  const failed = Object.assign(new Error("Command failed: git fetch"), { stderr: "fatal: unable to access the repository\nmore\n" });
+  const unreadable = await plan({ api: fakeApi({}), git: f.git, repository: REPO, target: "staging", commit: f.P, deployments: async () => { throw failed; } });
+  assert.deepEqual(unreadable.problems, [{ kind: "manifest-unreadable", message: "fatal: unable to access the repository" }]);
   assert.deepEqual(unreadable.checks, []);
   await f.git("checkout", "-q", f.P);
   await mkdir(join(f.dir, ".github"), { recursive: true });
@@ -314,7 +351,7 @@ test("a promotion looks at production alone, and a commit the clone lacks is und
   const table = { ...f.table, [`${MANIFEST}/contents/clusters/photon-production-usw2/svc/deployment-ref.yaml?ref=main`]: ref(REPO, missing, 1) };
   table[`repos/${REPO}/deployments?sha=${missing}&environment=production-usw2%2Fsvc&per_page=100`] = [];
   table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`] = [{ sha: "m1" }];
-  const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main" });
+  const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main", deployments: declared(table) });
   const result = await runCheck(runningCommit, context, { api: fakeApi(table), git: f.git });
   assert.equal(result.status, "inconclusive");
   assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.environment]), [["commit-unavailable", "production"]]);
@@ -480,12 +517,13 @@ test("end to end: plan, run the sample check, report, then a push that merges th
 test("the command line can run produce, which imports this module back", async () => {
   const offline = "data:text/javascript,globalThis.fetch = async () => { throw new Error('offline'); };";
   const entry = fileURLToPath(new URL("./compat.mjs", import.meta.url));
-  const env = { ...process.env, COMPAT_CACHE_BUCKET: "bucket", COMPAT_CACHE_WRITE_ACCESS_KEY_ID: "key" };
+  // Its first step fetches application-manifest: git is kept off the network too.
+  const env = { ...process.env, COMPAT_CACHE_BUCKET: "bucket", COMPAT_CACHE_WRITE_ACCESS_KEY_ID: "key", GIT_ALLOW_PROTOCOL: "file" };
   const error = await promisify(execFile)(process.execPath, ["--import", offline, entry, "produce"], { env })
     .then(() => assert.fail("produce finished offline"), (error) => error);
   // Node exits with 13 when a top-level await never settles.
   assert.equal(error.code, 1);
-  assert.match(error.stderr, /offline/);
+  assert.match(error.stderr, /transport 'https' not allowed/);
 });
 
 test("the comment says what was found and what to do, groups findings that share a sentence, folds undecided ones, and keeps the summary whole", () => {

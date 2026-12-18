@@ -434,16 +434,12 @@ test("a change that removes a callee's namespace breaks a short URL to it", asyn
 
 test("Produce counts an app whose earlier commits or revisions are unknown as not cached", async () => {
   const ref = "a".repeat(40);
-  const api = async (path) => {
-    if (path.includes("deployment-ref.yaml")) return `deployment:\n  repoURL: https://github.com/photon-hq/voice\n  ref: ${ref}\n`;
-    if (path.includes("photon-staging-usw2?")) return [{ type: "dir", name: "voice" }];
-    if (path.includes("photon-production-usw2?")) return [];
-    throw new Error("history unavailable");
-  };
+  const api = async () => { throw new Error("history unavailable"); };
   const logs = [];
   const cached = [];
   const result = await produce({
     api, git: async () => "", log: (line) => logs.push(line), checkout: async () => "dir",
+    read: async () => ({ production: {}, staging: { voice: { repository: "photon-hq/voice", ref, digests: [] } } }),
     render: async (dir, environment) => new Map(environment === "staging" ? [["voice", { error: "boom" }]] : []),
     usage: async (ctx, repository, sha) => { cached.push(sha); return {}; },
   });
@@ -696,12 +692,10 @@ test("Produce skips the repositories application-manifest's config lists as unan
   await mkdir(join(dir, ".github"));
   await writeFile(join(dir, ".github", "compat.yaml"), "version: 1\nunanalyzed: [photon-hq/example-shop]\n");
   // deployment-ref.yaml only names repositories of the organization.
-  const api = async (path) => {
-    if (path.includes("deployment-ref.yaml")) return `deployment:\n  repoURL: https://github.com/photon-hq/example-shop\n  ref: ${"a".repeat(40)}\n`;
-    if (path.includes("photon-staging-usw2?")) return [{ type: "dir", name: "shop" }];
-    if (path.includes("photon-production-usw2?")) return [];
-    throw new Error(`unexpected ${path}`);
-  };
+  await mkdir(join(dir, "clusters/photon-production-usw2"), { recursive: true });
+  await mkdir(join(dir, "clusters/photon-staging-usw2/shop"), { recursive: true });
+  await writeFile(join(dir, "clusters/photon-staging-usw2/shop/deployment-ref.yaml"), `deployment:\n  repoURL: https://github.com/photon-hq/example-shop\n  ref: ${"a".repeat(40)}\n`);
+  const api = async (path) => { throw new Error(`unexpected ${path}`); };
   const logs = [];
   const result = await produce({
     api, git: async () => "", log: (line) => logs.push(line), checkout: async () => dir,

@@ -3,11 +3,12 @@
 // (ENG-5853; the config check, ENG-5027, boots the same workloads).
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readdir } from "node:fs/promises";
+import { mkdtemp, readdir, readFile } from "node:fs/promises";
 import { cpus, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { parseAllDocuments } from "../blocks/check-production-dependencies/lockfiles.mjs";
+import { parseDeploymentRef } from "../package-consumers/consumers.mjs";
 import { MANIFEST, ROOTS } from "./running.mjs";
 
 const exec = promisify(execFile);
@@ -186,6 +187,26 @@ export async function checkoutManifest(ctx, ref, { token = process.env.GH_TOKEN 
   await git(dir, "fetch", "-q", "--depth", "1", `https://github.com/${MANIFEST}`, ref);
   await git(dir, "checkout", "-q", "FETCH_HEAD");
   return dir;
+}
+
+/**
+ * What a checkout of application-manifest declares in each environment:
+ * { production: { <service>: { repository, ref, digests } }, staging: { ... } }.
+ * consumers.mjs readDeployments answers the same with a GitHub request per
+ * service; a fetch spends none of the token's hourly requests.
+ */
+export async function deploymentsIn(dir) {
+  const deployments = {};
+  for (const [environment, root] of Object.entries(ROOTS)) {
+    const names = (await readdir(join(dir, root), { withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+    deployments[environment] = {};
+    for (const name of names.sort((a, b) => a.localeCompare(b))) {
+      const text = await readFile(join(dir, root, name, "deployment-ref.yaml"), "utf8").catch((error) => { if (error.code === "ENOENT") return undefined; throw error; });
+      const deployment = parseDeploymentRef(text);
+      if (deployment) deployments[environment][name] = deployment;
+    }
+  }
+  return deployments;
 }
 
 export { authedGit };

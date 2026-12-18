@@ -9,9 +9,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { github, readDeployments } from "../package-consumers/consumers.mjs";
+import { github } from "../package-consumers/consumers.mjs";
 import { CHECKS } from "./checks/index.mjs";
 import { CONFIG_PATH, expired, exempts, parseConfig } from "./config.mjs";
+import { checkoutManifest, deploymentsIn } from "./manifest.mjs";
 import { MANIFEST, runningCommits } from "./running.mjs";
 
 const exec = promisify(execFile);
@@ -65,7 +66,10 @@ const exemptionId = ({ check, key, location, app, reason, expires }) => JSON.str
  * check runs. On an application-manifest pull request `context.manifest` is
  * { base, head }, and checks see `repo.manifest` in `applies`.
  */
-export async function plan({ api, git, repository, target, commit, head = commit, base, branch, pr, app, checks = CHECKS }) {
+export async function plan({
+  api, git, repository, target, commit, head = commit, base, branch, pr, app, checks = CHECKS,
+  deployments = async () => deploymentsIn(await checkoutManifest({ repository, git }, "main")),
+}) {
   const context = {
     version: 1, repository, target, commit, head, base: base || undefined, branch, pr: pr || undefined,
     apps: [], deployments: {}, config: parseConfig("", { apps: [], checks: [] }), problems: [], checks: [], skipped: [],
@@ -73,9 +77,10 @@ export async function plan({ api, git, repository, target, commit, head = commit
     manifest: repository === MANIFEST && base ? { base, head: commit } : undefined,
   };
   try {
-    context.deployments = await readDeployments(api);
+    context.deployments = await deployments();
   } catch (error) {
-    context.problems.push({ kind: "manifest-unreadable", message: error.message.split("\n")[0] });
+    // A failed fetch says why on stderr; its message is only the command.
+    context.problems.push({ kind: "manifest-unreadable", message: String(error.stderr || error.message).trim().split("\n")[0] });
     return context;
   }
   const own = new Set();

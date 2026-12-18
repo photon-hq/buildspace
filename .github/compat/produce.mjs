@@ -4,23 +4,24 @@
 // push to main that changes what is deployed; entries already cached are skipped.
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { ENVIRONMENTS, readDeployments } from "../package-consumers/consumers.mjs";
+import { ENVIRONMENTS } from "../package-consumers/consumers.mjs";
 import { CHECKS } from "./checks/index.mjs";
 import { CONFIG_PATH, parseConfig } from "./config.mjs";
 import { checkContext } from "./compat.mjs";
 import { revisionCommit } from "./checks/call-allowlist.mjs";
-import { checkoutManifest, renderEnvironment, workloads } from "./manifest.mjs";
+import { checkoutManifest, deploymentsIn, renderEnvironment, workloads } from "./manifest.mjs";
 import { MANIFEST } from "./running.mjs";
 import { usageOf } from "./usage.mjs";
 
 export async function produce({
   api, git, store, log = console.log,
-  checkout = checkoutManifest, render = renderEnvironment, usage = usageOf,
+  checkout = checkoutManifest, read = deploymentsIn, render = renderEnvironment, usage = usageOf,
 }) {
-  const deployments = await readDeployments(api);
+  // One checkout says what is deployed and renders it, so the two cannot be of different commits.
+  const dir = await checkout({ repository: MANIFEST, git }, "main");
+  const deployments = await read(dir);
   const context = { repository: MANIFEST, deployments, apps: [], config: { apps: {}, exemptions: [] } };
   const ctx = checkContext(context, { id: "produce" }, { api, git, store });
-  const dir = await checkout(ctx, "main");
   const text = await readFile(join(dir, CONFIG_PATH), "utf8").catch((error) => { if (error.code === "ENOENT") return ""; throw error; });
   const unanalyzed = new Set(parseConfig(text, { apps: [], checks: CHECKS.map((check) => check.id) }).unanalyzed);
   const seen = new Set();
