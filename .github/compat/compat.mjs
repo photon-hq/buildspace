@@ -221,8 +221,9 @@ export function checkContext(context, check, { api, git, collect, store = s3Stor
   const confirmedOnce = (environment, service) => async (entry, ask) => {
     const images = createHash("sha256").update([...entry.digests].sort().join(",")).digest("hex").slice(0, 16);
     const answer = await cached(`confirmed@1/${environment}/${service}/${images}`, { repository: entry.repository, sha: entry.ref },
-      async () => (await ask()) ? { confirmed: true } : { transient: true });
-    return answer.confirmed === true;
+      async () => { const confirmed = await ask(); return confirmed ? { confirmed } : { transient: true, confirmed }; });
+    // Not confirmed (false) and no answer from GitHub (undefined) stay apart, and neither is stored.
+    return answer.confirmed;
   };
   return {
     repository: context.repository, target: context.target, commit: context.commit, head: context.head,

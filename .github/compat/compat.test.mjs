@@ -431,6 +431,14 @@ test("a confirmed deployment is asked of GitHub once for every job; one not conf
   });
   assert.deepEqual(await job(confirmedNow).runningCommits("staging", "svc"), { commits: [f.B], confirmation: "confirmed" });
   assert.equal(stored.size, 2);
+  // A write that failed is not "unconfirmed": the producer must count it, as for a usage list.
+  const broken = { get: async () => undefined, put: async () => { throw new Error("Compat cache write failed: AccessDenied"); } };
+  await assert.rejects(checkContext(context, runningCommit, { api: fakeApi(f.table), git: f.git, store: broken }).runningCommits("production", "svc"), /AccessDenied/);
+  // GitHub out of reach is still only unknown, and stores nothing.
+  const offline = async () => { throw new Error("offline"); };
+  const unreachable = await job(offline, { deployments: rebuilt }).runningCommits("production", "svc");
+  assert.deepEqual(unreachable, { commits: [f.H], confirmation: "unknown", previousUnknown: true });
+  assert.equal(stored.size, 2);
   // Without a store every job asks, as before.
   const plain = fakeApi(f.table);
   await checkContext(context, runningCommit, { api: plain, git: f.git, store: undefined }).runningCommits("production", "svc");
