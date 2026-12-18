@@ -2,7 +2,7 @@
 // a repository's usage list.
 import ts from "typescript";
 
-export const TOOL_VERSION = `proto-usage/1 typescript@${ts.version}`;
+export const TOOL_VERSION = `proto-usage/2 typescript@${ts.version}`;
 export const MANIFEST_PATH = "dist/proto-usage.json";
 export const FORMAT = 1;
 

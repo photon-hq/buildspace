@@ -242,6 +242,58 @@ test("a wrapper value handed on whole brings every member it holds", () => {
   assert.deepEqual(rpcs(extractUsage(root)), ["/acme.v1.AcmeService/Put"]);
 });
 
+test("an interface's member reaches what implements it, however the value came to the interface", () => {
+  const runner = "export interface Runner { run(id: string): Promise<string> }";
+  const hub = `${runner}\nexport interface Hub { items: Runner }`;
+  const choose = (returns, body, declared = runner) => `${declared}
+export ${returns.startsWith("Promise") ? "async " : ""}function choose(options: Options): ${returns} {
+  const client = createAcme(options);
+  ${body}
+}`;
+  for (const [wrapper, use, name = "choose"] of [
+    // A local of no declared type, returned as it is, awaited, through a typed variable, spread, or in an array.
+    [choose("Runner", `const local = { run: client.put };\n  return local;`), `choose(o).run("1");`],
+    [choose("Runner", `const local = { run: client.put };\n  return local;`, "export type Runner = { run(id: string): Promise<string> };"), `choose(o).run("1");`],
+    [choose("Promise<Runner>", `return { run: client.put };`), `choose(o).then((r) => r.run("1"));`],
+    [choose("Promise<Runner>", `const local = { run: client.put };\n  return local;`), `choose(o).then((r) => r.run("1"));`],
+    [choose("Runner", `const local = { run: client.put };\n  const out: Runner = local;\n  return out;`), `choose(o).run("1");`],
+    // A promise taken as another promise type: the two pair their type arguments by position.
+    [`${runner}
+export function choose(options: Options): PromiseLike<Runner> {
+  const local = { run: createAcme(options).put };
+  return Promise.resolve(local);
+}`, `choose(o).then((r) => r.run("1"));`],
+    [choose("Runner", `const base = { run: client.put };\n  return { ...base };`), `choose(o).run("1");`],
+    [choose("Runner[]", `const list = [{ run: client.put }];\n  return list;`), `choose(o)[0]!.run("1");`],
+    // Under another member: a shorthand property, and an object inside the local.
+    [choose("Hub", `const items = { run: client.put };\n  return { items };`, hub), `choose(o).items.run("1");`],
+    [choose("Hub", `const local = { items: { run: client.put } };\n  return local;`, hub), `choose(o).items.run("1");`],
+    // A class, a helper's result, and an argument the package itself calls.
+    [`${runner}
+class Impl implements Runner {
+  constructor(private readonly client: ReturnType<typeof createAcme>) {}
+  run(id: string) { return this.client.put(id); }
+}
+export function choose(options: Options): Runner { return new Impl(createAcme(options)); }`, `choose(o).run("1");`],
+    [`${runner}
+function make(client: ReturnType<typeof createAcme>) { return { run: client.put }; }
+export const api: Runner = make(createAcme({ baseUrl: "http://x" }));`, `api.run("1");`, "api"],
+    [`${runner}
+function drive(runner: Runner) { return runner.run("1"); }
+export function choose(options: Options) {
+  const local = { run: createAcme(options).put };
+  return drive(local);
+}`, `choose(o);`],
+  ]) {
+    const root = linked(checkout({
+      ...WRAPPER,
+      "packages/wrapper/src/index.ts": WRAPPER["packages/wrapper/src/index.ts"] + wrapper,
+      ...service({ "main.ts": `import { ${name} } from "@acme/wrapper";\nconst o = { baseUrl: process.env.ACME_URL! };\n${use}` }),
+    }));
+    assert.deepEqual(rpcs(extractUsage(root)), ["/acme.v1.AcmeService/Put"], wrapper);
+  }
+});
+
 // Members of one function's locals share a key, so whichever local a caller is handed, its call is listed.
 test("a function's locals keep their calls reachable through its return type, inline or named", () => {
   const usageOf = (wrapper) => extractUsage(linked(checkout({
