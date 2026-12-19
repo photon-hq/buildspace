@@ -12,6 +12,7 @@ import {
   changedPackages,
   commitUses,
   deployedServices,
+  github,
   gitDeployments,
   gitRepositories,
   packagesBetween,
