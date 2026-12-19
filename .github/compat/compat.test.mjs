@@ -518,6 +518,17 @@ test("one comment: created when there is something to say, updated in place, nev
   assert.deepEqual(store.comments.map((comment) => comment.id), [1, 100]);
 });
 
+test("what the running commit shows too is counted, not listed, and does not fail the check", async (t) => {
+  const f = await fixture(t);
+  const check = { id: "x", title: "X", mode: "required", evaluate: async () => ({ findings: [], inconclusive: [], existing: [{ kind: "not-allowed", key: "k" }, { kind: "usage-gap", key: "g" }] }) };
+  const context = { repository: REPO, target: "staging", commit: f.P, head: f.P, deployments: {}, config: { exemptions: [] } };
+  const result = await runCheck(check, context, { api: fakeApi({}), git: f.git });
+  assert.deepEqual([result.status, result.blocking, result.existing], ["pass", false, 2]);
+  const comment = renderComment({ target: "staging", head: f.P, problems: [], checks: [result] });
+  assert.match(comment, /^<!-- compat -->\n## Compatibility checks: passed\n/);
+  assert.match(comment, /Not this change's: X has 2 results that the commit staging runs has too\./);
+});
+
 test("end to end: plan, run the sample check, report, then a push that merges the hotfix updates the same comment", async (t) => {
   const f = await fixture(t);
   const store = commentStore();

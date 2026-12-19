@@ -6,7 +6,7 @@
 //     environments?: { staging: [...], production: [...] },  // default: the target alone
 //     applies(repo) -> boolean | Promise<boolean>,  // repo: { repository, apps, config, paths, manifest }; false lists it as skipped
 //     prepare?(ctx) -> json,       // runs in plan; its answer is ctx.prepared (and the jobs' input)
-//     evaluate(ctx) -> { findings, inconclusive, unmet, passed? },
+//     evaluate(ctx) -> { findings, inconclusive, unmet, passed?, existing? },
 //     guidance: { <kind>: (finding, ctx) => ({ problem, action }) },
 //   }
 //
@@ -17,7 +17,9 @@
 // what the check could not decide. `unmet` holds machine-readable conditions
 // that would change the result, { type, ...fields }, for M4 to re-run on.
 // `passed`, optional, holds what the check confirmed safe, { location, note,
-// key? }: the comment lists it under "Checked and safe".
+// key? }: the comment lists it under "Checked and safe". `existing`,
+// optional, holds findings the commit the environment runs has too: they are
+// not this change's, so the comment only counts them.
 import aerialPayload from "./aerial-payload.mjs";
 import callAllowlist from "./call-allowlist.mjs";
 import config from "./config.mjs";
