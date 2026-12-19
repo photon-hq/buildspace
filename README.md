@@ -1236,7 +1236,10 @@ changes. Every run of `compat.yml` may read it (role
 `compat-cache.yml` runs `compat.yml` with `mode: produce` after every deploy
 (role `COMPAT_CACHE_WRITE_ROLE_ARN`, which only that workflow on
 application-manifest's main can assume), so the usage list of every running
-commit is already there; run it by hand to backfill. A run stops after an hour
+commit is already there; run it by hand to backfill. It also stores each
+deployment ArgoCD confirmed (kind `confirmed@1/<environment>/<service>/<images>`),
+which never changes, so a job asks GitHub only about deployments not confirmed
+yet. A run stops after an hour
 (the Compat App token's life), and the next run goes on. An analysis that could
 not read a wrapper is never stored. Without the variables a check computes what
 it needs, and **Produce** fails. The Compat App must be installed on every

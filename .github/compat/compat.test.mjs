@@ -11,9 +11,11 @@ import { CHECKS } from "./checks/index.mjs";
 import { callAllowlist } from "./checks/call-allowlist.mjs";
 import runningCommit from "./checks/running-commit.mjs";
 import {
-  annotations, checkContext, collect, groupFindings, isBlocking, MARKER, plan, publishComment, renderComment, runCheck, summaryText,
+  annotations, checkContext, collect, groupFindings, isBlocking, MARKER, plan, publishComment, renderComment, runCheck, startsComment, summaryText,
 } from "./compat.mjs";
+import { readDeployments } from "../package-consumers/consumers.mjs";
 import { exempts, parseConfig } from "./config.mjs";
+import { deploymentsIn } from "./manifest.mjs";
 import { ARGO, confirmed, deployedDigestsMatch, HISTORY, runningCommits } from "./running.mjs";
 
 const MANIFEST = "repos/photon-hq/application-manifest";
@@ -74,10 +76,13 @@ async function fixture(t) {
   return { dir, git, table, A, B, H, P };
 }
 
+// What a table declares as deployed; the plan itself reads a checkout of application-manifest.
+const declared = (table) => () => readDeployments(fakeApi(table));
+
 // The framework's tests run the sample check alone; each check tests itself.
 const planFor = (f, overrides = {}) => plan({
   api: fakeApi(f.table), git: f.git, repository: REPO, target: "staging", commit: f.P, head: f.P,
-  base: f.B, branch: "main", pr: 7, checks: [runningCommit], ...overrides,
+  base: f.B, branch: "main", pr: 7, checks: [runningCommit], deployments: declared(f.table), ...overrides,
 });
 
 test("plan awaits an applies that has to read something, and tells it the repository", async (t) => {
@@ -135,7 +140,7 @@ test("an unreadable history during a rollout is undecided, and blocks a promotio
   const table = { ...f.table, [`${MANIFEST}/contents/clusters/photon-production-usw2/svc/deployment-ref.yaml?ref=main`]: ref(REPO, f.B, 1) };
   table[`repos/${REPO}/deployments?sha=${f.B}&environment=production-usw2%2Fsvc&per_page=100`] = [];
   table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`] = new Error("HTTP 502");
-  const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main" });
+  const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main", deployments: declared(table) });
   const result = await runCheck({ ...runningCommit, mode: "required" }, context, { api: fakeApi(table), git: f.git });
   assert.deepEqual([result.status, result.blocking], ["inconclusive", true]);
   assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.environment, finding.sha]), [["history-unavailable", "production", f.B]]);
@@ -240,10 +245,42 @@ test("the plan finds the repository's apps and the checks that apply", async (t)
   }
 });
 
+test("what is deployed is read from a checkout of application-manifest, the same answer as a request per service", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "manifest-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sha = (n) => String(n).repeat(40);
+  const files = {
+    "clusters/photon-production-usw2/svc/deployment-ref.yaml": ref(REPO, sha(1), 1),
+    "clusters/photon-staging-usw2/svc/deployment-ref.yaml": ref(REPO, sha(2), 2),
+    "clusters/photon-staging-usw2/other/deployment-ref.yaml": ref("photon-hq/other", sha(3), 3),
+    // A placeholder, a directory with no deployment and a file beside the services are not deployments.
+    "clusters/photon-staging-usw2/soon/deployment-ref.yaml": "deployment: {}\n",
+    "clusters/photon-staging-usw2/shared/kustomization.yaml": "resources: []\n",
+    "clusters/photon-staging-usw2/README.md": "x\n",
+  };
+  const table = {};
+  for (const [path, text] of Object.entries(files)) {
+    await mkdir(join(dir, path, ".."), { recursive: true });
+    await writeFile(join(dir, path), text);
+    const [root, name] = [path.split("/").slice(0, 2).join("/"), path.split("/")[2]];
+    (table[`${MANIFEST}/contents/${root}?ref=main`] ??= []).push({ type: path.split("/").length > 3 ? "dir" : "file", name });
+    if (path.endsWith("deployment-ref.yaml")) table[`${MANIFEST}/contents/${path}?ref=main`] = text;
+  }
+  const found = await deploymentsIn(dir);
+  assert.deepEqual(found, await readDeployments(fakeApi(table)));
+  assert.deepEqual([Object.keys(found.production), Object.keys(found.staging)], [["svc"], ["other", "svc"]]);
+  assert.deepEqual(found.staging.svc, { repository: REPO, ref: sha(2), digests: [digest(2)] });
+  // An environment that is not there is an error, never "nothing is deployed".
+  await rm(join(dir, "clusters/photon-production-usw2"), { recursive: true });
+  await assert.rejects(deploymentsIn(dir), /ENOENT/);
+});
+
 test("the plan turns an unreadable manifest or a wrong config into a problem, never a throw", async (t) => {
   const f = await fixture(t);
-  const unreadable = await plan({ api: fakeApi({}), git: f.git, repository: REPO, target: "staging", commit: f.P });
-  assert.equal(unreadable.problems[0].kind, "manifest-unreadable");
+  // A failed fetch names its cause on stderr.
+  const failed = Object.assign(new Error("Command failed: git fetch"), { stderr: "fatal: unable to access the repository\nmore\n" });
+  const unreadable = await plan({ api: fakeApi({}), git: f.git, repository: REPO, target: "staging", commit: f.P, deployments: async () => { throw failed; } });
+  assert.deepEqual(unreadable.problems, [{ kind: "manifest-unreadable", message: "fatal: unable to access the repository" }]);
   assert.deepEqual(unreadable.checks, []);
   await f.git("checkout", "-q", f.P);
   await mkdir(join(f.dir, ".github"), { recursive: true });
@@ -314,7 +351,7 @@ test("a promotion looks at production alone, and a commit the clone lacks is und
   const table = { ...f.table, [`${MANIFEST}/contents/clusters/photon-production-usw2/svc/deployment-ref.yaml?ref=main`]: ref(REPO, missing, 1) };
   table[`repos/${REPO}/deployments?sha=${missing}&environment=production-usw2%2Fsvc&per_page=100`] = [];
   table[`${MANIFEST}/commits?sha=main&path=clusters%2Fphoton-production-usw2%2Fsvc%2Fdeployment-ref.yaml&per_page=${HISTORY}`] = [{ sha: "m1" }];
-  const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main" });
+  const context = await plan({ api: fakeApi(table), git: f.git, repository: REPO, target: "production", commit: f.B, branch: "main", deployments: declared(table) });
   const result = await runCheck(runningCommit, context, { api: fakeApi(table), git: f.git });
   assert.equal(result.status, "inconclusive");
   assert.deepEqual(result.inconclusive.map((finding) => [finding.kind, finding.environment]), [["commit-unavailable", "production"]]);
@@ -362,6 +399,50 @@ test("ctx.cached computes once per repository commit and kind", async () => {
     ctx.cached("proto-usage@1", { repository: "r", sha }, compute),
     ctx.cached("proto-usage@2", { repository: "r", sha }, compute),
   ]), [1, 1, 2]);
+});
+
+test("a confirmed deployment is asked of GitHub once for every job; one not confirmed yet is asked again", async (t) => {
+  const f = await fixture(t);
+  const stored = new Map();
+  const store = { get: async (key) => stored.get(key), put: async (key, value) => { stored.set(key, value); } };
+  const deployments = await declared(f.table)();
+  const context = { repository: "photon-hq/application-manifest", deployments, config: { exemptions: [] }, target: "staging" };
+  const job = (api, overrides = {}) => checkContext({ ...context, ...overrides }, runningCommit, { api, git: f.git, store });
+  const first = fakeApi(f.table);
+  assert.deepEqual(await job(first).runningCommits("production", "svc"), { commits: [f.H], confirmation: "confirmed" });
+  assert.equal(first.calls.length, 2);
+  assert.deepEqual([...stored.values()], [{ confirmed: true }]);
+  assert.match([...stored.keys()][0], new RegExp(`^compat/v1/confirmed%401%2Fproduction%2Fsvc%2F[0-9a-f]{16}/photon-hq/svc/${f.H}\\.json$`));
+  // The next job asks nothing, even with GitHub out of reach.
+  const later = fakeApi({});
+  assert.deepEqual(await job(later).runningCommits("production", "svc"), { commits: [f.H], confirmation: "confirmed" });
+  assert.deepEqual(later.calls, []);
+  // Other images of the same commit are another deployment.
+  const rebuilt = { ...deployments, production: { svc: { ...deployments.production.svc, digests: [digest(8)] } } };
+  const again = fakeApi({});
+  assert.equal((await job(again, { deployments: rebuilt }).runningCommits("production", "svc")).confirmation, "unconfirmed");
+  assert.ok(again.calls.length > 0);
+  // Staging's B is not confirmed yet: nothing is stored, so its confirmation is seen when it comes.
+  assert.deepEqual((await job(fakeApi(f.table)).runningCommits("staging", "svc")).commits, [f.B, f.A]);
+  assert.equal(stored.size, 1);
+  const confirmedNow = fakeApi({ ...f.table,
+    [`repos/${REPO}/deployments?sha=${f.B}&environment=staging%2Fsvc&per_page=100`]: [{ id: 2, creator: { login: ARGO } }],
+    [`repos/${REPO}/deployments/2/statuses?per_page=100`]: [{ creator: { login: ARGO }, state: "success", description: `Deployed ecr/x@sha256:${digest(2)}` }],
+  });
+  assert.deepEqual(await job(confirmedNow).runningCommits("staging", "svc"), { commits: [f.B], confirmation: "confirmed" });
+  assert.equal(stored.size, 2);
+  // A write that failed is not "unconfirmed": the producer must count it, as for a usage list.
+  const broken = { get: async () => undefined, put: async () => { throw new Error("Compat cache write failed: AccessDenied"); } };
+  await assert.rejects(checkContext(context, runningCommit, { api: fakeApi(f.table), git: f.git, store: broken }).runningCommits("production", "svc"), /AccessDenied/);
+  // GitHub out of reach is still only unknown, and stores nothing.
+  const offline = async () => { throw new Error("offline"); };
+  const unreachable = await job(offline, { deployments: rebuilt }).runningCommits("production", "svc");
+  assert.deepEqual(unreachable, { commits: [f.H], confirmation: "unknown", previousUnknown: true });
+  assert.equal(stored.size, 2);
+  // Without a store every job asks, as before.
+  const plain = fakeApi(f.table);
+  await checkContext(context, runningCommit, { api: plain, git: f.git, store: undefined }).runningCommits("production", "svc");
+  assert.equal(plain.calls.length, 2);
 });
 
 test("the report blocks on a missing plan only when a promotion has required checks", () => {
@@ -414,6 +495,15 @@ function commentStore(initial = []) {
   };
 }
 
+test("a pull request is told when nothing could be checked, and a missing plan only updates a comment already there", () => {
+  const context = { repository: REPO, target: "staging", commit: "a".repeat(40), head: "a".repeat(40), pr: 7, checks: [], skipped: [], config: {} };
+  const unreadable = collect({ ...context, problems: [{ kind: "manifest-unreadable", message: "GitHub rate limit reached (HTTP 403); it resets at 11:55 UTC" }] }, [], { target: "staging" });
+  assert.deepEqual([startsComment(unreadable), unreadable.blocking], [true, false]);
+  assert.match(renderComment(unreadable), /^<!-- compat -->\n## Compatibility checks: not checked\n[\s\S]*### Compat\n\n- Cannot read application-manifest: GitHub rate limit reached \(HTTP 403\); it resets at 11:55 UTC\. Re-run;/);
+  assert.equal(startsComment(collect({ ...context, problems: [] }, [], { target: "staging" })), false);
+  assert.equal(startsComment(collect(undefined, [], { target: "staging" })), false);
+});
+
 test("one comment: created when there is something to say, updated in place, never another author's", async () => {
   const store = commentStore([{ id: 1, user: { login: "someone" }, body: `${MARKER}\nquoted` }]);
   const publish = (body, create) => publishComment({ ...store, repository: REPO, pr: 7, body, create });
@@ -439,8 +529,7 @@ test("end to end: plan, run the sample check, report, then a push that merges th
       runCheck(CHECKS.find((check) => check.id === id), JSON.parse(JSON.stringify(context)), { api, git: f.git })));
     const record = JSON.parse(JSON.stringify(collect(context, JSON.parse(JSON.stringify(results)), { target: "staging" })));
     const body = renderComment(record);
-    const create = record.checks.some((check) => ["fail", "inconclusive"].includes(check.status));
-    return { record, body, published: await publishComment({ ...store, repository: REPO, pr: 7, body, create }) };
+    return { record, body, published: await publishComment({ ...store, repository: REPO, pr: 7, body, create: startsComment(record) }) };
   };
 
   const first = await push(f.P);
@@ -472,12 +561,13 @@ test("end to end: plan, run the sample check, report, then a push that merges th
 test("the command line can run produce, which imports this module back", async () => {
   const offline = "data:text/javascript,globalThis.fetch = async () => { throw new Error('offline'); };";
   const entry = fileURLToPath(new URL("./compat.mjs", import.meta.url));
-  const env = { ...process.env, COMPAT_CACHE_BUCKET: "bucket", COMPAT_CACHE_WRITE_ACCESS_KEY_ID: "key" };
+  // Its first step fetches application-manifest: git is kept off the network too.
+  const env = { ...process.env, COMPAT_CACHE_BUCKET: "bucket", COMPAT_CACHE_WRITE_ACCESS_KEY_ID: "key", GIT_ALLOW_PROTOCOL: "file" };
   const error = await promisify(execFile)(process.execPath, ["--import", offline, entry, "produce"], { env })
     .then(() => assert.fail("produce finished offline"), (error) => error);
   // Node exits with 13 when a top-level await never settles.
   assert.equal(error.code, 1);
-  assert.match(error.stderr, /offline/);
+  assert.match(error.stderr, /transport 'https' not allowed/);
 });
 
 test("the comment says what was found and what to do, groups findings that share a sentence, folds undecided ones, and keeps the summary whole", () => {
