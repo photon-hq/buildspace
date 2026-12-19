@@ -259,10 +259,21 @@ const GUIDANCE = {
     problem: `${finding.environment} Traefik sends ${request(finding)} on ${finding.to?.host} to ${finding.to?.app} (IngressRoute \`${finding.to?.ingress}\`), not ${finding.app}`,
     action: `Route it to ${finding.app} in application-manifest with a priority above \`${finding.to?.ingress}\``,
   }),
-  "not-authorized": (finding) => ({
-    problem: `${finding.environment} Traefik forwards ${request(finding)} (${(finding.hosts ?? []).join(", ")}) to the authorizer, whose ${POLICY_PATH} at \`${(finding.shas ?? []).map(short).join("`, `")}\` admits no route for it, so it answers 403`,
-    action: `Add the route to authorizer's ${POLICY_PATH}, with \`subjects\` that cover its callers (this check reads only methods and paths), and release authorizer to ${finding.environment} first`,
-  }),
+  "not-authorized": (finding) => {
+    const at = (finding.shas ?? []).map((sha) => `\`${short(sha)}\``).join(", ");
+    return {
+      problem: `${finding.environment}'s authorizer (${at}) has no route for ${request(finding)}, so it answers 403`,
+      action: `Add it to authorizer's ${POLICY_PATH} and release it to ${finding.environment} first`,
+      // The routes say where to look; hosts and files are in the result.
+      group: {
+        key: `not-authorized ${finding.environment} ${(finding.shas ?? []).join(",")}`,
+        summary: `${finding.environment}'s authorizer (${at}) has no route for these, so they answer 403`,
+        item: signature(finding),
+        action: `Add them to authorizer's ${POLICY_PATH} and release it to ${finding.environment} first`,
+        places: false,
+      },
+    };
+  },
   "rule-undecided": (finding) => ({
     problem: `Whether ${finding.environment} Traefik sends ${request(finding)} to ${finding.app} depends on a header, query or client matcher of IngressRoute \`${finding.ingress}\` on ${finding.host}`,
     action: "Check the route by hand",
