@@ -361,7 +361,7 @@ export function groupFindings(findings, { merge = true } = {}) {
       summary: first.group?.summary ?? `${first.problem} (and ${list.length - 1} more like it)`,
       action: first.group?.action ?? first.action,
       items: [...new Set(list.map((finding) => finding.group?.item).filter(Boolean))],
-      locations: [...new Set(list.map((finding) => finding.location).filter(Boolean))],
+      locations: first.group?.places === false ? [] : [...new Set(list.map((finding) => finding.location).filter(Boolean))],
       count: list.length,
     }];
   });

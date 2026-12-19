@@ -338,7 +338,7 @@ const GUIDANCE = {
   "wire-breaking": (finding) => ({
     // buf's message ends in links to the protobuf docs.
     problem: `${(finding.message ?? "A wire-incompatible change").split(" See https://")[0]} (${finding.type ?? "WIRE_JSON"}), against ${(finding.against ?? []).join("; ") || "what runs"}`,
-    action: "Add a new field, message or method instead, and delete the old one once no running caller uses it; never change a field's number or type. A deleted field keeps its number and name in `reserved`",
+    action: "Add a new field, message or method instead, and keep a deleted field's number and name in `reserved`",
   }),
   "still-used": (finding) => ({
     problem: `This change deletes ${finding.what === "enum-value" ? "enum value" : finding.what ?? "a symbol"} \`${finding.symbol}\`${finding.moduleDeleted ? ` (with all of ${finding.module})` : ""}; ${finding.environment} runs ${finding.app} at \`${short(finding.sha)}\`, which uses it (${finding.repository} ${finding.callerLocation ?? ""}${finding.via ? ` through \`${finding.via.split("#")[0]}\`` : ""})`,
@@ -358,15 +358,15 @@ const GUIDANCE = {
   }),
   "running-unknown": (finding) => ({
     problem: `${finding.environment} may still run ${finding.app} at a commit before \`${short(finding.sha)}\` that could not be read`,
-    action: "Re-run; if it persists, check that the Compat App can read application-manifest",
+    action: "Re-run",
   }),
   "caller-unreadable": (finding) => ({
     problem: `Cannot read the lockfiles of ${finding.repository}@\`${short(finding.sha)}\`, which ${finding.environment} runs as ${finding.app}${finding.reason ? `: ${finding.reason}` : ""}`,
     action: "Check that the Compat App can read that repository",
   }),
   "lockfile-missing": (finding) => ({
-    problem: `${finding.repository}@\`${short(finding.sha)}\` (${finding.environment} ${finding.app}) has a package.json or Cargo.toml but no pnpm-lock.yaml or Cargo.lock, the only lockfiles the check reads, so which SDK it pins is unknown`,
-    action: "Check by hand which SDK versions it pins, or exempt this finding",
+    problem: `${finding.repository}@\`${short(finding.sha)}\` (${finding.environment} ${finding.app}) has no pnpm-lock.yaml or Cargo.lock, so its SDK versions are unknown`,
+    action: "Check them by hand",
   }),
   "usage-unavailable": (finding) => ({
     problem: `No usage list for ${finding.repository}@\`${short(finding.sha)}\` (${finding.environment} ${finding.app})${finding.reason ? `: ${finding.reason}` : ""}`,
@@ -374,7 +374,14 @@ const GUIDANCE = {
   }),
   "usage-gap": (finding) => ({
     problem: `${finding.app}'s usage list cannot see what it uses through \`${finding.package}\``,
-    action: "Release that wrapper again with Buildspace so it ships dist/proto-usage.json",
+    action: "Release that wrapper again with Buildspace",
+    group: {
+      key: "usage-gap",
+      summary: "These wrappers ship no usage list, so what their callers use is unknown",
+      item: finding.package,
+      action: "Release them again with Buildspace",
+      places: false,
+    },
   }),
 };
 

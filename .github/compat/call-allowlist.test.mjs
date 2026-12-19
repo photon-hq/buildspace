@@ -331,7 +331,7 @@ spec: { template: { metadata: { labels: { app: voice, photon.codes/callback-revi
   assert.deepEqual(result.findings.map((finding) => [finding.kind, finding.rpc, finding.workload]), [["not-allowed", `${RPC}/UpdateMessage`, "voice"]]);
   assert.deepEqual(result.unmet, [{ type: "allowed", environment: "staging", principal, service: "aerial/aerial-voice-rpc", rpc: `${RPC}/UpdateMessage` }]);
   const guide = check.guidance["not-allowed"](result.findings[0]);
-  assert.match(guide.action, /adds `\/photon\.aerial\.v1\.AerialService\/UpdateMessage` .* `aerial\/aerial-voice-rpc` \(`aerial-voice-rpc-allow`\) under clusters\/photon-staging-usw2\/aerial\//);
+  assert.equal(guide.action, "Allow it in `aerial-voice-rpc-allow` in application-manifest first");
   assert.deepEqual((await callAllowlist({ loadUsage: () => undefined }).evaluate(fakeCtx())).inconclusive.map((finding) => finding.kind), ["usage-unavailable"]);
 });
 
@@ -378,7 +378,7 @@ spec: { template: { metadata: { labels: { app: voice } }, spec: { serviceAccount
   assert.deepEqual(asked.sort(), [old, running].sort());
   // A revision pinned by its image names no commit to analyze; a release version is no commit either.
   assert.deepEqual(result.inconclusive.filter((finding) => finding.kind === "revision-unknown").map((finding) => finding.revision), ["voice-cb", "voice-rr"]);
-  assert.match(check.guidance["still-called"](result.findings[0]).problem, /Restate revision `voice-abc`/);
+  assert.match(check.guidance["still-called"](result.findings[0]).problem, /\(revision `voice-abc`\)/);
   // A change that touches nothing voice depends on reads no usage list.
   asked.length = 0;
   manifests.head = manifests.base;

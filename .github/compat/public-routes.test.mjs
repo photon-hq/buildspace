@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicRoutes, servedBy } from "./checks/public-routes.mjs";
+import { groupFindings } from "./compat.mjs";
 import { admits, authorizerPath, compileRule, edge, entrances, policyRoutes, samples } from "./public-routes/gateway.mjs";
 import { extractRoutes, isSource } from "./public-routes/routes.mjs";
 
@@ -254,7 +255,15 @@ test("a public app's routes must reach it through Traefik and be admitted by the
     { type: "routed", environment: "staging", app: "messages", method: "GET", path: "/v1/ping" },
   ]);
   for (const finding of [...result.findings, ...result.inconclusive]) assert.ok(check.guidance[finding.kind](finding).problem);
-  assert.match(check.guidance["not-authorized"](result.findings[0]).problem, /policy\.yaml at `aaaaaaa`/);
+  const said = check.guidance["not-authorized"](result.findings[0]);
+  assert.equal(said.problem, "staging's authorizer (`aaaaaaa`) has no route for `GET /v1/workspaces/:id/users`, so it answers 403");
+  // Routes the same policy lacks are one line that lists them, without hosts or files.
+  const [line] = groupFindings(result.findings.filter((finding) => finding.kind === "not-authorized").map((finding) => ({ ...finding, ...check.guidance["not-authorized"](finding) })));
+  assert.deepEqual([line.summary, line.items, line.locations, line.action], [
+    "staging's authorizer (`aaaaaaa`) has no route for these, so they answer 403",
+    ["GET /v1/workspaces/:id/users", "POST /v1/workspaces/:id/messages", "GET /v1/workspaces/:id/spaces"], [],
+    "Add them to authorizer's policy.yaml and release it to staging first",
+  ]);
 
   // The authorizer admits the workspace subtree: only the route Traefik never sends remains.
   const admitted = await check.evaluate(fakeCtx());

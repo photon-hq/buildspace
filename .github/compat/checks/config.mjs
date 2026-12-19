@@ -422,35 +422,35 @@ export default {
 
   guidance: {
     "does-not-start": (finding) => ({
-      problem: `${finding.environment}'s \`${finding.workload}\` does not start${describeVariables(finding) ? `: ${describeVariables(finding)}` : ""} (\`${finding.message}\`)`,
+      problem: `${finding.environment} \`${finding.workload}\` does not start: ${describeVariables(finding) || `\`${finding.message}\``}`,
       group: {
         key: `does-not-start ${finding.environment} ${finding.manifest} ${describeVariables(finding)} ${finding.message}`,
-        summary: `These workloads of ${finding.environment} do not start${describeVariables(finding) ? `: ${describeVariables(finding)}` : ""} (\`${finding.message}\`)`,
+        summary: `${finding.environment} workloads that do not start (${describeVariables(finding) || `\`${finding.message}\``})`,
         item: finding.workload,
         action: finding.variables?.length && !finding.guessed
-          ? `Set ${list(finding.variables.map((entry) => entry.name))} for them in application-manifest (${finding.manifest}) and merge that first, or stop requiring ${finding.variables.length === 1 ? "it" : "them"} here`
-          : `Read the error at this location: they stop with ${finding.environment}'s variables, and application-manifest (${finding.manifest}) has to give them what they need first`,
+          ? `Set ${list(finding.variables.map((entry) => entry.name))} in application-manifest (${finding.manifest}) first`
+          : `Read the error at this location, and give them what they need in application-manifest (${finding.manifest}) first`,
       },
       action: finding.variables?.length && !finding.guessed
-        ? `Set ${list(finding.variables.map((entry) => entry.name))} for \`${finding.workload}\` in application-manifest (${finding.manifest}) and merge that first, or stop requiring ${finding.variables.length === 1 ? "it" : "them"} here`
-        : `Read the error at this location: the workload stops with ${finding.environment}'s variables, and application-manifest (${finding.manifest}) has to give it what it needs first`,
+        ? `Set ${list(finding.variables.map((entry) => entry.name))} in application-manifest (${finding.manifest}) first`
+        : `Read the error at this location, and give it what it needs in application-manifest (${finding.manifest}) first`,
     }),
     "manifest-stops-start": (finding) => ({
       problem: `${finding.environment} runs ${finding.app} at \`${short(finding.sha)}\`, and its \`${finding.workload}\` does not start with this change${describeVariables(finding) ? `: ${describeVariables(finding)}` : ""} (\`${finding.message}\`${finding.code ? ` at ${finding.repository}/${finding.code}` : ""})`,
       action: `Keep the variable until a release of ${finding.app} that no longer needs it runs in ${finding.environment}`,
     }),
     "fake-rejected": (finding) => ({
-      problem: `\`${finding.workload}\` rejected the check's fake values (in several common shapes) for ${list((finding.variables ?? []).map((entry) => entry.name))} (\`${finding.message}\`); the real one comes from a Secret`,
+      problem: `\`${finding.workload}\` rejected the check's fake values for ${list((finding.variables ?? []).map((entry) => entry.name))} (\`${finding.message}\`)`,
       action: "Declare the value's format under `fakes` in .github/compat.yaml (value, prefix, random, url or pem)",
       group: {
         key: `fake-rejected ${(finding.variables ?? []).map((entry) => entry.name).join(",")} ${finding.message}`,
-        summary: `These workloads rejected the check's fake values (in several common shapes) for ${list((finding.variables ?? []).map((entry) => entry.name))} (\`${finding.message}\`); the real one comes from a Secret`,
+        summary: `Workloads that rejected the check's fake values for ${list((finding.variables ?? []).map((entry) => entry.name))} (\`${finding.message}\`)`,
         item: finding.workload,
       },
     }),
     "needs-connection": (finding) => ({
-      problem: `${finding.environment}'s \`${finding.workload}\` stops at startup because it cannot reach ${finding.connection?.host}:${finding.connection?.port}; the check refuses every connection, so its variables were not judged`,
-      action: "Nothing to fix in the configuration: the check cannot judge a workload that connects before it listens. This never blocks a merge",
+      problem: `${finding.environment}'s \`${finding.workload}\` stops at startup because it cannot reach ${finding.connection?.host}:${finding.connection?.port}, so its variables were not judged`,
+      action: "Nothing to fix: the check cannot judge a workload that connects before it listens",
     }),
     "no-listen": (finding) => ({
       problem: `${finding.environment}'s \`${finding.workload}\` did not listen on ${list((finding.ports ?? []).map(String))} within ${BOOT_TIMEOUT_MS / 1000} seconds${finding.connection ? `; it last tried ${finding.connection.host}:${finding.connection.port}` : ""}`,
@@ -484,7 +484,7 @@ export default {
     }),
     "history-unavailable": (finding) => ({
       problem: `${finding.environment} may still run ${finding.app} at a commit before \`${short(finding.sha)}\`, which could not be read`,
-      action: "Run the check again; if it keeps failing, check that the Compat App can read application-manifest",
+      action: "Re-run",
     }),
     "revision-unknown": (finding) => ({
       problem: `The change touches \`${finding.workload}\`, a retained Restate revision whose commit the manifest does not name, so it was not started`,

@@ -97,7 +97,7 @@ test("the SDK's unused additions are not reported; renumbered fields and enum va
     ["field-renumbered", "photon.catalog.v1.Line.name", 2, 3],
     ["enum-value-renumbered", "photon.catalog.v1.Color.COLOR_RED", 1, 2],
   ]);
-  assert.match(check().guidance["field-renumbered"](result.findings[0]).problem, /as number 2 .* where it is number 3/);
+  assert.match(check().guidance["field-renumbered"](result.findings[0]).problem, /as number 2; .* where it is number 3/);
 });
 
 test("a use through a wrapper names the wrapper", async () => {

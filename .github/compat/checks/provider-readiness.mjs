@@ -221,12 +221,12 @@ export function providerReadiness(overrides = {}) {
 const via = (finding) => finding.via ? ` through \`${finding.via.split("#")[0]}\`` : "";
 const runs = (finding) => `${finding.environment} runs ${finding.repository} (${(finding.apps ?? []).join(", ")}) at \`${short(finding.sha)}\``;
 const lacks = (what) => (finding) => ({
-  problem: `The code uses ${what} \`${finding.symbol}\`${via(finding)} from \`${finding.sdk}\`; ${runs(finding)}, whose ${finding.module} does not have it`,
-  action: `Release ${finding.repository} with it to ${finding.environment} first, or stop using it here`,
+  problem: `The code uses ${what} \`${finding.symbol}\`${via(finding)} ; ${runs(finding)}, which does not have it`,
+  action: `Release ${finding.repository} with it to ${finding.environment} first`,
 });
 const renumbered = (what) => (finding) => ({
-  problem: `The code uses ${what} \`${finding.symbol}\`${via(finding)} as number ${finding.number} (\`${finding.sdk}\`); ${runs(finding)}, where it is number ${finding.now}, so the two sides read each other's data wrong`,
-  action: `Upgrade the SDK to the version ${finding.environment} runs, or have ${finding.repository} restore the number`,
+  problem: `The code uses ${what} \`${finding.symbol}\`${via(finding)} as number ${finding.number}; ${runs(finding)}, where it is number ${finding.now}`,
+  action: `Upgrade the SDK to the version ${finding.environment} runs`,
 });
 
 const GUIDANCE = {
@@ -263,8 +263,8 @@ const GUIDANCE = {
     action: "Re-run once they can be read, or check by hand that those commits serve the handler",
   }),
   "restate-handler-unread": (finding) => ({
-    problem: `The code calls Restate service \`${finding.service}\`${via(finding)} with a handler name the analysis cannot read, so the check cannot tell whether ${finding.environment} serves it`,
-    action: "Check by hand that the running service has the handler, or name it with a literal",
+    problem: `The code calls Restate service \`${finding.service}\`${via(finding)} with a handler name the check cannot read`,
+    action: "Name the handler with a literal",
   }),
   "restate-service-from-env": (finding) => ({
     problem: `The code calls Restate handler \`${finding.handler}\` of a service named by \`${finding.variable}\`, which the check does not resolve`,
@@ -282,16 +282,16 @@ const GUIDANCE = {
     problem: finding.reason
       ? `Which commits ${finding.environment} runs ${finding.app} at could not be read (${finding.reason}); only the declared \`${short(finding.sha)}\` was checked`
       : `${finding.environment} may still run ${finding.app} at a commit before \`${short(finding.sha)}\` that could not be read`,
-    action: "Re-run; if it persists, check that the Compat App can read application-manifest",
+    action: "Re-run",
   }),
   "usage-unavailable": (finding) => ({
     problem: `No usage list for ${finding.repository}@\`${short(finding.sha)}\``,
     action: "Open the usage job's log; re-run if it was a network error",
   }),
   "usage-gap": (finding) => ({
-    problem: `The usage list cannot see some uses: ${finding.gap}${finding.package ? ` in \`${finding.package}\`` : ""}`,
-    group: { key: `usage-gap ${finding.gap} ${finding.package ?? ""}`, summary: `The usage list cannot see some uses: ${finding.gap}${finding.package ? ` in \`${finding.package}\`` : ""}` },
-    action: finding.gap === "manifest-missing" ? "Release the wrapper again with Buildspace so it ships dist/proto-usage.json, and upgrade to it" : "See .github/compat/proto-usage for what the gap means",
+    problem: `Uses the check cannot see: ${finding.gap}${finding.package ? ` in \`${finding.package}\`` : ""}`,
+    group: { key: `usage-gap ${finding.gap} ${finding.package ?? ""}`, summary: `Uses the check cannot see: ${finding.gap}${finding.package ? ` in \`${finding.package}\`` : ""}` },
+    action: finding.gap === "manifest-missing" ? "Release the wrapper again with Buildspace and upgrade to it" : "See .github/compat/proto-usage",
   }),
 };
 
