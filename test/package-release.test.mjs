@@ -411,6 +411,15 @@ test("an image tag promotes the build its main commit carries", async () => {
   assert.deepEqual((await resolveWith(fake, { imageTag: `main-${SHA}` })).manifest, manifest);
 });
 
+test("an image tag resolves among more than 100 staging tags", { timeout: 10_000 }, async () => {
+  // matching-refs returns all of them in one response, ignoring paging.
+  const older = Object.fromEntries(
+    Array.from({ length: 120 }, (_, index) => [`adapter-staging-1.1.0-staging.${100 + index}.1`, OLDER])
+  );
+  const { manifest, fake } = await stagedWorld({ world: { history: HISTORY, runs: [stageRun(900, SHA)], tags: older } });
+  assert.deepEqual((await resolveWith(fake, { imageTag: `main-${FREIGHT}` })).manifest, manifest);
+});
+
 test("promotion refuses a build that does not follow the latest release", async () => {
   const world = (tags) => ({ history: HISTORY, latest: { "@photon-hq/adapter": "1.1.0" }, tags });
   // 1.1.0 was released from a commit after this build's, so 1.2.0 would publish older code above it.
