@@ -344,10 +344,14 @@ export function gitRepositories(root, token, remote = (repository) => `https://g
         }
         return files;
       },
-      /** Fetch these blobs in one request, ahead of reading them. */
+      /**
+       * Fetch these blobs in one request, ahead of reading them. Only a
+       * prefetch: if it fails, each read fetches its own blob.
+       */
       async load(oids) {
         if (oids.length)
-          await git(dir, ["-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "--stdin", "origin"], `${[...new Set(oids)].join("\n")}\n`);
+          await git(dir, ["-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "--stdin", "origin"], `${[...new Set(oids)].join("\n")}\n`)
+            .catch((error) => console.log(`${repository}: reading files one by one (${error.message})`));
       },
       read: (oid) => git(dir, ["cat-file", "blob", oid]),
     };
@@ -360,17 +364,17 @@ const brief = (error) => error.message.split("\n")[0].slice(0, 120);
 async function repositoryUses(open, repository, commits, watched) {
   const repo = await open(repository, commits);
   if (!repo.head) return { error: brief(repo.failed.get("HEAD")) };
-  const shas = [...new Set([repo.head, ...commits])];
+  // Each commit fails alone.
+  const uses = new Map();
   const trees = new Map();
-  for (const sha of shas.filter((sha) => !repo.failed.has(sha))) trees.set(sha, await repo.files(sha));
+  for (const sha of new Set([repo.head, ...commits])) {
+    if (repo.failed.has(sha)) uses.set(sha, { error: brief(repo.failed.get(sha)) });
+    else await repo.files(sha).then((files) => trees.set(sha, files), (error) => uses.set(sha, { error: brief(error) }));
+  }
   await repo.load([...trees.values()].flatMap((files) =>
     [...files].filter(([path]) => LOCKFILE.test(path) && !path.split("/").includes("node_modules")).map(([, oid]) => oid)));
-  const uses = new Map();
-  for (const sha of shas) {
-    const files = trees.get(sha);
-    uses.set(sha, !files ? { error: brief(repo.failed.get(sha)) }
-      : await commitUses([...files.keys()], (path) => repo.read(files.get(path)), watched).catch((error) => ({ error: brief(error) })));
-  }
+  for (const [sha, files] of trees)
+    uses.set(sha, await commitUses([...files.keys()], (path) => repo.read(files.get(path)), watched).catch((error) => ({ error: brief(error) })));
   return { head: repo.head, uses };
 }
 

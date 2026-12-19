@@ -294,6 +294,20 @@ test("reads deployment refs, main heads and each commit's lockfiles once, with g
   }
 });
 
+test("a failed prefetch leaves each read to fetch its own file", async () => {
+  const root = await mkdtemp(join(tmpdir(), "package-consumers-"));
+  try {
+    await remote(root, "aerial", [{ "pnpm-lock.yaml": "pnpm", "Cargo.lock": "cargo" }]);
+    const repository = await local(root)("photon-hq/aerial");
+    const files = await repository.files(repository.head);
+    // An object the remote does not have fails the whole request.
+    await repository.load([...files.values(), "0".repeat(40)]);
+    assert.deepEqual([await repository.read(files.get("pnpm-lock.yaml")), await repository.read(files.get("Cargo.lock"))], ["pnpm", "cargo"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("an unreadable application-manifest, or one without an environment, fails instead of listing no services", async () => {
   const root = await mkdtemp(join(tmpdir(), "package-consumers-"));
   try {
