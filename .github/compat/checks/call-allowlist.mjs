@@ -3,10 +3,15 @@
 // Service its URL variable names, and that Service must exist.
 //
 // On a service repository it checks the candidate commit's usage list (the
-// `usage` job's artifact) against application-manifest's main. On an
-// application-manifest pull request it checks the other way: what every
-// running commit calls, before and after the change; only calls the change
-// breaks are reported.
+// `usage` job's artifact) against application-manifest's main, and the usage
+// list of the commit the environment runs against the same manifest: only
+// what the candidate adds is reported. On an application-manifest pull
+// request it checks the other way: what every running commit calls, before
+// and after the change; only calls the change breaks are reported.
+//
+// The usage list is what the code may call, never less, so it holds calls
+// that are never made. Comparing two commits cancels those out; reporting one
+// commit's list alone repeats them on every pull request.
 import { existsSync, readFileSync } from "node:fs";
 import { join, matchesGlob } from "node:path";
 import { ENVIRONMENTS } from "../../package-consumers/consumers.mjs";
@@ -16,7 +21,7 @@ import { CONFIG_PATH } from "../config.mjs";
 import { imageName } from "../config-check/images.mjs";
 import { checkoutManifest, renderEnvironment, workloads } from "../manifest.mjs";
 import { authorize, meshIndex, resolveUrl, serviceFacts } from "../policy.mjs";
-import { ROOTS } from "../running.mjs";
+import { inAll, ROOTS, runningUsage } from "../running.mjs";
 
 const short = (sha) => (sha ?? "").slice(0, 7);
 const at = (site) => site ? `${site.file}:${site.line}` : undefined;
@@ -166,13 +171,30 @@ function collectedUsage(dir = join(process.env.OUT ?? ".", "collect")) {
   return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
 }
 
+const gapKey = (gap) => `${gap.gap}/${gap.package ?? gap.service ?? ""}`;
+// For comparing two commits a gap is also its file: another file with the same gap is a new one.
+const gapPlace = (gap) => `gap:${gapKey(gap)}@${gap.sites?.[0]?.file ?? ""}`;
+
+/**
+ * The keys of what every commit the environment may run shows too, given
+ * `evaluate(usage)` for the same manifest and workloads.
+ */
+async function alreadyThere(ctx, deps, environment, app, evaluate) {
+  const lists = await runningUsage(ctx, deps.usageOf, environment, app);
+  return inAll((lists ?? []).map((usage) => {
+    const was = evaluate(usage);
+    return new Set([...was.findings, ...was.inconclusive].map((finding) => finding.key).concat(usageGaps(usage).map(gapPlace)));
+  }));
+}
+
 async function forward(ctx, deps) {
   const findings = [];
   const inconclusive = [];
   const unmet = [];
+  const existing = [];
+  const befores = [];
   const usage = deps.loadUsage(ctx);
   if (!usage) return { inconclusive: [{ kind: "usage-unavailable", repository: ctx.repository, sha: ctx.commit }] };
-  for (const gap of usageGaps(usage)) inconclusive.push({ ...gap, kind: "usage-gap", key: `${gap.gap}/${gap.package ?? gap.service ?? ""}`, location: at(gap.sites?.[0]) });
   const dir = await deps.checkout(ctx, "main");
   for (const environment of ctx.environments) {
     const rendered = await deps.render(dir, environment);
@@ -185,14 +207,28 @@ async function forward(ctx, deps) {
         continue;
       }
       // Retained Restate revisions run older commits, not this one.
-      const result = evaluateApp({ index, environment, app, workloads: workloads(objects).filter((workload) => !retained(workload)), usage, appConfig: ctx.config.apps?.[app] });
-      findings.push(...result.findings);
-      inconclusive.push(...result.inconclusive);
-      for (const finding of result.findings)
-        if (finding.kind === "not-allowed") unmet.push({ type: "allowed", environment, principal: finding.principal, service: finding.service, rpc: finding.rpc });
+      const list = workloads(objects).filter((workload) => !retained(workload));
+      // The same manifest, workloads and roles for both commits: only the code differs.
+      const evaluate = (calls) => evaluateApp({ index, environment, app, workloads: list, usage: calls, appConfig: ctx.config.apps?.[app] });
+      const result = evaluate(usage);
+      const before = await alreadyThere(ctx, deps, environment, app, evaluate);
+      befores.push(before);
+      for (const finding of result.findings) {
+        if (before.has(finding.key)) existing.push(finding);
+        else {
+          findings.push(finding);
+          if (finding.kind === "not-allowed") unmet.push({ type: "allowed", environment, principal: finding.principal, service: finding.service, rpc: finding.rpc });
+        }
+      }
+      for (const finding of result.inconclusive) (before.has(finding.key) ? existing : inconclusive).push(finding);
     }
   }
-  return { findings, inconclusive, unmet };
+  // A gap is the repository's, not an app's: it was there if every commit compared has it.
+  for (const gap of usageGaps(usage)) {
+    const finding = { ...gap, kind: "usage-gap", key: gapKey(gap), location: at(gap.sites?.[0]) };
+    (befores.length && befores.every((before) => before.has(gapPlace(gap))) ? existing : inconclusive).push(finding);
+  }
+  return { findings, inconclusive, unmet, existing };
 }
 
 /** The objects that decide an app's calls in one environment; equal before and after means unaffected. */

@@ -3,15 +3,17 @@
 // .github/workflows/compat.yml runs `plan`, then `check <id>` once per
 // applicable check in parallel jobs, then `report`.
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { appendFile, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { github, readDeployments } from "../package-consumers/consumers.mjs";
+import { github } from "../package-consumers/consumers.mjs";
 import { CHECKS } from "./checks/index.mjs";
 import { CONFIG_PATH, expired, exempts, parseConfig } from "./config.mjs";
+import { checkoutManifest, deploymentsIn } from "./manifest.mjs";
 import { MANIFEST, runningCommits } from "./running.mjs";
 
 const exec = promisify(execFile);
@@ -65,7 +67,10 @@ const exemptionId = ({ check, key, location, app, reason, expires }) => JSON.str
  * check runs. On an application-manifest pull request `context.manifest` is
  * { base, head }, and checks see `repo.manifest` in `applies`.
  */
-export async function plan({ api, git, repository, target, commit, head = commit, base, branch, pr, app, checks = CHECKS }) {
+export async function plan({
+  api, git, repository, target, commit, head = commit, base, branch, pr, app, checks = CHECKS,
+  deployments = async () => deploymentsIn(await checkoutManifest({ repository, git }, "main")),
+}) {
   const context = {
     version: 1, repository, target, commit, head, base: base || undefined, branch, pr: pr || undefined,
     apps: [], deployments: {}, config: parseConfig("", { apps: [], checks: [] }), problems: [], checks: [], skipped: [],
@@ -73,9 +78,10 @@ export async function plan({ api, git, repository, target, commit, head = commit
     manifest: repository === MANIFEST && base ? { base, head: commit } : undefined,
   };
   try {
-    context.deployments = await readDeployments(api);
+    context.deployments = await deployments();
   } catch (error) {
-    context.problems.push({ kind: "manifest-unreadable", message: error.message.split("\n")[0] });
+    // A failed fetch says why on stderr; its message is only the command.
+    context.problems.push({ kind: "manifest-unreadable", message: String(error.stderr || error.message).trim().split("\n")[0] });
     return context;
   }
   const own = new Set();
@@ -139,11 +145,12 @@ export const cacheKey = (kind, repository, sha) => {
  * `writable` says whether this job may write.
  */
 export function s3Store({ bucket = process.env.COMPAT_CACHE_BUCKET, env = process.env, run = exec, dir = env.RUNNER_TEMP ?? tmpdir(), log = console.log } = {}) {
-  if (!bucket) return undefined;
   const write = env.COMPAT_CACHE_WRITE_ACCESS_KEY_ID && {
     ...env, AWS_ACCESS_KEY_ID: env.COMPAT_CACHE_WRITE_ACCESS_KEY_ID,
     AWS_SECRET_ACCESS_KEY: env.COMPAT_CACHE_WRITE_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN: env.COMPAT_CACHE_WRITE_SESSION_TOKEN,
   };
+  // A job that assumed no role has no cache: it computes, rather than fail every read.
+  if (!bucket || !(env.AWS_ACCESS_KEY_ID || write)) return undefined;
   const aws = (args, options) => run("aws", args, { ...options, timeout: 60_000 });
   const file = () => join(dir, `cache-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
   return {
@@ -187,6 +194,37 @@ export function checkContext(context, check, { api, git, collect, store = s3Stor
   const running = new Map();
   const cache = new Map();
   const looked = [];
+  /**
+   * Compute once per repository commit; `kind` names the tool and its
+   * version. Kept in memory for the job and, with a store, in S3 for every
+   * job. The checked commit's own result is never stored: it is the
+   * caller's code, and only commits an environment runs are.
+   */
+  const cached = (kind, { repository, sha }, compute) => {
+    const key = cacheKey(kind, repository, sha);
+    if (!cache.has(key)) {
+      const own = sha === context.commit || sha === context.head;
+      cache.set(key, (async () => {
+        const hit = await store?.get(key);
+        if (hit !== undefined) return hit;
+        const value = await compute();
+        // An analysis that hit a passing failure is not what that commit is: never stored.
+        if (!own && !value?.transient) await store?.put(key, value);
+        return value;
+      })().catch((error) => { cache.delete(key); throw error; }));
+    }
+    return cache.get(key);
+  };
+  // ArgoCD's confirmation of a deployment never changes, so GitHub is asked for it once, for
+  // every job; a deployment not confirmed yet is asked about again. Two requests a service saved.
+  // ponytail: one S3 read a service; a single index object if the reads get slow.
+  const confirmedOnce = (environment, service) => async (entry, ask) => {
+    const images = createHash("sha256").update([...entry.digests].sort().join(",")).digest("hex").slice(0, 16);
+    const answer = await cached(`confirmed@1/${environment}/${service}/${images}`, { repository: entry.repository, sha: entry.ref },
+      async () => { const confirmed = await ask(); return confirmed ? { confirmed } : { transient: true, confirmed }; });
+    // Not confirmed (false) and no answer from GitHub (undefined) stay apart, and neither is stored.
+    return answer.confirmed;
+  };
   return {
     repository: context.repository, target: context.target, commit: context.commit, head: context.head,
     base: context.base, branch: context.branch, pr: context.pr, apps: context.apps,
@@ -200,34 +238,14 @@ export function checkContext(context, check, { api, git, collect, store = s3Stor
       if (!running.has(key)) {
         const deployment = context.deployments[environment]?.[service];
         if (!deployment) throw new Error(`${service} is not deployed in ${environment}`);
-        running.set(key, runningCommits(api, environment, service, deployment).then((result) => {
+        running.set(key, runningCommits(api, environment, service, deployment, store && confirmedOnce(environment, service)).then((result) => {
           looked.push({ environment, service, ...result });
           return result;
         }, (error) => { running.delete(key); throw error; }));
       }
       return running.get(key);
     },
-    /**
-     * Compute once per repository commit; `kind` names the tool and its
-     * version. Kept in memory for the job and, with a store, in S3 for every
-     * job. The checked commit's own result is never stored: it is the
-     * caller's code, and only commits an environment runs are.
-     */
-    cached(kind, { repository, sha }, compute) {
-      const key = cacheKey(kind, repository, sha);
-      if (!cache.has(key)) {
-        const own = sha === context.commit || sha === context.head;
-        cache.set(key, (async () => {
-          const hit = await store?.get(key);
-          if (hit !== undefined) return hit;
-          const value = await compute();
-          // An analysis that hit a passing failure is not what that commit is: never stored.
-          if (!own && !value?.transient) await store?.put(key, value);
-          return value;
-        })().catch((error) => { cache.delete(key); throw error; }));
-      }
-      return cache.get(key);
-    },
+    cached,
     readFile: (repository, sha, path) =>
       api(`repos/${repository}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${sha}`, raw),
     async listFiles(repository, sha) {
@@ -273,6 +291,8 @@ export async function runCheck(check, context, { api, git, collect, store, today
     findings, inconclusive, exempted, unmet: outcome.unmet ?? [], running: ctx.looked,
     // What the check confirmed safe, worth a reviewer's eye (e.g. a DROP no running version uses).
     ...(outcome.passed?.length && { passed: outcome.passed }),
+    // What the commit the environment runs shows too: not this change's, so only counted.
+    ...(outcome.existing?.length && { existing: outcome.existing.length }),
   };
 }
 
@@ -372,7 +392,8 @@ export function renderComment(record, { full = false, runUrl } = {}) {
   const notYet = sections.filter((section) => !section.blocking).reduce((sum, section) => sum + section.findings.length, 0);
   const undecided = sections.filter((section) => !section.blocking).flatMap((section) => groupFindings(section.undecided).map((group) => ({ ...group, title: section.title })));
   const undecidedCount = sections.filter((section) => !section.blocking).reduce((sum, section) => sum + section.undecided.length, 0);
-  const headline = toFix ? `${toFix} to fix before ${before}` : notYet || undecidedCount ? `passed, ${notYet + undecidedCount} not blocking yet` : checks.length ? "passed" : "nothing to check";
+  // A problem of the framework's own means no check ran: that is not a pass.
+  const headline = toFix ? `${toFix} to fix before ${before}` : record.problems.length ? "not checked" : notYet || undecidedCount ? `passed, ${notYet + undecidedCount} not blocking yet` : checks.length ? "passed" : "nothing to check";
   const lines = [MARKER, `## Compatibility checks: ${headline}`, ""];
   if ((notYet || undecidedCount) && !toFix && !checks.some((check) => check.mode === "required"))
     lines.push(`> **Not blocking yet.** These checks are new, so they only report. Nothing here blocks ${before}.`, "");
@@ -429,6 +450,8 @@ function exemptionLines(record, checks) {
     ...record.unanalyzedAdded.map((name) => `- ${code(name)}`), "");
   const kept = exempted.length - added.length;
   if (kept) lines.push(`Exempted by ${CONFIG_PATH}: ${kept} finding${kept === 1 ? "" : "s"}.`, "");
+  for (const check of checks.filter((entry) => entry.existing))
+    lines.push(`Not this change's: ${check.title} has ${check.existing} result${check.existing === 1 ? "" : "s"} that the commit ${record.target} runs has too.`, "");
   const confirmed = checks.flatMap((check) => (check.passed ?? []).map((entry) => `- ${check.title} ${code(entry.location)}: ${cell(entry.note)}`));
   if (confirmed.length) lines.push("Checked and safe:", "", ...confirmed, "");
   return lines;
@@ -491,6 +514,16 @@ export function githubWriter(token, fetchImpl = fetch) {
  * Keep one comment on the pull request: update ours in place, create it only
  * when there is something to report, and never touch another author's.
  */
+/**
+ * Whether a pull request with no comment yet gets one: something blocks, a
+ * check found or could not decide something, or nothing was checked because
+ * the config is invalid or application-manifest could not be read. A plan
+ * that left no result only updates a comment already there.
+ */
+export const startsComment = (record) => record.blocking
+  || record.problems.some((problem) => ["config-invalid", "manifest-unreadable"].includes(problem.kind))
+  || record.checks.some((check) => ["fail", "inconclusive"].includes(check.status) || check.exempted?.length);
+
 export async function publishComment({ api, write, repository, pr, body, create }) {
   let ours;
   for (let page = 1; !ours; page++) {
@@ -578,10 +611,7 @@ async function main([command, id]) {
     await output("blocking", String(record.blocking));
     const pr = context?.pr ?? (Number(env.PR_NUMBER) || undefined);
     if (pr && env.GH_TOKEN) {
-      // A missing secret or an unreadable manifest only updates a comment already there.
-      const create = record.blocking || record.problems.some((problem) => problem.kind === "config-invalid")
-        || record.checks.some((check) => ["fail", "inconclusive"].includes(check.status) || check.exempted?.length);
-      console.log(`Comment: ${await publishComment({ api, write: githubWriter(env.GH_TOKEN), repository: env.GITHUB_REPOSITORY, pr, body, create })}`);
+      console.log(`Comment: ${await publishComment({ api, write: githubWriter(env.GH_TOKEN), repository: env.GITHUB_REPOSITORY, pr, body, create: startsComment(record) })}`);
     }
     console.log(body);
   } else if (command === "produce") {

@@ -11,7 +11,7 @@ const [OLD, NEW] = ["1".repeat(40), "2".repeat(40)];
 /** A check context: catalog deployed in `environment`, running `commits` (the first declared). */
 function context({ commits = [OLD], previousUnknown = false, environment = "staging", extra = {} } = {}) {
   return {
-    repository: "photon-hq/storefront", commit: "f".repeat(40), environments: [environment],
+    repository: "photon-hq/storefront", commit: "f".repeat(40), environments: [environment], apps: ["storefront-service"],
     deployments: { [environment]: {
       "catalog-service": { repository: CATALOG, ref: commits[0] },
       "storefront-service": { repository: "photon-hq/storefront", ref: "e".repeat(40) },
@@ -27,6 +27,8 @@ const check = (usage, protos, overrides = {}) => providerReadiness({
   loadUsage: () => usage,
   providers: provider,
   protoAt: async (_ctx, _repository, sha) => protos[sha] ?? {},
+  // What storefront runs cannot be read, so every result is the candidate's.
+  usageOf: async () => { throw new Error("not cached"); },
   ...overrides,
 });
 
@@ -48,6 +50,27 @@ test("a caller that ships a new RPC before its provider runs it fails, and passe
   const passing = await check(usage, protos).evaluate(context({ commits: [NEW], environment: "production" }));
   assert.deepEqual(passing.findings, []);
   assert.deepEqual(passing.inconclusive, []);
+});
+
+test("only what the change adds to the commit the environment runs is reported", async () => {
+  const gap = { gap: "module-unresolved", package: "@acme/hub", sites: [{ file: "src/hub.ts", line: 2 }] };
+  const candidate = { ...usageOf({ rpcs: ["Get", "Lookup"] }), gaps: [gap] };
+  const protos = { [OLD]: { [MODULE]: symbolsOf(image({ rpcs: ["Get"] })) } };
+  const asked = [];
+  const run = (running, ctx = context()) => check(candidate, protos, { usageOf: async (_ctx, repository, sha) => { asked.push(`${repository}@${sha[0]}`); return running(); } }).evaluate(ctx);
+  const shape = (result) => [result.findings.map((finding) => finding.kind), result.inconclusive.map((finding) => finding.kind), (result.existing ?? []).map((finding) => finding.kind), result.unmet.length];
+
+  // What storefront runs already uses the RPC the provider lacks, and has the same gap.
+  assert.deepEqual(shape(await run(() => candidate)), [[], [], ["rpc-missing", "usage-gap"], 0]);
+  assert.deepEqual(asked, ["photon-hq/storefront@9"]);
+  // It used only what the provider has: the missing RPC and the gap are the change's.
+  assert.deepEqual(shape(await run(() => usageOf({ rpcs: ["Get"] }))), [["rpc-missing"], ["usage-gap"], [], 1]);
+  // The same gap in another file is a new one.
+  assert.deepEqual(shape(await run(() => ({ ...candidate, gaps: [{ ...gap, sites: [{ file: "src/other.ts", line: 2 }] }] }))), [[], ["usage-gap"], ["rpc-missing"], 0]);
+  // A running commit that cannot be read, or is unknown, proves nothing was there.
+  assert.deepEqual(shape(await run(() => { throw new Error("not cached"); })), [["rpc-missing"], ["usage-gap"], [], 1]);
+  const unknown = { ...context(), runningCommits: async (_environment, app) => app.startsWith("catalog") ? { commits: [OLD] } : { commits: ["9".repeat(40)], previousUnknown: true } };
+  assert.deepEqual(shape(await run(() => candidate, unknown)), [["rpc-missing"], ["usage-gap"], [], 1]);
 });
 
 test("a provider app whose running commits cannot be listed is undecided; its declared commit is still checked", async () => {

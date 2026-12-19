@@ -1030,6 +1030,14 @@ callee Services leaves it undecided.
 - A call is reported when a policy denies it (`not-allowed`) or its URL names no
   Service (`url-no-service`); the finding names the policy to add the path to.
   A variable no workload sets is the config check's to report.
+- Only what the change adds is reported. The usage list holds every call the
+  code may make, so it also holds calls that are never made. The check
+  evaluates the usage list of each commit the environment runs against the same
+  manifest, workloads and roles; a result every one of them shows too is not
+  this change's, and the comment only counts it ("Not this change's"). When a
+  running commit is unknown or its usage list cannot be read, everything is
+  reported. A call that is denied and really made by the running commit is
+  therefore not repeated on later pull requests: the environment shows it.
 - Undecided: a URL from a Secret or built at run time, or a variable a source of
   unknown keys may set, a client whose base URL is not an env var or literal,
   `ipBlocks` and `when` conditions, CUSTOM policies, an app that did not render,
@@ -1063,7 +1071,9 @@ declares the module is its provider. The check runs `buf build` on each running
 commit of the provider (`.github/compat/proto.mjs`, shared with the proto
 compatibility check). The code compiled against its SDK, so only what it uses
 and the provider lacks is reported: an SDK newer than the provider is fine
-while the new parts are unused.
+while the new parts are unused. As in the call allowlist, only what the change
+adds is reported: a result that each commit the environment runs of this
+repository shows too is counted under "Not this change's".
 
 - Reported: a symbol the provider does not have (`rpc-missing`,
   `message-missing`, `field-missing`, `enum-value-missing`), a field or enum
@@ -1239,7 +1249,10 @@ changes. Every run of `compat.yml` may read it (role
 `compat-cache.yml` runs `compat.yml` with `mode: produce` after every deploy
 (role `COMPAT_CACHE_WRITE_ROLE_ARN`, which only that workflow on
 application-manifest's main can assume), so the usage list of every running
-commit is already there; run it by hand to backfill. A run stops after an hour
+commit is already there; run it by hand to backfill. It also stores each
+deployment ArgoCD confirmed (kind `confirmed@1/<environment>/<service>/<images>`),
+which never changes, so a job asks GitHub only about deployments not confirmed
+yet. A run stops after an hour
 (the Compat App token's life), and the next run goes on. An analysis that could
 not read a wrapper is never stored. Without the variables a check computes what
 it needs, and **Produce** fails. The Compat App must be installed on every

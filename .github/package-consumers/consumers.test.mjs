@@ -341,3 +341,15 @@ test("a deleted or renamed package, or one a file moves out of, still counts as 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("a spent rate limit is named with the time it resets, and is not retried", async () => {
+  let requests = 0;
+  const limited = async () => {
+    requests++;
+    return new Response("", { status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Date.UTC(2026, 0, 2, 11, 55) / 1000) } });
+  };
+  await assert.rejects(github("token", limited)("repos/acme/shop"), /^Error: GitHub rate limit reached \(HTTP 403\); it resets at 11:55 UTC$/);
+  assert.equal(requests, 1);
+  // Any other 403 stays what it was.
+  await assert.rejects(github("token", async () => new Response("", { status: 403, headers: { "x-ratelimit-remaining": "41" } }))("repos/acme/shop"), /^Error: HTTP 403$/);
+});

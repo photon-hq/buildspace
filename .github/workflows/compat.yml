@@ -428,9 +428,10 @@ jobs:
           echo "$BUF_SHA256  buf" | sha256sum --check
           chmod +x buf
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
-      # Checks only read the cache; Produce, after a deploy, writes it.
+      # Checks only read the cache; Produce, after a deploy, writes it. Every
+      # check reads which deployments ArgoCD confirmed; three read usage lists.
       - name: Assume the cache's read role
-        if: env.COMPAT_CACHE_BUCKET != '' && (matrix.check.id == 'call-allowlist' || matrix.check.id == 'provider-readiness' || matrix.check.id == 'proto-compat')
+        if: env.COMPAT_CACHE_BUCKET != ''
         continue-on-error: true
         timeout-minutes: 1
         uses: aws-actions/configure-aws-credentials@633526dcc9c26211a4282d6d8de3d8b5cb7ad07b

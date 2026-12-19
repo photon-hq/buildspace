@@ -7,10 +7,15 @@
 // lacks, intersected with what the code uses, is what the usage list (the
 // `usage` job's artifact) has and the provider's proto lacks. A module the
 // repository publishes itself ships with the code and is not checked.
+//
+// Only what the change adds is reported: the usage list of each commit the
+// environment runs of this repository is checked the same way, and a result
+// every one of them shows too is counted, not listed (see call-allowlist.mjs).
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { mapLimit } from "../manifest.mjs";
 import { moduleOf, missing, protoAt, providers, siteOf } from "../proto.mjs";
+import { inAll, runningUsage } from "../running.mjs";
 
 const short = (sha) => (sha ?? "").slice(0, 7);
 
@@ -162,6 +167,21 @@ const firstByKey = (list) => {
   return list.filter((entry) => entry.key === undefined || (!seen.has(entry.key) && seen.add(entry.key)));
 };
 
+/** Everything one usage list shows, in every environment the run checks. */
+async function resultsOf(ctx, deps, usage) {
+  const out = { findings: [], inconclusive: [], unmet: [] };
+  for (const gap of usageGaps(usage)) out.inconclusive.push({ ...gap, kind: "usage-gap", key: `${gap.gap}/${gap.package ?? gap.service ?? gap.module ?? ""}`, location: siteOf(gap).location });
+  for (const environment of ctx.environments) {
+    await protoFindings(ctx, deps, usage, environment, out);
+    await restateFindings(ctx, deps, usage, environment, out);
+  }
+  return { findings: firstByKey(out.findings), inconclusive: firstByKey(out.inconclusive), unmet: firstByKey(out.unmet.map((entry) => ({ ...entry, key: JSON.stringify(entry) }))).map(({ key: _, ...entry }) => entry) };
+}
+
+// For comparing two commits a gap is also its file: another file with the same gap is a new one.
+const place = (entry) => entry.kind === "usage-gap" ? `gap:${entry.key}@${entry.sites?.[0]?.file ?? ""}` : `${entry.kind}:${entry.key}`;
+const seen = (results) => new Set([...results.findings, ...results.inconclusive].map(place).concat(results.unmet.map((entry) => `unmet:${JSON.stringify(entry)}`)));
+
 const DEFAULTS = {
   loadUsage: () => collectedUsage(),
   providers,
@@ -181,13 +201,18 @@ export function providerReadiness(overrides = {}) {
     async evaluate(ctx) {
       const usage = deps.loadUsage(ctx);
       if (!usage) return { inconclusive: [{ kind: "usage-unavailable", repository: ctx.repository, sha: ctx.commit }] };
-      const out = { findings: [], inconclusive: [], unmet: [] };
-      for (const gap of usageGaps(usage)) out.inconclusive.push({ ...gap, kind: "usage-gap", key: `${gap.gap}/${gap.package ?? gap.service ?? gap.module ?? ""}`, location: siteOf(gap).location });
-      for (const environment of ctx.environments) {
-        await protoFindings(ctx, deps, usage, environment, out);
-        await restateFindings(ctx, deps, usage, environment, out);
-      }
-      return { findings: firstByKey(out.findings), inconclusive: firstByKey(out.inconclusive), unmet: firstByKey(out.unmet.map((entry) => ({ ...entry, key: JSON.stringify(entry) }))).map(({ key: _, ...entry }) => entry) };
+      const now = await resultsOf(ctx, deps, usage);
+      // What each commit the environments run of this repository shows, against the same providers.
+      const befores = [];
+      for (const environment of ctx.environments)
+        for (const app of ctx.apps.filter((name) => ctx.deployments[environment]?.[name])) {
+          const lists = await runningUsage(ctx, deps.usageOf, environment, app);
+          befores.push(inAll(await Promise.all((lists ?? []).map(async (list) => seen(await resultsOf(ctx, deps, list))))));
+        }
+      const before = inAll(befores);
+      const fresh = (list) => list.filter((entry) => !before.has(place(entry)));
+      const existing = [...now.findings, ...now.inconclusive].filter((entry) => before.has(place(entry)));
+      return { findings: fresh(now.findings), inconclusive: fresh(now.inconclusive), unmet: now.unmet.filter((entry) => !before.has(`unmet:${JSON.stringify(entry)}`)), ...(existing.length && { existing }) };
     },
     guidance: GUIDANCE,
   };
