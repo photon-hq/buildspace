@@ -118,7 +118,8 @@ function world({ published = {}, tags = {}, releases = {}, latest = {}, staging 
           .map(([tag_name, release]) => ({ tag_name, prerelease: Boolean(release.prerelease), draft: Boolean(release.draft) }));
         return JSON.stringify(list.slice((page - 1) * 100, page * 100));
       }
-      const prefix = /\/git\/matching-refs\/tags\/([^?]*)\?/.exec(path)?.[1];
+      // Like GitHub, every match in one response, whatever the query asks for.
+      const prefix = /\/git\/matching-refs\/tags\/([^?]*)(?:\?|$)/.exec(path)?.[1];
       if (prefix !== undefined)
         return JSON.stringify(
           Object.entries(state.tags)

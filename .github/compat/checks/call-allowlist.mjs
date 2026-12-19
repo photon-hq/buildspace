@@ -354,7 +354,9 @@ export function callAllowlist(overrides = {}) {
 }
 
 const policyFile = (finding) => `${ROOTS[finding.environment]}/${finding.service?.split("/")[0]}/`;
-const named = (finding) => finding.allows?.length ? ` (\`${finding.allows.join("`, `")}\`)` : "";
+/** The policy to add an allowance to, by name when the manifest has one. */
+const allowIn = (finding) => finding.allows?.length ? `\`${finding.allows.join("`, `")}\`` : `the policy for Service \`${finding.service}\``;
+const lastPart = (name) => name.split(".").at(-1);
 
 /** The proto service and method of a gRPC path (`/pkg.Service/Method`). */
 const rpcParts = (rpc) => {
@@ -364,31 +366,30 @@ const rpcParts = (rpc) => {
 
 const GUIDANCE = {
   "not-allowed": (finding) => ({
-    problem: `${finding.environment} ${finding.service} does not allow ${finding.app}'s \`${finding.workload}\` (\`${finding.principal}\`) to call \`${finding.rpc}\`${finding.policy ? `: denied by \`${finding.policy}\`` : ""}`,
-    action: `Merge an application-manifest pull request first that adds \`${finding.rpc}\` for this principal to the policy for Service \`${finding.service}\`${named(finding)} under ${policyFile(finding)}; if another role runs this code, map roles in ${CONFIG_PATH}`,
+    problem: `${finding.environment} \`${finding.service}\` denies \`${finding.workload}\` \`${finding.rpc}\`${finding.policy ? ` (\`${finding.policy}\`)` : ""}`,
+    action: `Allow it in ${allowIn(finding)} in application-manifest first`,
     group: {
       key: `not-allowed ${finding.environment} ${finding.app} ${finding.workload} ${finding.principal} ${finding.service} ${rpcParts(finding.rpc).service} ${finding.policy ?? ""}`,
-      summary: `${finding.environment} \`${finding.service}\` does not allow ${finding.app}'s \`${finding.workload}\` to call these RPCs of \`${rpcParts(finding.rpc).service}\`${finding.policy ? `, denied by \`${finding.policy}\`` : ""}`,
+      summary: `${finding.environment} \`${finding.service}\` denies \`${finding.workload}\` these \`${lastPart(rpcParts(finding.rpc).service)}\` RPCs${finding.policy ? ` (\`${finding.policy}\`)` : ""}`,
       item: rpcParts(finding.rpc).method,
-      action: `Merge an application-manifest pull request first that adds them for \`${finding.principal}\` to the policy for Service \`${finding.service}\`${named(finding)} under ${policyFile(finding)}; if another role runs this code, map roles in ${CONFIG_PATH}`,
+      action: `Allow them in ${allowIn(finding)} in application-manifest first`,
     },
   }),
   "url-no-service": (finding) => ({
     problem: `${finding.variable ? `\`${finding.variable}\`` : "The URL in the code"} of ${finding.environment} \`${finding.workload}\` is \`${finding.url}\`: ${finding.reason}`,
-    action: finding.variable ? `Point \`${finding.variable}\` at the callee's Service in application-manifest, or create that Service first`
-      : `Create that Service first, or set the client's URL variable in application-manifest`,
+    action: finding.variable ? `Point \`${finding.variable}\` at the callee's Service in application-manifest` : "Create that Service in application-manifest first",
   }),
   "still-called": (finding) => ({
-    problem: `${finding.environment} runs ${finding.app} at \`${short(finding.sha)}\`${finding.revision ? ` (Restate revision \`${finding.revision}\`)` : ""}, which calls \`${finding.rpc}\` (${finding.repository} ${finding.callerLocation ?? ""}); after this change ${finding.service} no longer allows \`${finding.principal}\``,
-    action: `Keep the path until ${finding.app} stops calling it and that version runs in ${finding.environment}`,
+    problem: `${finding.environment} runs ${finding.app} at \`${short(finding.sha)}\`${finding.revision ? ` (revision \`${finding.revision}\`)` : ""}, which calls \`${finding.rpc}\` (${finding.repository} ${finding.callerLocation ?? ""}); this change stops ${finding.service} allowing it`,
+    action: `Keep the path until a version of ${finding.app} that no longer calls it runs in ${finding.environment}`,
   }),
   "url-broken": (finding) => ({
     problem: `After this change \`${finding.variable}\` of ${finding.environment} \`${finding.workload}\` (${finding.app} at \`${short(finding.sha)}\`) is \`${finding.url}\`: ${finding.reason}`,
     action: `Keep the Service, or point \`${finding.variable}\` at the new one in the same change`,
   }),
   "url-untraced": (finding) => ({
-    problem: `Cannot tell which URL ${finding.app}'s client for \`${finding.service}\` uses (it calls \`${finding.rpc}\`)`,
-    action: "Build the client's baseUrl from an env var (e.g. process.env.X_SERVICE_URL) so the check can follow it",
+    problem: `Cannot tell which URL the client for \`${finding.service}\` uses`,
+    action: "Build its baseUrl from an env var",
   }),
   "url-unreadable": (finding) => ({
     problem: `\`${finding.variable ?? finding.holds?.pattern}\` of ${finding.environment} \`${finding.workload}\` is not a plain value in the manifest (${finding.holds?.secret ? `from Secret \`${finding.holds.from}\`` : finding.holds?.pattern ? "a computed URL" : finding.holds?.from ? `may come from \`${finding.holds.from}\`, whose keys are unknown` : "unknown"})`,
@@ -396,38 +397,38 @@ const GUIDANCE = {
   }),
   "callee-unrendered": (finding) => ({
     problem: `\`${finding.variable}\` names ${(finding.reason ?? "").replace(/^no Service /, "")}, and ${(finding.failed ?? []).join(", ")} did not render in ${finding.environment}`,
-    action: "Fix the kustomize build of those apps, or exempt this finding",
+    action: "Fix the kustomize build of those apps",
   }),
   "code-unattributed": (finding) => ({
-    problem: `${finding.environment} ${finding.service} does not allow ${finding.app}'s \`${finding.workload}\` to call \`${finding.rpc}\`, and which of the repository's images that workload runs is unknown, so whether it makes this call is too`,
-    action: `Publish the image through buildspace's publish-image.yml, name its Dockerfile in \`apps.<app>.images\`, or map roles in ${CONFIG_PATH}`,
+    problem: `${finding.environment} \`${finding.service}\` denies \`${finding.workload}\` \`${finding.rpc}\`, and which image that workload runs is unknown`,
+    action: `Name its Dockerfile in \`apps.<app>.images\` in ${CONFIG_PATH}`,
     group: {
       key: `code-unattributed ${finding.environment} ${finding.app} ${finding.workload} ${finding.service} ${rpcParts(finding.rpc).service}`,
-      summary: `${finding.environment} \`${finding.service}\` does not allow ${finding.app}'s \`${finding.workload}\` to call these RPCs of \`${rpcParts(finding.rpc).service}\`, and which of the repository's images that workload runs is unknown`,
+      summary: `${finding.environment} \`${finding.service}\` denies \`${finding.workload}\` these \`${lastPart(rpcParts(finding.rpc).service)}\` RPCs, and which image that workload runs is unknown`,
       item: rpcParts(finding.rpc).method,
     },
   }),
   "policy-undecided": (finding) => ({
-    problem: `Whether ${finding.service} lets \`${finding.principal}\` call \`${finding.rpc}\` depends on what the manifest cannot tell${finding.policy ? ` (\`${finding.policy}\`)` : ""}${finding.reason ? `: ${finding.reason}` : ""}`,
-    action: "Check the policy by hand; ipBlocks, JWT and `when` conditions are not evaluated",
+    problem: `Cannot decide whether ${finding.service} lets \`${finding.principal}\` call \`${finding.rpc}\`${finding.policy ? ` (\`${finding.policy}\`)` : ""}${finding.reason ? `: ${finding.reason}` : ""}`,
+    action: "Check the policy by hand",
   }),
   "usage-unavailable": (finding) => ({
     problem: `No usage list for ${finding.repository}@\`${short(finding.sha)}\`${finding.reason ? `: ${finding.reason}` : ""}`,
-    action: "Open the usage job's log (or this job's, for a running commit); re-run if it was a network error",
+    action: "Open the usage job's log; re-run if it was a network error",
   }),
   "usage-gap": (finding) => ({
-    problem: `The usage list cannot see some calls: ${finding.gap}${finding.package ? ` in \`${finding.package}\`` : ""}${finding.sha ? ` (${finding.app} at \`${short(finding.sha)}\`)` : ""}`,
+    problem: `Calls the check cannot see: ${finding.gap}${finding.package ? ` in \`${finding.package}\`` : ""}${finding.sha ? ` (${finding.app} at \`${short(finding.sha)}\`)` : ""}`,
     group: {
       key: `usage-gap ${finding.gap} ${finding.package ?? ""}`,
-      summary: `The usage list cannot see some calls: ${finding.gap}${finding.package ? ` in \`${finding.package}\`` : ""}`,
+      summary: `Calls the check cannot see: ${finding.gap}${finding.package ? ` in \`${finding.package}\`` : ""}`,
       // A running commit's gap has no location here: name whose it is.
       item: finding.sha ? `${finding.app} at ${short(finding.sha)}` : undefined,
     },
-    action: finding.gap === "manifest-missing" ? "Release the wrapper again with Buildspace so it ships dist/proto-usage.json, and upgrade to it" : "See .github/compat/proto-usage for what the gap means",
+    action: finding.gap === "manifest-missing" ? "Release the wrapper again with Buildspace and upgrade to it" : "See .github/compat/proto-usage",
   }),
   "revision-unknown": (finding) => ({
-    problem: `${finding.environment} ${finding.app} keeps \`${finding.revision}\`, pinned by image digest, whose commit and so whose calls are unknown`,
-    action: "Check by hand that it does not call what this change removes, or remove the revision once Restate no longer needs it",
+    problem: `${finding.environment} ${finding.app} keeps revision \`${finding.revision}\`, whose commit is unknown`,
+    action: "Check by hand that it does not call what this change removes",
   }),
   "app-unrendered": (finding) => ({
     problem: `${finding.environment} ${finding.app} did not render: ${finding.reason}`,
@@ -435,7 +436,7 @@ const GUIDANCE = {
   }),
   "running-unknown": (finding) => ({
     problem: `${finding.environment} may still run ${finding.app} at a commit before \`${short(finding.sha)}\` that could not be read`,
-    action: "Re-run; if it persists, check that the Compat App can read application-manifest",
+    action: "Re-run",
   }),
 };
 

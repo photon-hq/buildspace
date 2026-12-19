@@ -316,8 +316,8 @@ test("forward: a boot that fails on a variable is a finding at the code that thr
   assert.deepEqual(result.findings.map(({ kind, location, key }) => [kind, location, key]),
     [["does-not-start", "apps/service/src/env.ts:147", "production/account-service-direct:CONNECTIONS_SERVICE_URL"]]);
   const { problem, action } = config.guidance["does-not-start"](result.findings[0]);
-  assert.match(problem, /production's `account-service-direct` does not start: `CONNECTIONS_SERVICE_URL` is not set/);
-  assert.match(action, /Set `CONNECTIONS_SERVICE_URL` for `account-service-direct` in application-manifest/);
+  assert.match(problem, /production `account-service-direct` does not start: `CONNECTIONS_SERVICE_URL` is not set/);
+  assert.match(action, /Set `CONNECTIONS_SERVICE_URL` in application-manifest/);
   assert.deepEqual(result.unmet, [{ type: "manifest-env", environment: "production", app: "account", workload: "account-service-direct", variable: "CONNECTIONS_SERVICE_URL" }]);
 
   const passed = await evaluated(t, prepared, { builds: { b1: { ok: true } }, boots: { w1: { status: "listening" } } });
