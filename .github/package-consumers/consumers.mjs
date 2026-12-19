@@ -1,7 +1,8 @@
 // Comment on a PR that changes a published package: which deployed services
 // use it, and at which version in production, in staging and on main (ENG-5843).
 import { execFile } from "node:child_process";
-import { writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -19,6 +20,7 @@ const COLUMNS = ["production", "staging", "main"];
 // commits are not recorded yet (M1), so only main is read.
 export const MAIN_ONLY = ["dashboard-v2", "landing-v1", "mcp-internal"];
 const LIMIT = 60_000;
+const LOCKFILE = /(^|\/)(pnpm-lock\.yaml|Cargo\.lock)$/;
 
 const within = (path, dir) => dir === "." || path === dir || path.startsWith(`${dir}/`);
 
@@ -83,7 +85,7 @@ export function watcher(packages) {
  */
 export async function commitUses(paths, read, watched) {
   const found = (pattern) => paths.filter((path) => pattern.test(path) && !path.split("/").includes("node_modules"));
-  const lockfiles = found(/(^|\/)(pnpm-lock\.yaml|Cargo\.lock)$/);
+  const lockfiles = found(LOCKFILE);
   if (!lockfiles.length) return found(/(^|\/)(package\.json|Cargo\.toml)$/).length ? { missing: true } : { uses: new Map() };
   const uses = await Promise.all(lockfiles.map(async (path) => {
     const text = await read(path);
@@ -237,10 +239,37 @@ export async function readDeployments(api) {
   return deployments;
 }
 
-/** Deployed services with their repository and the commits running in each environment. */
-export async function deployedServices(api) {
+/**
+ * readDeployments' answer, read with git: what application-manifest's default
+ * branch, main, declares in each environment. `open` is gitRepositories(...).
+ */
+export async function gitDeployments(open) {
+  const manifest = await open(MANIFEST);
+  // Not "no services": the previous comment must stay as it was.
+  if (!manifest.head) throw new Error(`Cannot read ${MANIFEST}`);
+  const files = await manifest.files(manifest.head);
+  const refs = [];
+  for (const [environment, root] of ENVIRONMENTS) {
+    const paths = [...files.keys()].filter((path) => path.startsWith(`${root}/`));
+    if (!paths.length) throw new Error(`Cannot read ${MANIFEST}/${root}`);
+    for (const path of paths) {
+      const name = /^([^/]+)\/deployment-ref\.yaml$/.exec(path.slice(root.length + 1))?.[1];
+      if (name) refs.push({ environment, name, oid: files.get(path) });
+    }
+  }
+  await manifest.load(refs.map((ref) => ref.oid));
+  const deployments = Object.fromEntries(ENVIRONMENTS.map(([environment]) => [environment, {}]));
+  for (const ref of refs.sort((a, b) => a.name.localeCompare(b.name))) {
+    const deployment = parseDeploymentRef(await manifest.read(ref.oid));
+    if (deployment) deployments[ref.environment][ref.name] = deployment;
+  }
+  return deployments;
+}
+
+/** Deployed services with their repository and the commits running in each environment, given readDeployments' answer. */
+export function deployedServices(deployments) {
   const services = new Map();
-  for (const [environment, found] of Object.entries(await readDeployments(api))) {
+  for (const [environment, found] of Object.entries(deployments)) {
     for (const [name, deployment] of Object.entries(found)) {
       const service = services.get(name) ?? { service: name, repository: deployment.repository };
       service[environment] = deployment.ref;
@@ -252,37 +281,106 @@ export async function deployedServices(api) {
   return [...services.values()].sort((a, b) => a.service.localeCompare(b.service));
 }
 
-/** Fill each service's production, staging and main columns with that commit's uses. */
-export async function readConsumers(api, services, watched) {
-  const heads = new Map();
-  const commits = new Map();
-  const usesOf = (repository, sha) => {
-    const key = `${repository}@${sha}`;
-    // ponytail: reads every lockfile on every push; cache per commit (actions/cache) if runs get slow.
-    if (!commits.has(key))
-      commits.set(key, (async () => {
-        const tree = await api(`repos/${repository}/git/trees/${sha}?recursive=1`);
-        if (!tree) throw new Error("commit not found");
-        if (tree.truncated) throw new Error("file tree too large to list");
-        const paths = tree.tree.filter((entry) => entry.type === "blob").map((entry) => entry.path);
-        const read = (path) => api(`repos/${repository}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${sha}`, "application/vnd.github.raw+json");
-        return commitUses(paths, read, watched);
-      })().catch((error) => ({ error: error.message.split("\n")[0].slice(0, 120) })));
-    return commits.get(key);
+/**
+ * Reads photon-hq repositories with git, which spends none of the GitHub App's
+ * hourly REST API requests that its other workflows share. Each repository is a
+ * bare partial clone in `root` that fetches only the commits asked for, without
+ * file contents, and then only the files read. `remote` maps a repository to
+ * its URL. Opening a repository gives { head, has, files, load, read }: head is
+ * its default branch's commit, undefined when the repository cannot be read.
+ */
+export function gitRepositories(root, token, remote = (repository) => `https://github.com/${repository}.git`) {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  if (token) {
+    // In the environment, not the command line: a failed command's message shows its arguments.
+    const n = Number(process.env.GIT_CONFIG_COUNT ?? 0);
+    env.GIT_CONFIG_COUNT = String(n + 1);
+    env[`GIT_CONFIG_KEY_${n}`] = "http.https://github.com/.extraheader";
+    env[`GIT_CONFIG_VALUE_${n}`] = `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
+  }
+  const git = async (dir, args, input) => {
+    const run = exec("git", ["-C", dir, ...args], { env, maxBuffer: 256 * 1024 * 1024, timeout: 120_000 });
+    if (input !== undefined) run.child.stdin.end(input);
+    return (await run).stdout;
   };
-  await pool(services, 8, async (service) => {
-    // A repository the token cannot see answers 404 to every lockfile read, which
-    // would read as "no use"; check it first.
-    if (!heads.has(service.repository))
-      heads.set(service.repository, api(`repos/${service.repository}/commits/HEAD`, "application/vnd.github.sha")
-        .then((sha) => sha ? { sha } : { error: "repository not readable" }, (error) => ({ error: error.message })));
-    const main = await heads.get(service.repository);
-    for (const [column, sha] of [["production", service.production], ["staging", service.staging], ["main", main.sha]]) {
+  return async (repository, commits = []) => {
+    const dir = await mkdtemp(join(root, `${repository.replace("/", "_")}-`));
+    await git(dir, ["init", "-q", "--bare"]);
+    for (const [key, value] of [
+      ["core.repositoryformatversion", "1"],
+      ["extensions.partialClone", "origin"],
+      ["remote.origin.url", remote(repository)],
+      ["remote.origin.promisor", "true"],
+      ["remote.origin.partialclonefilter", "blob:none"],
+    ]) await git(dir, ["config", key, value]);
+    const fetch = (refspecs) => git(dir, ["fetch", "-q", "--depth=1", "--no-tags", "--filter=blob:none", "origin", ...refspecs]);
+    const wanted = [["HEAD", "+HEAD:refs/heads/head"], ...commits.map((sha) => [sha, sha])];
+    const missing = new Set();
+    // One commit that cannot be fetched fails the whole fetch: then fetch each alone.
+    await fetch(wanted.map(([, refspec]) => refspec)).catch(async () => {
+      for (const [ref, refspec] of wanted) await fetch([refspec]).catch(() => missing.add(ref));
+    });
+    return {
+      head: missing.has("HEAD") ? undefined : (await git(dir, ["rev-parse", "refs/heads/head"])).trim(),
+      has: (sha) => !missing.has(sha),
+      /** A fetched commit's files: path → blob id. */
+      async files(sha) {
+        const files = new Map();
+        for (const line of (await git(dir, ["ls-tree", "-rz", "--full-tree", sha])).split("\0")) {
+          const [, type, oid, path] = /^\d+ (\w+) ([0-9a-f]+)\t(.*)$/s.exec(line) ?? [];
+          if (type === "blob") files.set(path, oid);
+        }
+        return files;
+      },
+      /** Fetch these blobs in one request, ahead of reading them. */
+      async load(oids) {
+        if (oids.length)
+          await git(dir, ["-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "--stdin", "origin"], `${[...new Set(oids)].join("\n")}\n`);
+      },
+      read: (oid) => git(dir, ["cat-file", "blob", oid]),
+    };
+  };
+}
+
+const brief = (error) => error.message.split("\n")[0].slice(0, 120);
+
+/** Uses at the default branch's head and at each of `commits`, reading each lockfile once. */
+async function repositoryUses(open, repository, commits, watched) {
+  const repo = await open(repository, commits);
+  if (!repo.head) return { error: "repository not readable" };
+  const shas = [...new Set([repo.head, ...commits])];
+  const trees = new Map();
+  for (const sha of shas.filter(repo.has)) trees.set(sha, await repo.files(sha));
+  await repo.load([...trees.values()].flatMap((files) =>
+    [...files].filter(([path]) => LOCKFILE.test(path) && !path.split("/").includes("node_modules")).map(([, oid]) => oid)));
+  const uses = new Map();
+  for (const sha of shas) {
+    const files = trees.get(sha);
+    uses.set(sha, !files ? { error: "commit not found" }
+      : await commitUses([...files.keys()], (path) => repo.read(files.get(path)), watched).catch((error) => ({ error: brief(error) })));
+  }
+  return { head: repo.head, uses };
+}
+
+/** Fill each service's production, staging and main columns with that commit's uses. `open` is gitRepositories(...). */
+export async function readConsumers(open, services, watched) {
+  const commits = new Map();
+  for (const service of services) {
+    const shas = commits.get(service.repository) ?? new Set();
+    if (!service.mainOnly) for (const sha of [service.production, service.staging]) if (sha) shas.add(sha);
+    commits.set(service.repository, shas);
+  }
+  const found = new Map();
+  await pool([...commits], 8, async ([repository, shas]) =>
+    found.set(repository, await repositoryUses(open, repository, [...shas], watched).catch((error) => ({ error: brief(error) }))));
+  for (const service of services) {
+    const read = found.get(service.repository);
+    for (const [column, sha] of [["production", service.production], ["staging", service.staging], ["main", read.head]]) {
       if (service.mainOnly && column !== "main") service[column] = { untracked: true };
-      else if (main.error) service[column] = column === "main" || sha ? { error: main.error } : undefined;
-      else service[column] = sha ? await usesOf(service.repository, sha) : undefined;
+      else if (read.error) service[column] = column === "main" || sha ? { error: read.error } : undefined;
+      else service[column] = sha ? read.uses.get(sha) : undefined;
     }
-  });
+  }
   return services;
 }
 
@@ -311,9 +409,14 @@ async function main() {
   let body = "";
   if (packages.length) {
     console.log(`Changed packages: ${packages.map((entry) => entry.name).join(", ")}`);
-    const api = github(token);
-    const services = (await deployedServices(api)).filter((service) => service.repository !== repository);
-    body = renderComment(packages, await readConsumers(api, services, watcher(packages)), head);
+    const root = await mkdtemp(join(tmpdir(), "package-consumers-"));
+    try {
+      const open = gitRepositories(root, token);
+      const services = deployedServices(await gitDeployments(open)).filter((service) => service.repository !== repository);
+      body = renderComment(packages, await readConsumers(open, services, watcher(packages)), head);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   }
   await writeFile(output, body);
   console.log(body || "Nothing to comment: no published package changes, or no deployed service uses them");

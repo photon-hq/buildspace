@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 // JSON is YAML: the fixtures need no YAML writer.
 const stringify = (value) => JSON.stringify(value);
@@ -11,7 +12,8 @@ import {
   changedPackages,
   commitUses,
   deployedServices,
-  github,
+  gitDeployments,
+  gitRepositories,
   packagesBetween,
   readConsumers,
   renderComment,
@@ -202,73 +204,103 @@ test("renders one table per package; buf SDK versions show the module commit and
   ].join("\n"));
 });
 
-test("reads deployment refs, main heads and each commit's lockfiles once", async () => {
-  const sha = (n) => String(n).repeat(40);
-  const files = {
-    "repos/photon-hq/application-manifest/contents/clusters/photon-production-usw2?ref=main": [{ type: "dir", name: "aerial" }, { type: "dir", name: "hidden" }, { type: "dir", name: "manifest" }, { type: "file", name: "README.md" }],
-    "repos/photon-hq/application-manifest/contents/clusters/photon-staging-usw2?ref=main": [{ type: "dir", name: "aerial" }, { type: "dir", name: "voice" }],
-    "repos/photon-hq/application-manifest/contents/clusters/photon-production-usw2/aerial/deployment-ref.yaml?ref=main": stringify({ deployment: { repoURL: "https://github.com/photon-hq/aerial", ref: sha(1) } }),
-    "repos/photon-hq/application-manifest/contents/clusters/photon-staging-usw2/aerial/deployment-ref.yaml?ref=main": stringify({ deployment: { repoURL: "https://github.com/photon-hq/aerial", ref: sha(2) } }),
-    "repos/photon-hq/application-manifest/contents/clusters/photon-staging-usw2/voice/deployment-ref.yaml?ref=main": stringify({ deployment: { repoURL: "https://github.com/photon-hq/voice", ref: sha(3) } }),
-    "repos/photon-hq/aerial/commits/HEAD": sha(2),
-    "repos/photon-hq/voice/commits/HEAD": sha(4),
-    "repos/photon-hq/application-manifest/contents/clusters/photon-production-usw2/hidden/deployment-ref.yaml?ref=main": stringify({ deployment: { repoURL: "https://github.com/photon-hq/hidden", ref: sha(5) } }),
-    "repos/photon-hq/application-manifest/contents/clusters/photon-production-usw2/manifest/deployment-ref.yaml?ref=main": stringify({ deployment: { repoURL: "https://github.com/photon-hq/manifest", ref: sha(6) } }),
-    "repos/photon-hq/manifest/commits/HEAD": sha(6),
-    ...Object.fromEntries([[1, "pnpm-lock.yaml"], [2, "pnpm-lock.yaml"], [3, "pnpm-lock.yaml"], [4, "server/pnpm-lock.yaml"], [6, "package-lock.json"]].map(([n, path]) =>
-      [`repos/photon-hq/${n === 6 ? "manifest" : n >= 3 ? "voice" : "aerial"}/git/trees/${sha(n)}?recursive=1`,
-        { truncated: false, tree: [{ type: "blob", path }, { type: "blob", path: "package.json" }, { type: "blob", path: "node_modules/x/pnpm-lock.yaml" }, { type: "tree", path: "src" }] }])),
-    "repos/photon-hq/dashboard-v2/commits/HEAD": sha(7),
-    [`repos/photon-hq/dashboard-v2/git/trees/${sha(7)}?recursive=1`]: { truncated: false, tree: [{ type: "blob", path: "pnpm-lock.yaml" }] },
-    [`repos/photon-hq/dashboard-v2/contents/pnpm-lock.yaml?ref=${sha(7)}`]: pnpmLock("7.1.0"),
-    [`repos/photon-hq/aerial/contents/pnpm-lock.yaml?ref=${sha(1)}`]: pnpmLock("7.0.1"),
-    [`repos/photon-hq/aerial/contents/pnpm-lock.yaml?ref=${sha(2)}`]: pnpmLock("7.1.0"),
-    [`repos/photon-hq/voice/contents/server/pnpm-lock.yaml?ref=${sha(4)}`]: pnpmLock("7.1.0"),
-  };
-  const requests = [];
-  const fetchImpl = async (url, { headers }) => {
-    const path = url.replace("https://api.github.com/", "");
-    requests.push(path);
-    assert.equal(headers.authorization, "Bearer token");
-    if (path.includes("/contents/") && path.endsWith(`?ref=${sha(3)}`)) return new Response("no", { status: 403 });
-    const body = files[path];
-    if (body === undefined) return new Response("", { status: 404 });
-    return new Response(typeof body === "string" ? body : JSON.stringify(body));
-  };
-  const api = github("token", fetchImpl);
-  const services = await deployedServices(api);
-  const mainOnly = (name) => ({ service: name, repository: `photon-hq/${name}`, mainOnly: true });
-  assert.deepEqual(services, [
-    { service: "aerial", repository: "photon-hq/aerial", production: sha(1), staging: sha(2) },
-    mainOnly("dashboard-v2"),
-    { service: "hidden", repository: "photon-hq/hidden", production: sha(5) },
-    mainOnly("landing-v1"),
-    { service: "manifest", repository: "photon-hq/manifest", production: sha(6) },
-    mainOnly("mcp-internal"),
-    { service: "voice", repository: "photon-hq/voice", staging: sha(3) },
-  ]);
-  const watched = (name) => name === contract;
-  const read = Object.fromEntries((await readConsumers(api, services, watched)).map((service) => [service.service, service]));
-  assert.deepEqual(plain(read.aerial.production.uses), { [contract]: { "7.0.1": [""] } });
-  assert.deepEqual(plain(read.aerial.main.uses), { [contract]: { "7.1.0": [""] } });
-  // A repository the token cannot see is a failed read, not a service that uses nothing.
-  assert.deepEqual([read.hidden.production, read.hidden.staging, read.hidden.main], [{ error: "repository not readable" }, undefined, { error: "repository not readable" }]);
-  // An npm project without a lockfile anywhere: not checked, not "uses nothing".
-  assert.deepEqual([read.manifest.production, read.manifest.main], [{ missing: true }, { missing: true }]);
-  assert.equal(read.voice.production, undefined);
-  assert.equal(read.voice.staging.error, "HTTP 403");
-  // Lockfiles below the root are read too.
-  assert.deepEqual(plain(read.voice.main.uses), { [contract]: { "7.1.0": [""] } });
-  // Services deployed outside application-manifest: only main is read.
-  assert.deepEqual([read["dashboard-v2"].production, read["dashboard-v2"].staging], [{ untracked: true }, { untracked: true }]);
-  assert.deepEqual(plain(read["dashboard-v2"].main.uses), { [contract]: { "7.1.0": [""] } });
-  // aerial's staging and main are the same commit: its lockfiles are read once.
-  assert.equal(requests.filter((path) => path === `repos/photon-hq/aerial/contents/pnpm-lock.yaml?ref=${sha(2)}`).length, 1);
+const run = promisify(execFile);
+
+/** A repository at <root>/remote/<name> whose commits hold `snapshots` (path → text); returns their ids. */
+async function remote(root, name, snapshots) {
+  const dir = join(root, "remote", name);
+  await mkdir(dir, { recursive: true });
+  const git = async (...args) => (await run("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args])).stdout.trim();
+  await git("init", "-q", "-b", "main");
+  // What GitHub allows: fetches without file contents, and of any commit or blob.
+  await git("config", "uploadpack.allowFilter", "true");
+  await git("config", "uploadpack.allowAnySHA1InWant", "true");
+  const commits = [];
+  for (const files of snapshots) {
+    await git("rm", "-rqf", "--ignore-unmatch", ".");
+    for (const [path, text] of Object.entries(files)) {
+      await mkdir(dirname(join(dir, path)), { recursive: true });
+      await writeFile(join(dir, path), text);
+    }
+    await git("add", "-A");
+    await git("commit", "-q", "--allow-empty", "-m", "snapshot");
+    commits.push(await git("rev-parse", "HEAD"));
+  }
+  return commits;
+}
+
+const local = (root) => gitRepositories(root, undefined, (repository) => pathToFileURL(join(root, "remote", repository.replace("photon-hq/", ""))).href);
+
+test("reads deployment refs, main heads and each commit's lockfiles once, with git", async () => {
+  const root = await mkdtemp(join(tmpdir(), "package-consumers-"));
+  try {
+    const project = (lockfile, path = "pnpm-lock.yaml") => ({ "package.json": "{}", [path]: lockfile, "node_modules/x/pnpm-lock.yaml": "not read", "src/index.ts": "" });
+    const aerial = await remote(root, "aerial", [project(pnpmLock("7.0.1")), project(pnpmLock("7.1.0"))]);
+    await remote(root, "voice", [project(pnpmLock("7.1.0"), "server/pnpm-lock.yaml")]);
+    const [manifest] = await remote(root, "manifest", [{ "package.json": "{}", "package-lock.json": "{}" }]);
+    await remote(root, "dashboard-v2", [project(pnpmLock("7.1.0"))]);
+    const gone = "f".repeat(40);
+    const ref = (repository, sha) => stringify({ deployment: { repoURL: `https://github.com/photon-hq/${repository}`, ref: sha } });
+    await remote(root, "application-manifest", [{
+      "README.md": "",
+      "clusters/photon-production-usw2/aerial/deployment-ref.yaml": ref("aerial", aerial[0]),
+      "clusters/photon-production-usw2/hidden/deployment-ref.yaml": ref("hidden", gone),
+      "clusters/photon-production-usw2/manifest/deployment-ref.yaml": ref("manifest", manifest),
+      "clusters/photon-production-usw2/placeholder/values.yaml": "",
+      "clusters/photon-staging-usw2/aerial/deployment-ref.yaml": ref("aerial", aerial[1]),
+      "clusters/photon-staging-usw2/voice/deployment-ref.yaml": ref("voice", gone),
+    }]);
+    const open = local(root);
+    const reads = [];
+    const counted = async (...args) => {
+      const repository = await open(...args);
+      return { ...repository, read: (oid) => (reads.push(oid), repository.read(oid)) };
+    };
+    const services = deployedServices(await gitDeployments(counted));
+    const mainOnly = (name) => ({ service: name, repository: `photon-hq/${name}`, mainOnly: true });
+    assert.deepEqual(services, [
+      { service: "aerial", repository: "photon-hq/aerial", production: aerial[0], staging: aerial[1] },
+      mainOnly("dashboard-v2"),
+      { service: "hidden", repository: "photon-hq/hidden", production: gone },
+      mainOnly("landing-v1"),
+      { service: "manifest", repository: "photon-hq/manifest", production: manifest },
+      mainOnly("mcp-internal"),
+      { service: "voice", repository: "photon-hq/voice", staging: gone },
+    ]);
+    const watched = (name) => name === contract;
+    reads.length = 0;
+    const read = Object.fromEntries((await readConsumers(counted, services, watched)).map((service) => [service.service, service]));
+    assert.deepEqual(plain(read.aerial.production.uses), { [contract]: { "7.0.1": [""] } });
+    assert.deepEqual(plain(read.aerial.main.uses), { [contract]: { "7.1.0": [""] } });
+    // A repository that cannot be read is a failed read, not a service that uses nothing.
+    assert.deepEqual([read.hidden.production, read.hidden.staging, read.hidden.main], [{ error: "repository not readable" }, undefined, { error: "repository not readable" }]);
+    // An npm project without a lockfile anywhere: not checked, not "uses nothing".
+    assert.deepEqual([read.manifest.production, read.manifest.main], [{ missing: true }, { missing: true }]);
+    // A deployed commit that cannot be fetched fails alone; main is still read.
+    assert.equal(read.voice.production, undefined);
+    assert.deepEqual(read.voice.staging, { error: "commit not found" });
+    // Lockfiles below the root are read too.
+    assert.deepEqual(plain(read.voice.main.uses), { [contract]: { "7.1.0": [""] } });
+    // Services deployed outside application-manifest: only main is read.
+    assert.deepEqual([read["dashboard-v2"].production, read["dashboard-v2"].staging], [{ untracked: true }, { untracked: true }]);
+    assert.deepEqual(plain(read["dashboard-v2"].main.uses), { [contract]: { "7.1.0": [""] } });
+    // aerial's staging and main are one commit: two aerial lockfiles, one each for voice and dashboard-v2.
+    assert.equal(reads.length, 4);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
-test("an unreadable application-manifest listing fails instead of listing no services", async () => {
-  await assert.rejects(deployedServices(async () => undefined), /Cannot read photon-hq\/application-manifest/);
-  assert.deepEqual((await deployedServices(async () => [])).map((service) => service.service), ["dashboard-v2", "landing-v1", "mcp-internal"]);
+test("an unreadable application-manifest, or one without an environment, fails instead of listing no services", async () => {
+  const root = await mkdtemp(join(tmpdir(), "package-consumers-"));
+  try {
+    await assert.rejects(gitDeployments(local(root)), /^Error: Cannot read photon-hq\/application-manifest$/);
+    await remote(root, "application-manifest", [{ "clusters/photon-production-usw2/aerial/values.yaml": "" }]);
+    await assert.rejects(gitDeployments(local(root)), /Cannot read photon-hq\/application-manifest\/clusters\/photon-staging-usw2/);
+    assert.deepEqual(deployedServices({ production: {}, staging: {} }).map((service) => service.service), ["dashboard-v2", "landing-v1", "mcp-internal"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("a commit with an npm or Cargo project but no lockfile is not checked; one with neither uses nothing", async () => {
