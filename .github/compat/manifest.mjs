@@ -8,7 +8,7 @@ import { cpus, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { parseAllDocuments } from "../blocks/check-production-dependencies/lockfiles.mjs";
-import { parseDeploymentRef } from "../package-consumers/consumers.mjs";
+import { deploymentsFrom, gitEnv } from "../package-consumers/consumers.mjs";
 import { MANIFEST, ROOTS } from "./running.mjs";
 
 const exec = promisify(execFile);
@@ -160,14 +160,7 @@ export function workloads(objects) {
 
 /** Git with a GitHub token from the environment, never on the command line. */
 function authedGit(token) {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
-  if (token) {
-    Object.assign(env, {
-      GIT_CONFIG_COUNT: "1",
-      GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
-      GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`,
-    });
-  }
+  const env = gitEnv(token);
   return async (cwd, ...args) => (await exec("git", args, { cwd, env, maxBuffer: 64 * 1024 * 1024 })).stdout;
 }
 
@@ -190,23 +183,15 @@ export async function checkoutManifest(ctx, ref, { token = process.env.GH_TOKEN 
 }
 
 /**
- * What a checkout of application-manifest declares in each environment:
- * { production: { <service>: { repository, ref, digests } }, staging: { ... } }.
- * consumers.mjs readDeployments answers the same with a GitHub request per
- * service; a fetch spends none of the token's hourly requests.
+ * deploymentsFrom a checkout of application-manifest. A fetch spends none of
+ * the token's hourly requests; an environment that is not there is ENOENT.
  */
 export async function deploymentsIn(dir) {
-  const deployments = {};
-  for (const [environment, root] of Object.entries(ROOTS)) {
-    const names = (await readdir(join(dir, root), { withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
-    deployments[environment] = {};
-    for (const name of names.sort((a, b) => a.localeCompare(b))) {
-      const text = await readFile(join(dir, root, name, "deployment-ref.yaml"), "utf8").catch((error) => { if (error.code === "ENOENT") return undefined; throw error; });
-      const deployment = parseDeploymentRef(text);
-      if (deployment) deployments[environment][name] = deployment;
-    }
-  }
-  return deployments;
+  const paths = [];
+  for (const root of Object.values(ROOTS))
+    for (const entry of await readdir(join(dir, root), { recursive: true, withFileTypes: true }))
+      if (entry.isFile()) paths.push(join(entry.parentPath, entry.name).slice(dir.length + 1));
+  return deploymentsFrom(paths, (files) => Promise.all(files.map((path) => readFile(join(dir, path), "utf8"))));
 }
 
 export { authedGit };

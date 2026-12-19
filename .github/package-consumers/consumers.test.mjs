@@ -273,13 +273,15 @@ test("reads deployment refs, main heads and each commit's lockfiles once, with g
     const read = Object.fromEntries((await readConsumers(counted, services, watched)).map((service) => [service.service, service]));
     assert.deepEqual(plain(read.aerial.production.uses), { [contract]: { "7.0.1": [""] } });
     assert.deepEqual(plain(read.aerial.main.uses), { [contract]: { "7.1.0": [""] } });
-    // A repository that cannot be read is a failed read, not a service that uses nothing.
-    assert.deepEqual([read.hidden.production, read.hidden.staging, read.hidden.main], [{ error: "repository not readable" }, undefined, { error: "repository not readable" }]);
+    // A repository that cannot be read is a failed read, not a service that uses nothing, and says why.
+    assert.equal(read.hidden.staging, undefined);
+    assert.deepEqual(read.hidden.production, read.hidden.main);
+    assert.match(read.hidden.main.error, /^fatal: .*hidden/);
     // An npm project without a lockfile anywhere: not checked, not "uses nothing".
     assert.deepEqual([read.manifest.production, read.manifest.main], [{ missing: true }, { missing: true }]);
     // A deployed commit that cannot be fetched fails alone; main is still read.
     assert.equal(read.voice.production, undefined);
-    assert.deepEqual(read.voice.staging, { error: "commit not found" });
+    assert.match(read.voice.staging.error, /^fatal: .*f{40}/);
     // Lockfiles below the root are read too.
     assert.deepEqual(plain(read.voice.main.uses), { [contract]: { "7.1.0": [""] } });
     // Services deployed outside application-manifest: only main is read.
@@ -295,7 +297,7 @@ test("reads deployment refs, main heads and each commit's lockfiles once, with g
 test("an unreadable application-manifest, or one without an environment, fails instead of listing no services", async () => {
   const root = await mkdtemp(join(tmpdir(), "package-consumers-"));
   try {
-    await assert.rejects(gitDeployments(local(root)), /^Error: Cannot read photon-hq\/application-manifest$/);
+    await assert.rejects(gitDeployments(local(root)), /^Error: Cannot read photon-hq\/application-manifest: fatal: /);
     await remote(root, "application-manifest", [{ "clusters/photon-production-usw2/aerial/values.yaml": "" }]);
     await assert.rejects(gitDeployments(local(root)), /Cannot read photon-hq\/application-manifest\/clusters\/photon-staging-usw2/);
     assert.deepEqual(deployedServices({ production: {}, staging: {} }).map((service) => service.service), ["dashboard-v2", "landing-v1", "mcp-internal"]);

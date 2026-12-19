@@ -13,7 +13,7 @@ import runningCommit from "./checks/running-commit.mjs";
 import {
   annotations, checkContext, collect, groupFindings, isBlocking, MARKER, plan, publishComment, renderComment, runCheck, startsComment, summaryText,
 } from "./compat.mjs";
-import { readDeployments } from "../package-consumers/consumers.mjs";
+import { deploymentsFrom } from "../package-consumers/consumers.mjs";
 import { exempts, parseConfig } from "./config.mjs";
 import { deploymentsIn } from "./manifest.mjs";
 import { ARGO, confirmed, deployedDigestsMatch, HISTORY, runningCommits } from "./running.mjs";
@@ -77,7 +77,13 @@ async function fixture(t) {
 }
 
 // What a table declares as deployed; the plan itself reads a checkout of application-manifest.
-const declared = (table) => () => readDeployments(fakeApi(table));
+const declared = (table) => () => {
+  const prefix = `${MANIFEST}/contents/`;
+  const files = new Map(Object.entries(table)
+    .filter(([key]) => key.startsWith(prefix) && key.endsWith("/deployment-ref.yaml?ref=main"))
+    .map(([key, text]) => [key.slice(prefix.length, -"?ref=main".length), text]));
+  return deploymentsFrom([...files.keys()], async (paths) => paths.map((path) => files.get(path)));
+};
 
 // The framework's tests run the sample check alone; each check tests itself.
 const planFor = (f, overrides = {}) => plan({
@@ -245,7 +251,7 @@ test("the plan finds the repository's apps and the checks that apply", async (t)
   }
 });
 
-test("what is deployed is read from a checkout of application-manifest, the same answer as a request per service", async (t) => {
+test("what is deployed is read from a checkout of application-manifest", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "manifest-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const sha = (n) => String(n).repeat(40);
@@ -258,18 +264,14 @@ test("what is deployed is read from a checkout of application-manifest, the same
     "clusters/photon-staging-usw2/shared/kustomization.yaml": "resources: []\n",
     "clusters/photon-staging-usw2/README.md": "x\n",
   };
-  const table = {};
   for (const [path, text] of Object.entries(files)) {
     await mkdir(join(dir, path, ".."), { recursive: true });
     await writeFile(join(dir, path), text);
-    const [root, name] = [path.split("/").slice(0, 2).join("/"), path.split("/")[2]];
-    (table[`${MANIFEST}/contents/${root}?ref=main`] ??= []).push({ type: path.split("/").length > 3 ? "dir" : "file", name });
-    if (path.endsWith("deployment-ref.yaml")) table[`${MANIFEST}/contents/${path}?ref=main`] = text;
   }
   const found = await deploymentsIn(dir);
-  assert.deepEqual(found, await readDeployments(fakeApi(table)));
+  const deployed = (repository, n) => ({ repository, ref: sha(n), digests: [digest(n)] });
+  assert.deepEqual(found, { production: { svc: deployed(REPO, 1) }, staging: { other: deployed("photon-hq/other", 3), svc: deployed(REPO, 2) } });
   assert.deepEqual([Object.keys(found.production), Object.keys(found.staging)], [["svc"], ["other", "svc"]]);
-  assert.deepEqual(found.staging.svc, { repository: REPO, ref: sha(2), digests: [digest(2)] });
   // An environment that is not there is an error, never "nothing is deployed".
   await rm(join(dir, "clusters/photon-production-usw2"), { recursive: true });
   await assert.rejects(deploymentsIn(dir), /ENOENT/);

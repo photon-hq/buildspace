@@ -222,54 +222,43 @@ export function parseDeploymentRef(text) {
 }
 
 /**
- * What application-manifest's main declares in each environment:
+ * What application-manifest declares in each environment, from the paths of
+ * its files and `read`, which gives the texts of a list of them:
  * { production: { <service>: { repository, ref, digests } }, staging: { ... } }.
+ * The caller makes sure each environment's directory is there: one that is not
+ * must be an error, never "nothing is deployed".
  */
-export async function readDeployments(api) {
-  const deployments = {};
-  for (const [environment, root] of ENVIRONMENTS) {
-    const listing = await api(`repos/${MANIFEST}/contents/${root}?ref=main`);
-    // Not "no services": the previous comment must stay as it was.
-    if (!listing) throw new Error(`Cannot read ${MANIFEST}/${root}`);
-    const names = listing.filter((entry) => entry.type === "dir").map((entry) => entry.name);
-    const found = {};
-    await pool(names, 8, async (name) => {
-      const deployment = parseDeploymentRef(await api(`repos/${MANIFEST}/contents/${root}/${name}/deployment-ref.yaml?ref=main`, "application/vnd.github.raw+json"));
-      if (deployment) found[name] = deployment;
-    });
-    deployments[environment] = Object.fromEntries(Object.entries(found).sort(([a], [b]) => a.localeCompare(b)));
-  }
+export async function deploymentsFrom(paths, read) {
+  const refs = ENVIRONMENTS.flatMap(([environment, root]) => paths.flatMap((path) => {
+    const service = path.startsWith(`${root}/`) && /^([^/]+)\/deployment-ref\.yaml$/.exec(path.slice(root.length + 1))?.[1];
+    return service ? [{ environment, service, path }] : [];
+  })).sort((a, b) => a.service.localeCompare(b.service));
+  const texts = await read(refs.map((ref) => ref.path));
+  const deployments = Object.fromEntries(ENVIRONMENTS.map(([environment]) => [environment, {}]));
+  refs.forEach((ref, index) => {
+    const deployment = parseDeploymentRef(texts[index]);
+    if (deployment) deployments[ref.environment][ref.service] = deployment;
+  });
   return deployments;
 }
 
-/**
- * readDeployments' answer, read with git: what application-manifest's default
- * branch, main, declares in each environment. `open` is gitRepositories(...).
- */
+/** deploymentsFrom application-manifest's default branch, main. `open` is gitRepositories(...). */
 export async function gitDeployments(open) {
   const manifest = await open(MANIFEST);
   // Not "no services": the previous comment must stay as it was.
-  if (!manifest.head) throw new Error(`Cannot read ${MANIFEST}`);
+  if (!manifest.head) throw new Error(`Cannot read ${MANIFEST}: ${brief(manifest.failed.get("HEAD"))}`);
   const files = await manifest.files(manifest.head);
-  const refs = [];
-  for (const [environment, root] of ENVIRONMENTS) {
-    const paths = [...files.keys()].filter((path) => path.startsWith(`${root}/`));
-    if (!paths.length) throw new Error(`Cannot read ${MANIFEST}/${root}`);
-    for (const path of paths) {
-      const name = /^([^/]+)\/deployment-ref\.yaml$/.exec(path.slice(root.length + 1))?.[1];
-      if (name) refs.push({ environment, name, oid: files.get(path) });
-    }
-  }
-  await manifest.load(refs.map((ref) => ref.oid));
-  const deployments = Object.fromEntries(ENVIRONMENTS.map(([environment]) => [environment, {}]));
-  for (const ref of refs.sort((a, b) => a.name.localeCompare(b.name))) {
-    const deployment = parseDeploymentRef(await manifest.read(ref.oid));
-    if (deployment) deployments[ref.environment][ref.name] = deployment;
-  }
-  return deployments;
+  // Git keeps no empty directory: an environment without files is not there.
+  for (const [, root] of ENVIRONMENTS)
+    if (![...files.keys()].some((path) => path.startsWith(`${root}/`))) throw new Error(`Cannot read ${MANIFEST}/${root}`);
+  return deploymentsFrom([...files.keys()], async (paths) => {
+    const oids = paths.map((path) => files.get(path));
+    await manifest.load(oids);
+    return pool(oids, 8, manifest.read);
+  });
 }
 
-/** Deployed services with their repository and the commits running in each environment, given readDeployments' answer. */
+/** Deployed services with their repository and the commits running in each environment, given deploymentsFrom's answer. */
 export function deployedServices(deployments) {
   const services = new Map();
   for (const [environment, found] of Object.entries(deployments)) {
@@ -285,26 +274,46 @@ export function deployedServices(deployments) {
 }
 
 /**
+ * The environment that hands git a GitHub token. Not the command line: a failed
+ * command's message shows its arguments.
+ */
+export function gitEnv(token) {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  if (!token) return env;
+  const n = Number(process.env.GIT_CONFIG_COUNT ?? 0);
+  return {
+    ...env,
+    GIT_CONFIG_COUNT: String(n + 1),
+    [`GIT_CONFIG_KEY_${n}`]: "http.https://github.com/.extraheader",
+    [`GIT_CONFIG_VALUE_${n}`]: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`,
+  };
+}
+
+/**
  * Reads photon-hq repositories with git, which spends none of the GitHub App's
  * hourly REST API requests that its other workflows share. Each repository is a
  * bare partial clone in `root` that fetches only the commits asked for, without
  * file contents, and then only the files read. `remote` maps a repository to
- * its URL. Opening a repository gives { head, has, files, load, read }: head is
- * its default branch's commit, undefined when the repository cannot be read.
+ * its URL. Opening a repository gives { head, failed, files, load, read }: head
+ * is its default branch's commit, undefined when that could not be fetched, and
+ * failed maps each ref that could not be fetched ("HEAD" or a commit) to why.
  */
 export function gitRepositories(root, token, remote = (repository) => `https://github.com/${repository}.git`) {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
-  if (token) {
-    // In the environment, not the command line: a failed command's message shows its arguments.
-    const n = Number(process.env.GIT_CONFIG_COUNT ?? 0);
-    env.GIT_CONFIG_COUNT = String(n + 1);
-    env[`GIT_CONFIG_KEY_${n}`] = "http.https://github.com/.extraheader";
-    env[`GIT_CONFIG_VALUE_${n}`] = `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
-  }
+  const env = gitEnv(token);
   const git = async (dir, args, input) => {
     const run = exec("git", ["-C", dir, ...args], { env, maxBuffer: 256 * 1024 * 1024, timeout: 120_000 });
-    if (input !== undefined) run.child.stdin.end(input);
-    return (await run).stdout;
+    if (input !== undefined) {
+      // A command that fails before reading its input closes the pipe; its own error says why.
+      run.child.stdin.on("error", () => {});
+      run.child.stdin.end(input);
+    }
+    try {
+      return (await run).stdout;
+    } catch (error) {
+      // The message starts "Command failed: git -C <temporary directory>"; git's fatal: line says why.
+      const lines = error.stderr?.trim().split("\n") ?? [];
+      throw new Error(error.killed ? "git timed out after 2 minutes" : lines.find((line) => /^(fatal|error): /.test(line)) ?? lines.at(-1) ?? error.message.split("\n")[0]);
+    }
   };
   return async (repository, commits = []) => {
     const dir = await mkdtemp(join(root, `${repository.replace("/", "_")}-`));
@@ -318,14 +327,14 @@ export function gitRepositories(root, token, remote = (repository) => `https://g
     ]) await git(dir, ["config", key, value]);
     const fetch = (refspecs) => git(dir, ["fetch", "-q", "--depth=1", "--no-tags", "--filter=blob:none", "origin", ...refspecs]);
     const wanted = [["HEAD", "+HEAD:refs/heads/head"], ...commits.map((sha) => [sha, sha])];
-    const missing = new Set();
+    const failed = new Map();
     // One commit that cannot be fetched fails the whole fetch: then fetch each alone.
     await fetch(wanted.map(([, refspec]) => refspec)).catch(async () => {
-      for (const [ref, refspec] of wanted) await fetch([refspec]).catch(() => missing.add(ref));
+      for (const [ref, refspec] of wanted) await fetch([refspec]).catch((error) => failed.set(ref, error));
     });
     return {
-      head: missing.has("HEAD") ? undefined : (await git(dir, ["rev-parse", "refs/heads/head"])).trim(),
-      has: (sha) => !missing.has(sha),
+      head: failed.has("HEAD") ? undefined : (await git(dir, ["rev-parse", "refs/heads/head"])).trim(),
+      failed,
       /** A fetched commit's files: path → blob id. */
       async files(sha) {
         const files = new Map();
@@ -350,16 +359,16 @@ const brief = (error) => error.message.split("\n")[0].slice(0, 120);
 /** Uses at the default branch's head and at each of `commits`, reading each lockfile once. */
 async function repositoryUses(open, repository, commits, watched) {
   const repo = await open(repository, commits);
-  if (!repo.head) return { error: "repository not readable" };
+  if (!repo.head) return { error: brief(repo.failed.get("HEAD")) };
   const shas = [...new Set([repo.head, ...commits])];
   const trees = new Map();
-  for (const sha of shas.filter(repo.has)) trees.set(sha, await repo.files(sha));
+  for (const sha of shas.filter((sha) => !repo.failed.has(sha))) trees.set(sha, await repo.files(sha));
   await repo.load([...trees.values()].flatMap((files) =>
     [...files].filter(([path]) => LOCKFILE.test(path) && !path.split("/").includes("node_modules")).map(([, oid]) => oid)));
   const uses = new Map();
   for (const sha of shas) {
     const files = trees.get(sha);
-    uses.set(sha, !files ? { error: "commit not found" }
+    uses.set(sha, !files ? { error: brief(repo.failed.get(sha)) }
       : await commitUses([...files.keys()], (path) => repo.read(files.get(path)), watched).catch((error) => ({ error: brief(error) })));
   }
   return { head: repo.head, uses };
