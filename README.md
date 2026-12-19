@@ -888,6 +888,10 @@ jobs:
   through. A commit with an npm or Cargo project but neither lockfile is listed
   as not checked; one with no such project (lago) cannot use the packages. The
   caller's own services are left out.
+- Everything is read with git: each repository is fetched shallow and without
+  file contents, and then only the files read, deployment refs and lockfiles.
+  A run spends none of the App's hourly REST API requests, which its other
+  workflows share.
 - dashboard-v2, landing-v1 and mcp-internal are not deployed from
   application-manifest, so only their main is checked and the comment says so.
 - A buf SDK version shows its module commit and that commit's date. The comment
