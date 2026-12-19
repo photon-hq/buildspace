@@ -202,15 +202,13 @@ export function stagedBuild({ repository, names, sourceSha, run = exec }) {
     return known.get(commit);
   };
   const builds = [];
-  for (let page = 1; ; page++) {
-    const refs = api(`repos/${repository}/git/matching-refs/tags/${names.tagPrefix}?per_page=100&page=${page}`);
-    for (const { ref, object } of refs) {
-      const tag = ref.slice("refs/tags/".length);
-      const coordinates = /-staging\.(\d+)\.(\d+)$/.exec(tag);
-      if (coordinates && semver.valid(tag.slice(names.tagPrefix.length)))
-        builds.push({ tag, object, runId: Number(coordinates[1]), attempt: Number(coordinates[2]) });
-    }
-    if (refs.length < 100) break;
+  // matching-refs ignores per_page and page and returns every match at once,
+  // so paging by a full page of 100 never ends once a package has 100 tags.
+  for (const { ref, object } of api(`repos/${repository}/git/matching-refs/tags/${names.tagPrefix}`)) {
+    const tag = ref.slice("refs/tags/".length);
+    const coordinates = /-staging\.(\d+)\.(\d+)$/.exec(tag);
+    if (coordinates && semver.valid(tag.slice(names.tagPrefix.length)))
+      builds.push({ tag, object, runId: Number(coordinates[1]), attempt: Number(coordinates[2]) });
   }
   builds.sort((left, right) => right.runId - left.runId || right.attempt - left.attempt);
   const build = builds.find(({ tag, object }) =>
