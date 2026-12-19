@@ -395,15 +395,15 @@ const GUIDANCE = {
   }),
   "revisions-unreadable": (finding) => ({
     problem: `The Restate revisions ${finding.environment} keeps could not be read: ${finding.reason}`,
-    action: "Re-run; if it persists, check that the Compat App can read application-manifest and that the app builds with kustomize",
+    action: "Re-run",
   }),
   "revision-unknown": (finding) => ({
     problem: `${finding.environment} keeps Restate revision \`${finding.revision}\` of ${finding.app}, whose image \`${finding.image}\` names no commit`,
     action: "Check by hand that its schema does not have what this migration removes, or remove the revision once Restate no longer needs it",
   }),
   "snapshot-unreadable": (finding) => ({
-    problem: `The drizzle-kit journal or snapshot of \`${finding.folder}\` could not be read at \`${short(finding.sha)}\`${finding.environment ? `, which ${finding.environment} runs` : ""}, so what its schema has is unknown`,
-    action: "Check that meta/_journal.json parses and meta/ holds the version 7 snapshots drizzle-kit writes (drizzle-kit generate --custom writes one for a hand-written migration)",
+    problem: `The drizzle-kit journal or snapshot of \`${finding.folder}\` could not be read at \`${short(finding.sha)}\`${finding.environment ? `, which ${finding.environment} runs` : ""}`,
+    action: "Check that meta/_journal.json parses and meta/ holds drizzle-kit's version 7 snapshots",
   }),
   "commit-unavailable": (finding) => ({
     problem: `${finding.environment} runs ${finding.app}${finding.revision ? ` (Restate revision \`${finding.revision}\`)` : ""} at \`${short(finding.sha)}\`, which this repository does not have`,
@@ -411,7 +411,7 @@ const GUIDANCE = {
   }),
   "history-unavailable": (finding) => ({
     problem: `${finding.environment} may still run ${finding.app} at a commit before \`${short(finding.sha)}\` that could not be read`,
-    action: "Re-run; if it persists, check that the Compat App can read application-manifest",
+    action: "Re-run",
   }),
 };
 

@@ -253,7 +253,7 @@ const request = (finding) => `\`${finding.method} ${finding.path}\``;
 const GUIDANCE = {
   "not-routed": (finding) => ({
     problem: `${finding.environment} Traefik sends no ${request(finding)} request to ${finding.app}`,
-    action: `Merge an application-manifest pull request first that routes it in an IngressRoute under ${ROOTS[finding.environment]}/${finding.app}/ (and its browser entrance, if the Dashboard calls it)`,
+    action: `Route it in an IngressRoute under ${ROOTS[finding.environment]}/${finding.app}/ in application-manifest first`,
   }),
   "routed-elsewhere": (finding) => ({
     problem: `${finding.environment} Traefik sends ${request(finding)} on ${finding.to?.host} to ${finding.to?.app} (IngressRoute \`${finding.to?.ingress}\`), not ${finding.app}`,
@@ -283,20 +283,20 @@ const GUIDANCE = {
     action: "Check the app's routes by hand",
   }),
   "samples-incomplete": (finding) => ({
-    problem: `Not every ID shape ${request(finding)} accepts was tried in ${finding.environment}, and the samples tried do not settle whether it reaches ${finding.app}, or through the authorizer`,
+    problem: `Cannot settle whether ${request(finding)} reaches ${finding.app} in ${finding.environment}: not every ID shape it accepts was tried`,
     action: "Check the route by hand",
   }),
   "app-unmapped": (finding) => ({
-    problem: `This repository deploys ${(finding.apps ?? []).join(", ")} in ${finding.environment}, and neither the code their images build nor \`roles\` paths in ${CONFIG_PATH} cover this Hono app, so which one serves its routes is unknown`,
+    problem: `Cannot tell which of ${(finding.apps ?? []).join(", ")} serves this Hono app in ${finding.environment}`,
     group: {
       key: `app-unmapped ${finding.environment} ${(finding.apps ?? []).join(",")}`,
-      summary: `This repository deploys ${(finding.apps ?? []).join(", ")} in ${finding.environment}, and neither the code their images build nor \`roles\` paths in ${CONFIG_PATH} cover these Hono apps, so which app serves their routes is unknown`,
+      summary: `Cannot tell which of ${(finding.apps ?? []).join(", ")} serves these Hono apps in ${finding.environment}`,
     },
-    action: `Add its directory to \`apps.<app>.roles.<role>.paths\` of the app that runs it in ${CONFIG_PATH}, and give that app's workloads the role (\`apps.<app>.workloads.<deployment>.role\`), which the call allowlist reads too`,
+    action: `Add its directory to \`apps.<app>.roles.<role>.paths\` in ${CONFIG_PATH}`,
   }),
   "app-unrouted": (finding) => ({
     problem: `This change adds ${(finding.routes ?? []).map((route) => `\`${route}\``).join(", ")} to an app no environment's Traefik routes to`,
-    action: "If the app is meant to be public, route it in application-manifest first; an internal app needs nothing, as this shows only on the pull request that adds the route",
+    action: "If the app is meant to be public, route it in application-manifest first",
   }),
   "route-unresolved": (finding) => ({
     problem: `Cannot tell which route this registers: ${finding.reason}`,
@@ -304,7 +304,7 @@ const GUIDANCE = {
   }),
   "policy-unavailable": (finding) => ({
     problem: `Cannot read the authorizer's ${POLICY_PATH} that ${finding.environment} runs: ${finding.reason}`,
-    action: "Re-run; if it persists, check that the Compat App can read application-manifest and the authorizer's repository",
+    action: "Re-run",
   }),
   "app-unrendered": (finding) => ({
     problem: `${finding.environment} ${finding.app} did not render: ${finding.reason}`,
