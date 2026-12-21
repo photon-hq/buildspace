@@ -101,9 +101,13 @@ export function judge({ events, logs = "", env = {}, ports = [], exited, elapsed
   // Names in the error itself first; the log around it only when the error names none.
   let variables = variablesOf(text, { reads, env });
   if (error && variables.guessed) variables = variablesOf(`${text}\n${tailText}`, { reads, env });
+  const message = firstLine(error?.message) || firstLine(String(logs).split("\n").filter((line) => line.trim()).at(-1));
+  // Nothing names a variable and a connection was refused on the way: a process
+  // that reports the refusal in its own words stopped for the connection.
+  if (variables.guessed && lastConnect) return needsConnection(message);
   return {
     status: "failed", exitCode: exited,
-    message: firstLine(error?.message) || firstLine(String(logs).split("\n").filter((line) => line.trim()).at(-1)),
+    message,
     stack,
     ...variables,
   };

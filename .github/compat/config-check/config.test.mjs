@@ -95,6 +95,12 @@ test("the judge reads an error the process printed itself, and guesses from unse
   const caught = judge({ events: [{ type: "connect", host: "pg", port: 5432 }], logs: `db: connect ECONNREFUSED (${REFUSED})\nexiting`, exited: 1, ports: [1], elapsed: 1 });
   assert.deepEqual([caught.status, caught.connection], ["needs-connection", { host: "pg", port: 5432 }]);
   // A configuration error printed after a caught refusal is the failure.
+  // A process that reports the refusal in its own words, naming no variable.
+  const own = judge({ events: [{ type: "env", name: "LOG_LEVEL", set: false }, { type: "connect", host: "clickhouse", port: 8443 }], logs: "ERROR service.start_failed {\n  error_code: 'store_unavailable'\n}", exited: 1, ports: [1], elapsed: 1 });
+  assert.deepEqual([own.status, own.connection], ["needs-connection", { host: "clickhouse", port: 8443 }]);
+  // The same process naming a variable is still a configuration failure.
+  const ownNamed = judge({ events: [{ type: "env", name: "REGION", set: false }, { type: "connect", host: "clickhouse", port: 8443 }], logs: "ERROR REGION is required", exited: 1, ports: [1], elapsed: 1 });
+  assert.deepEqual([ownNamed.status, ownNamed.guessed], ["failed", false]);
   const later = judge({ events: [{ type: "env", name: "REGION", set: false }], logs: `db: connect ECONNREFUSED (${REFUSED})\nREGION is required`, exited: 1, ports: [1], elapsed: 1 });
   assert.deepEqual([later.status, later.variables], ["failed", [{ name: "REGION", state: "missing" }]]);
   // Listening, then exiting before the next look, fails.
