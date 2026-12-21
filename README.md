@@ -1324,13 +1324,14 @@ gives it, and reports the variable and the code location that stop it.
   dies of. Only Node.js images are booted.
 - Listening on every TCP port the container declares passes; a workload without
   ports passes when it is still up after 15 seconds. A failure names the
-  variable from the error, or the unset variables it read last, and the first
-  stack frame in the repository's own source.
+  variable from the error and the first stack frame in the repository's own
+  source.
 - Undecided, never a failure: a fake value the service rejects in every shape, with an error
-  that names the variable (an error that names none, such as "invalid
-  credential", is reported as a failure with the unset variables it read), a variable that
+  that names the variable, a start that stops with an error naming no variable
+  (such as "invalid credential"; shown with what the process said), a variable that
   may come from a Secret whose keys the manifest does not list, a start that
-  needs a connection, no listening within 90 seconds, an image that does not
+  needs a connection (also when the process reports the refused connection in
+  its own words), no listening within 90 seconds, an image that does not
   build, or a Dockerfile whose base image cannot be told.
 - On an application-manifest pull request it checks the other way round: every
   workload whose variables, command or mounts the change touches is started at
