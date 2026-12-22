@@ -1,9 +1,10 @@
 // Lockfile reading shared by the production dependency check and the package
 // consumer comment.
+import semver from "semver";
 import { parse as parseToml } from "smol-toml";
 import { parse as parseYaml, parseAllDocuments } from "yaml";
 
-export { parseAllDocuments, parseToml, parseYaml };
+export { parseAllDocuments, parseToml, parseYaml, semver };
 
 /**
  * Parse pnpm-lock.yaml. pnpm 12 prepends its package-manager/config dependency
