@@ -296,6 +296,9 @@ const describeVariables = ({ variables, guessed }) => {
   return guessed ? `it read ${list(variables.map((entry) => entry.name))} unset, so probably one of them` : parts.join("; ");
 };
 
+/** The connection the check refused during a boot, which may or may not be why it stopped. */
+const refusal = ({ connection }) => connection ? `; the check refused its connection to ${connection.host}:${connection.port}` : "";
+
 const UNDECIDED = { "needs-connection": "needs-connection", timeout: "no-listen", error: "boot-error" };
 
 export default {
@@ -380,7 +383,7 @@ export default {
         // An error that names no variable is not a finding about one: a rejected fake,
         // a missing file or a broken import stops a process the same way.
         if (result.guessed || !names.length) {
-          inconclusive.push({ kind: "start-unexplained", ...where, location: code ?? boot.location, message: result.message });
+          inconclusive.push({ kind: "start-unexplained", ...where, location: code ?? boot.location, message: result.message, connection: result.connection });
           continue;
         }
         findings.push({
@@ -436,11 +439,11 @@ export default {
       action: `Set ${list((finding.variables ?? []).map((entry) => entry.name))} in application-manifest (${finding.manifest}) first`,
     }),
     "start-unexplained": (finding) => ({
-      problem: `${finding.environment} \`${finding.workload}\` stops at startup (\`${finding.message}\`)`,
+      problem: `${finding.environment} \`${finding.workload}\` stops at startup (\`${finding.message}\`${refusal(finding)})`,
       action: "The check could not tell which variable this is about",
       group: {
-        key: `start-unexplained ${finding.environment} ${finding.message}`,
-        summary: `${finding.environment} workloads that stop at startup (\`${finding.message}\`)`,
+        key: `start-unexplained ${finding.environment} ${finding.message}${refusal(finding)}`,
+        summary: `${finding.environment} workloads that stop at startup (\`${finding.message}\`${refusal(finding)})`,
         item: finding.workload,
       },
     }),

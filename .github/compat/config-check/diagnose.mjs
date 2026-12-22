@@ -12,11 +12,11 @@ export const BOOT_TIMEOUT_MS = 90_000;
 const flatten = (error) => error ? [error, ...flatten(error.cause), ...(error.errors ?? []).flatMap(flatten)] : [];
 const refusedIn = (error) => flatten(error).some((entry) => entry.refused || entry.message?.includes(REFUSED));
 const NAME = /\b[A-Z][A-Z0-9_]{2,}\b/g;
-/** What a log line says: a JSON line's own message, any other line as it is. */
+/** What a log line says: a JSON line's own message and cause, any other line as it is. */
 const said = (line) => {
   try {
     const entry = JSON.parse(line);
-    const text = [entry.msg ?? entry.message, entry.reason].filter((part) => typeof part === "string").join(": ");
+    const text = [entry.msg ?? entry.message, entry.reason, entry.err?.message ?? entry.error?.message].filter((part) => typeof part === "string").join(": ");
     if (text) return text;
   } catch { /* not JSON */ }
   return line;
@@ -115,15 +115,13 @@ export function judge({ events, logs = "", env = {}, ports = [], exited, elapsed
   // Names in the error itself first; the log around it only when the error names none.
   let variables = variablesOf(text, { reads, env });
   if (error && variables.guessed) variables = variablesOf(`${text}\n${tailText}`, { reads, env });
-  const message = firstLine(error?.message) || lastWords(logs);
-  // Nothing names a variable and a connection was refused on the way: a process
-  // that reports the refusal in its own words stopped for the connection.
-  if (variables.guessed && lastConnect) return needsConnection(message);
   return {
     status: "failed", exitCode: exited,
-    message,
+    message: firstLine(error?.message) || lastWords(logs),
     stack,
     ...variables,
+    // The process may have survived the refusal and stopped for something else, so it is reported, not judged.
+    ...(variables.guessed && lastConnect && { connection: { host: lastConnect.host, port: lastConnect.port } }),
   };
 }
 
