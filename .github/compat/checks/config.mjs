@@ -22,6 +22,7 @@ import { BOOT_TIMEOUT_MS, locate } from "../config-check/diagnose.mjs";
 import { imageBuild, imageDigest, imageName, imagesIn, repositoryPath, runsNode } from "../config-check/images.mjs";
 import { checkoutManifest, podTemplate, renderEnvironment, secretKeys, workloads } from "../manifest.mjs";
 import { ROOTS } from "../running.mjs";
+import { retained } from "./call-allowlist.mjs";
 
 /** Workload kinds that keep running; a Job's configuration is out of scope (design 五). */
 const BOOTED = new Set(["Deployment", "StatefulSet", "DaemonSet", "RestateDeployment"]);
@@ -166,9 +167,6 @@ export function touchedContainers(previous, objects) {
   });
 }
 
-/** A retained Restate revision: it runs an older image, pinned by digest, until Restate drains it. */
-const REVISION = "photon.codes/callback-revision";
-const retained = (workload) => workload.labels?.[REVISION] !== undefined;
 
 /** The workloads this check boots, with the containers an app's own images run. */
 function bootable(objects, deployment, images) {
@@ -298,6 +296,9 @@ const describeVariables = ({ variables, guessed }) => {
   return guessed ? `it read ${list(variables.map((entry) => entry.name))} unset, so probably one of them` : parts.join("; ");
 };
 
+/** The connection the check refused during a boot, which may or may not be why it stopped. */
+const refusal = ({ connection }) => connection ? `; the check refused its connection to ${connection.host}:${connection.port}` : "";
+
 const UNDECIDED = { "needs-connection": "needs-connection", timeout: "no-listen", error: "boot-error" };
 
 export default {
@@ -379,12 +380,18 @@ export default {
         const where = { app: boot.app, environment: boot.environment, workload: boot.workload, container: boot.container };
         const code = locate(result.stack, await filesAt(ctx.repository, ctx.commit));
         if (excused(boot, result, where, code)) continue;
+        // An error that names no variable is not a finding about one: a rejected fake,
+        // a missing file or a broken import stops a process the same way.
+        if (result.guessed || !names.length) {
+          inconclusive.push({ kind: "start-unexplained", ...where, location: code ?? boot.location, message: result.message, connection: result.connection });
+          continue;
+        }
         findings.push({
           kind: "does-not-start", ...where, location: code ?? boot.location, manifest: boot.location,
-          key: `${boot.environment}/${boot.workload}:${names.join(",") || "unknown"}`,
-          variables: result.variables, guessed: result.guessed, message: result.message,
+          key: `${boot.environment}/${boot.workload}:${names.join(",")}`,
+          variables: result.variables, message: result.message,
         });
-        for (const entry of result.guessed ? [] : result.variables ?? [])
+        for (const entry of result.variables)
           unmet.push({ type: "manifest-env", environment: boot.environment, app: boot.app, workload: boot.workload, variable: entry.name });
       }
       return { findings, inconclusive, unmet };
@@ -422,18 +429,23 @@ export default {
 
   guidance: {
     "does-not-start": (finding) => ({
-      problem: `${finding.environment} \`${finding.workload}\` does not start: ${describeVariables(finding) || `\`${finding.message}\``}`,
+      problem: `${finding.environment} \`${finding.workload}\` does not start: ${describeVariables(finding)}`,
       group: {
-        key: `does-not-start ${finding.environment} ${finding.manifest} ${describeVariables(finding)} ${finding.message}`,
-        summary: `${finding.environment} workloads that do not start (${describeVariables(finding) || `\`${finding.message}\``})`,
+        key: `does-not-start ${finding.environment} ${finding.manifest} ${describeVariables(finding)}`,
+        summary: `${finding.environment} workloads that do not start (${describeVariables(finding)})`,
         item: finding.workload,
-        action: finding.variables?.length && !finding.guessed
-          ? `Set ${list(finding.variables.map((entry) => entry.name))} in application-manifest (${finding.manifest}) first`
-          : `Read the error at this location, and give them what they need in application-manifest (${finding.manifest}) first`,
+        action: `Set ${list((finding.variables ?? []).map((entry) => entry.name))} in application-manifest (${finding.manifest}) first`,
       },
-      action: finding.variables?.length && !finding.guessed
-        ? `Set ${list(finding.variables.map((entry) => entry.name))} in application-manifest (${finding.manifest}) first`
-        : `Read the error at this location, and give it what it needs in application-manifest (${finding.manifest}) first`,
+      action: `Set ${list((finding.variables ?? []).map((entry) => entry.name))} in application-manifest (${finding.manifest}) first`,
+    }),
+    "start-unexplained": (finding) => ({
+      problem: `${finding.environment} \`${finding.workload}\` stops at startup (\`${finding.message}\`${refusal(finding)})`,
+      action: "The check could not tell which variable this is about",
+      group: {
+        key: `start-unexplained ${finding.environment} ${finding.message}${refusal(finding)}`,
+        summary: `${finding.environment} workloads that stop at startup (\`${finding.message}\`${refusal(finding)})`,
+        item: finding.workload,
+      },
     }),
     "manifest-stops-start": (finding) => ({
       problem: `${finding.environment} runs ${finding.app} at \`${short(finding.sha)}\`, and its \`${finding.workload}\` does not start with this change${describeVariables(finding) ? `: ${describeVariables(finding)}` : ""} (\`${finding.message}\`${finding.code ? ` at ${finding.repository}/${finding.code}` : ""})`,

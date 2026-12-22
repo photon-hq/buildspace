@@ -12,6 +12,20 @@ export const BOOT_TIMEOUT_MS = 90_000;
 const flatten = (error) => error ? [error, ...flatten(error.cause), ...(error.errors ?? []).flatMap(flatten)] : [];
 const refusedIn = (error) => flatten(error).some((entry) => entry.refused || entry.message?.includes(REFUSED));
 const NAME = /\b[A-Z][A-Z0-9_]{2,}\b/g;
+/** What a log line says: a JSON line's own message and cause, any other line as it is. */
+const said = (line) => {
+  try {
+    const entry = JSON.parse(line);
+    const text = [entry.msg ?? entry.message, entry.reason, entry.err?.message ?? entry.error?.message].filter((part) => typeof part === "string").join(": ");
+    if (text) return text;
+  } catch { /* not JSON */ }
+  return line;
+};
+/** The line of a log that says why the process stopped: the last that reports an error, else the last with words in it. */
+const lastWords = (logs) => {
+  const lines = String(logs ?? "").split("\n").filter((line) => /[A-Za-z]{3}/.test(line));
+  return said((lines.findLast((line) => /error|fatal|fail/i.test(line)) ?? lines.at(-1) ?? "").trim()).slice(0, 300);
+};
 const firstLine = (text) => String(text ?? "").split("\n").find((line) => line.trim())?.trim().slice(0, 300) ?? "";
 
 /**
@@ -103,9 +117,11 @@ export function judge({ events, logs = "", env = {}, ports = [], exited, elapsed
   if (error && variables.guessed) variables = variablesOf(`${text}\n${tailText}`, { reads, env });
   return {
     status: "failed", exitCode: exited,
-    message: firstLine(error?.message) || firstLine(String(logs).split("\n").filter((line) => line.trim()).at(-1)),
+    message: firstLine(error?.message) || lastWords(logs),
     stack,
     ...variables,
+    // The process may have survived the refusal and stopped for something else, so it is reported, not judged.
+    ...(variables.guessed && lastConnect && { connection: { host: lastConnect.host, port: lastConnect.port } }),
   };
 }
 

@@ -95,6 +95,16 @@ test("the judge reads an error the process printed itself, and guesses from unse
   const caught = judge({ events: [{ type: "connect", host: "pg", port: 5432 }], logs: `db: connect ECONNREFUSED (${REFUSED})\nexiting`, exited: 1, ports: [1], elapsed: 1 });
   assert.deepEqual([caught.status, caught.connection], ["needs-connection", { host: "pg", port: 5432 }]);
   // A configuration error printed after a caught refusal is the failure.
+  // The message is the line that says why: a JSON log line's own words, not a closing bracket.
+  assert.equal(judge({ events: [], logs: '{"level":"info","msg":"booting"}\n{"level":"error","reason":"credentials","msg":"startup failed"}', exited: 1, ports: [1], elapsed: 1 }).message, "startup failed: credentials");
+  assert.equal(judge({ events: [], logs: "ERROR start_failed {\n  code: 'x'\n}", exited: 1, ports: [1], elapsed: 1 }).message, "ERROR start_failed {");
+  assert.equal(judge({ events: [], logs: '{"level":50,"msg":"startup failed","err":{"message":"bad key"}}', exited: 1, ports: [1], elapsed: 1 }).message, "startup failed: bad key");
+  // A process that stops in its own words after a refused connection: failed, with the connection.
+  const own = judge({ events: [{ type: "env", name: "LOG_LEVEL", set: false }, { type: "connect", host: "clickhouse", port: 8443 }], logs: "ERROR service.start_failed {\n  error_code: 'store_unavailable'\n}", exited: 1, ports: [1], elapsed: 1 });
+  assert.deepEqual([own.status, own.connection], ["failed", { host: "clickhouse", port: 8443 }]);
+  // The same process naming a variable fails on that variable.
+  const ownNamed = judge({ events: [{ type: "env", name: "REGION", set: false }, { type: "connect", host: "clickhouse", port: 8443 }], logs: "ERROR REGION is required", exited: 1, ports: [1], elapsed: 1 });
+  assert.deepEqual([ownNamed.status, ownNamed.guessed, ownNamed.connection], ["failed", false, undefined]);
   const later = judge({ events: [{ type: "env", name: "REGION", set: false }], logs: `db: connect ECONNREFUSED (${REFUSED})\nREGION is required`, exited: 1, ports: [1], elapsed: 1 });
   assert.deepEqual([later.status, later.variables], ["failed", [{ name: "REGION", state: "missing" }]]);
   // Listening, then exiting before the next look, fails.
@@ -291,6 +301,9 @@ test("forward: one build per image, one boot per long-running container of this 
   // A retained Restate revision runs an older image: never booted with this commit.
   objects.push({ ...structuredClone(objects[2]), metadata: { name: "account-service-direct-5d9d549676", namespace: "account" } });
   objects.at(-1).spec.template.metadata.labels["photon.codes/callback-revision"] = "5d9d549676";
+  // So does one the operator keeps, named by the commit it runs.
+  objects.push({ ...structuredClone(objects[2]), metadata: { name: "account-service-direct-fbfc5b89f5", namespace: "account" } });
+  objects.at(-1).spec.template.metadata.labels["app.kubernetes.io/version"] = "a".repeat(40);
   const prepared = await config.prepare(ctx, { render: async (ref) => new Map([["account", objects], ["other", manifest()]]) });
   assert.equal(prepared.mode, "forward");
   assert.deepEqual(prepared.builds.map(({ image, dockerfile, commit }) => [image, dockerfile, commit]), [["account-service", "apps/service/Dockerfile", SHA]]);
@@ -322,6 +335,12 @@ test("forward: a boot that fails on a variable is a finding at the code that thr
 
   const passed = await evaluated(t, prepared, { builds: { b1: { ok: true } }, boots: { w1: { status: "listening" } } });
   assert.deepEqual([passed.findings, passed.inconclusive], [[], []]);
+  // An error that names no variable is undecided, shown with what the process said.
+  const unnamed = await evaluated(t, prepared, { builds: { b1: { ok: true } }, boots: { w1: { ...failed, message: "Invalid environment", variables: [{ name: "LOG_LEVEL", state: "missing" }], guessed: true } } });
+  assert.deepEqual([unnamed.findings, unnamed.unmet, unnamed.inconclusive.map(({ kind, location, message }) => [kind, location, message])],
+    [[], [], [["start-unexplained", "apps/service/src/env.ts:147", "Invalid environment"]]]);
+  assert.match(config.guidance["start-unexplained"](unnamed.inconclusive[0]).problem, /stops at startup \(`Invalid environment`\)/);
+  assert.match(config.guidance["start-unexplained"]({ ...unnamed.inconclusive[0], connection: { host: "pg", port: 5432 } }).problem, /\(`Invalid environment`; the check refused its connection to pg:5432\)/);
   // A rejected fake, a refused connection or a broken build is undecided, never a failure.
   const fake = await evaluated(t, prepared, { builds: { b1: { ok: true } }, boots: { w1: { ...failed, variables: [{ name: "DATABASE_URL", state: "invalid" }] } } });
   assert.deepEqual([fake.findings, fake.inconclusive.map((entry) => entry.kind)], [[], ["fake-rejected"]]);
@@ -368,6 +387,14 @@ test("reverse: only touched containers, booted before and after at each running 
   }, ctx);
   assert.deepEqual(result.findings.map(({ kind, sha, location }) => [kind, sha, location]), [["manifest-stops-start", SHA, "clusters/photon-production-usw2/account"]]);
   assert.match(config.guidance["manifest-stops-start"](result.findings[0]).action, /Keep the variable until a release of account that no longer needs it runs in production/);
+
+  // It survived a refused connection before the change, so what stops it after is the change's doing.
+  const stopped = judge({
+    events: [{ type: "env", name: "LOG_LEVEL", set: false }, { type: "connect", host: "redis", port: 6379 }],
+    logs: "Error: ENOENT: no such file or directory, open '/etc/secrets/key.pem'\n    at a (/app/x.js:1:1)", exited: 1, ports: [1], elapsed: 1,
+  });
+  const mount = await evaluated(t, prepared, { builds: { b1: { ok: true }, b2: { ok: true } }, boots: { w1: { status: "listening" }, w2: stopped, w3: fail, w4: fail } }, ctx);
+  assert.deepEqual([mount.findings.map(({ kind }) => kind), mount.inconclusive], [["manifest-stops-start"], []]);
 });
 
 test("reverse: a comparison the check cannot make is undecided, never a pass", async (t) => {
