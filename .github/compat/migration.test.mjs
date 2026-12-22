@@ -7,8 +7,8 @@ import { migrationRemovals } from "./migration/sql.mjs";
 
 const SAFE = ". This vouches for the DROP alone: the `allow-unsafe-migration` label waives every Squawk rule";
 
-/** git over commits given as { sha: { path: content } }; null content is listed but cannot be read. */
-function repository(commits) {
+/** git over commits given as { sha: { path: content } }, with `parents` of merge commits; null content is listed but cannot be read. */
+function repository(commits, parents = {}) {
   const blob = (text) => createHash("sha1").update(text ?? "unreadable").digest("hex");
   return async (...args) => {
     if (args[0] === "ls-tree") return Object.entries(commits[args[3]]).map(([path, text]) => `100644 blob ${blob(text)}\t${path}\0`).join("");
@@ -18,6 +18,7 @@ function repository(commits) {
       if (text === undefined || text === null) throw new Error(`no ${args[1]}`);
       return text;
     }
+    if (args[0] === "rev-list") return `${[args[4], ...(parents[args[4]] ?? [])].join(" ")}\n`;
     if (args[0] === "cat-file") return commits[args[2].replace("^{commit}", "")] ? "" : Promise.reject(new Error("missing"));
     throw new Error(`unexpected git ${args.join(" ")}`);
   };
@@ -32,11 +33,11 @@ const workload = (name, { version, image = "registry/app@sha256:aa", images = [i
  * A check context: `running` maps an environment to its declared commits;
  * `revisions` to its retained Restate revision workloads, or to a Map of each app's render.
  */
-function context({ git, commit, base, running, revisions = {}, digests = [], isAncestor = async () => true, apps = ["app"] }) {
+function context({ git, commit, base, head, running, revisions = {}, digests = [], isAncestor = async () => true, apps = ["app"] }) {
   const environments = Object.keys(running);
   const check = migration({ render: async (_, environment) => revisions[environment] instanceof Map ? revisions[environment] : new Map([["app", revisions[environment] ?? []]]) });
   const ctx = {
-    commit, base, apps, environments, git, isAncestor,
+    commit, base, head, apps, environments, git, isAncestor,
     deployments: Object.fromEntries(environments.map((environment) => [environment, Object.fromEntries(apps.map((app) => [app, { ref: running[environment][0], digests }]))])),
     runningCommits: async (environment) => ({ commits: running[environment] }),
     hasCommit: (sha) => git("cat-file", "-e", `${sha}^{commit}`).then(() => true, () => false),
@@ -150,6 +151,43 @@ test("changing an applied journal entry's `when` counts as an edit: drizzle-orm 
   const now = { ...old, [`${db}/meta/_journal.json`]: JSON.stringify({ version: "7", dialect: "postgresql", entries: [{ idx: 0, tag: "0000_a", when: 2 }] }) };
   const result = await context({ git: repository({ old, now }), commit: "now", base: "old", running: { production: ["old"] } });
   assert.deepEqual(result.findings.map((finding) => [finding.kind, finding.location, finding.removed]), [["migration-edited", `${db}/0000_a.sql`, false]]);
+});
+
+// Migrations as [tag, when], and what a pull request adding them to `base` reports.
+const dated = (...entries) => ({
+  ...commit(entries.map(([tag]) => tag), {}, {}),
+  [`${db}/meta/_journal.json`]: JSON.stringify({ version: "7", dialect: "postgresql", entries: entries.map(([tag, when], idx) => ({ idx, tag, when })) }),
+});
+const skipped = (result) => result.findings.map((finding) => [finding.kind, finding.migration, finding.latest]);
+
+test("a migration a pull request adds must be newer than every one the base has", async () => {
+  const base = dated(["0000_init", 10], ["0001_users", 30]);
+  const add = async (when) => skipped(await context({
+    git: repository({ base, now: dated(["0000_init", 10], ["0001_users", 30], ["0002_orders", when]) }), commit: "now", base: "base", running: { staging: ["base"] },
+  }));
+  assert.deepEqual(await add(20), [["migration-skipped", "0002_orders", "0001_users"]]);
+  assert.deepEqual(await add(30), [["migration-skipped", "0002_orders", "0001_users"]]);
+  assert.deepEqual(await add(40), []);
+});
+
+test("a new migrations folder has nothing to be older than, and a promotion does not report the order", async () => {
+  const now = dated(["0000_init", 10], ["0001_users", 30], ["0002_orders", 20]);
+  const added = await context({ git: repository({ base: {}, now }), commit: "now", base: "base", running: { staging: ["base"] } });
+  assert.deepEqual(added.findings, []);
+  const promotion = await context({ git: repository({ old: dated(["0000_init", 10], ["0001_users", 30]), now }), commit: "now", running: { production: ["old"] } });
+  assert.deepEqual(promotion.findings, []);
+});
+
+test("the base is the merge commit's first parent, not the event's older one", async () => {
+  const commits = {
+    stale: dated(["0000_init", 10]),
+    main: dated(["0000_init", 10], ["0001_users", 30]),
+    merge: dated(["0000_init", 10], ["0001_users", 30], ["0002_orders", 20]),
+  };
+  const pull = (parents) => context({ git: repository(commits, { merge: parents }), commit: "merge", base: "stale", head: "head", running: { staging: ["stale"] } });
+  assert.deepEqual(skipped(await pull(["main", "head"])), [["migration-skipped", "0002_orders", "0001_users"]]);
+  // A merge commit that is not this pull request's own keeps the event's base.
+  assert.deepEqual(skipped(await pull(["main", "other"])), []);
 });
 
 test("a running schema is its last snapshot, as drizzle-kit reads it; none at all is undecided, never safe", async () => {
