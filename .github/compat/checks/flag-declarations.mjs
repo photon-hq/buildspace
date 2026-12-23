@@ -1,8 +1,8 @@
-// Flag declarations (ENG-5859): a feature flag past its `expires` date fails
-// the pull request until the flag is removed or the date is moved, and what CI
-// reads of a declaration is written as a literal. Dates are compared in UTC; a
-// flag still passes on the day it names. A promotion is not checked, so a date
-// never holds back a release.
+// Flag declarations (ENG-5859): every pull request reports a feature flag past
+// its `expires` date until the flag is removed or the date is moved, and a
+// declaration CI cannot read because it is not written as literals. Dates are
+// compared in UTC; a flag still passes on the day it names. A promotion is not
+// checked, so a date never holds back a release.
 import { expired } from "../config.mjs";
 
 const TEST = /(^|\/)(tests?|__tests__|__mocks__|e2e|fixtures)\/|\.(test|spec)\.[mc]?tsx?$/;
