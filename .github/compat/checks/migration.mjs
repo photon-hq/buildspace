@@ -1,6 +1,7 @@
 // Migration check (ENG-5021): a migration may remove a table, column, type or
 // enum value only when no version running in staging or production still has
-// it in its drizzle schema; and a migration already applied must not change.
+// it in its drizzle schema; a migration already applied must not change; and
+// one a pull request adds must be newer than the base's, or Drizzle skips it.
 //
 // The org-wide Squawk check (photon-hq/.github check-postgres-migrations.yml)
 // bans every new DROP outright and is waived with the `allow-unsafe-migration`
@@ -218,6 +219,16 @@ async function retainedRevisions(ctx, environment, deps) {
 /** Undecided findings that leave a running version unread for every removal; an unreadable snapshot counts per removal. */
 const UNREAD = new Set(["history-unavailable", "commit-unavailable", "revisions-unreadable", "revision-unknown"]);
 
+/**
+ * The base a pull request's merge commit was made on. The event's base SHA can
+ * be older, and would miss a migration that merged since.
+ */
+async function pullBase(ctx) {
+  if (!ctx.base) return undefined;
+  const [, first, second] = (await ctx.git("rev-list", "--parents", "-n", "1", ctx.commit)).trim().split(" ");
+  return second && second === ctx.head ? first : ctx.base;
+}
+
 async function evaluate(ctx, deps) {
   const findings = [];
   const inconclusive = [];
@@ -241,7 +252,8 @@ async function evaluate(ctx, deps) {
     }
 
   // A pull request is checked for what it changes; a promotion for what the environment has not applied.
-  const references = ctx.base ? [{ sha: ctx.base }] : declared;
+  const base = await pullBase(ctx);
+  const references = base ? [{ sha: base }] : declared;
   const unreadable = (folder, where) => {
     const key = `${folder}@${where.sha}`;
     if (!inconclusive.some((finding) => finding.key === key)) inconclusive.push({ kind: "snapshot-unreadable", key, folder, ...where });
@@ -250,7 +262,7 @@ async function evaluate(ctx, deps) {
   // A rollback runs a commit that lacks the running one's newer migrations; the running-commit check reports it.
   const eligible = [];
   for (const reference of references)
-    if (ctx.base || await ctx.isAncestor(reference.sha, ctx.commit)) eligible.push(reference);
+    if (base || await ctx.isAncestor(reference.sha, ctx.commit)) eligible.push(reference);
   const edited = new Map();
   for (const reference of eligible) {
     for (const [folder, applied] of await read.folders(reference.sha)) {
@@ -267,6 +279,12 @@ async function evaluate(ctx, deps) {
         if (!edited.has(file)) edited.set(file, { kind: "migration-edited", key: `${folder}/${tag}`, migration: tag, location: file, removed, against: [] });
         edited.get(file).against.push({ environment: reference.environment, sha: reference.sha });
       }
+      // Pull requests only: once merged, a migration cannot be generated again.
+      if (!base || !now) continue;
+      const [latest, last] = [...applied.when].reduce((a, b) => b[1] > a[1] ? b : a, ["", -Infinity]);
+      for (const tag of now.tags)
+        if (!applied.when.has(tag) && now.when.get(tag) <= last)
+          findings.push({ kind: "migration-skipped", key: `${folder}/${tag}`, migration: tag, location: now.path(`${tag}.sql`), latest });
     }
   }
   findings.push(...edited.values());
@@ -380,6 +398,10 @@ const GUIDANCE = {
   "migration-edited": (finding) => ({
     problem: `\`${finding.migration}\` is ${finding.removed ? "no longer in meta/_journal.json" : "changed"}, but ${against(finding)} already has it`,
     action: "A database that applied it never runs it again: restore it as it was, and put the change in a new migration",
+  }),
+  "migration-skipped": (finding) => ({
+    problem: `\`${finding.migration}\` is older than \`${finding.latest}\` on the base, so Drizzle silently skips it`,
+    action: "Merge the base, keep its `meta/`, delete this migration's SQL, then run `drizzle-kit generate` again",
   }),
   "sql-missing": (finding) => ({
     problem: `\`${finding.migration}\` is in meta/_journal.json, but its SQL file is missing`,
