@@ -1,1 +1,3 @@
 * @auroursa @YuniqueUnic
+# The PR image workflow only builds images for dev sandboxes.
+/.github/workflows/publish-pr-image.yml @auroursa @YuniqueUnic @natllian
