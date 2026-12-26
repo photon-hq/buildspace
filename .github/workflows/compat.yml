@@ -374,8 +374,8 @@ jobs:
           if [[ "$CHECK" == call-allowlist || "$CHECK" == provider-readiness || "$CHECK" == proto-compat ]]; then
             npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/proto-usage" --ignore-scripts --no-audit --no-fund
           fi
-          # Public routes parses the candidate's source with TypeScript.
-          if [[ "$CHECK" == public-routes ]]; then
+          # These parse the candidate's source with TypeScript.
+          if [[ "$CHECK" == public-routes || "$CHECK" == flag-declarations ]]; then
             npm ci --prefix "$RUNNER_TEMP/buildspace/.github/compat/public-routes" --ignore-scripts --no-audit --no-fund
           fi
           if [[ "$CHECK" == migration ]]; then

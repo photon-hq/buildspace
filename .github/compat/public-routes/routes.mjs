@@ -4,11 +4,8 @@
 // `.route("/prefix", createXRoutes(...))`; these are followed across modules.
 // What the reading cannot follow (a router passed in as a parameter, a
 // computed path) is returned as unresolved, with its location.
-import { createRequire } from "node:module";
 import { dirname, join, normalize } from "node:path";
-
-// The check job installs this directory's package.json.
-const ts = createRequire(import.meta.url)("typescript");
+import { ts, unwrap } from "../typescript.mjs";
 
 const METHODS = new Set(["get", "post", "put", "patch", "delete", "options", "all", "on"]);
 const SKIPPED = /(^|\/)(node_modules|dist|build|test|tests|__tests__|__mocks__|e2e|fixtures|scripts)\//;
@@ -16,12 +13,6 @@ const SKIPPED = /(^|\/)(node_modules|dist|build|test|tests|__tests__|__mocks__|e
 /** Whether a repository path is source a deployed app may run. */
 export const isSource = (path) => /\.(ts|tsx|mts|cts)$/.test(path) && !/\.d\.[mc]?ts$/.test(path)
   && !/\.(test|spec)\.[mc]?tsx?$/.test(path) && !SKIPPED.test(path);
-
-const unwrap = (node) => {
-  while (node && (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)
-    || ts.isNonNullExpression(node) || ts.isTypeAssertionExpression(node) || ts.isAwaitExpression(node))) node = node.expression;
-  return node;
-};
 
 const isCreation = (node) =>
   (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && ["createRouter", "createApp"].includes(node.expression.text))
