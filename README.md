@@ -1345,6 +1345,49 @@ gives it, and reports the variable and the code location that stop it.
   builds other repositories' running commits, the `COMPAT_PACKAGES_READ_TOKEN`
   secret reads their packages instead.
 
+#### Preconditions
+
+`.github/compat/preconditions.mjs` reads what a pull request says must be in
+place first, and evaluates it against what an environment runs. No check calls
+it yet: writing these lines blocks nothing.
+
+One condition per line in the pull request's description, optionally as a list
+item or in backticks. Code blocks and HTML comments are ignored:
+
+| Condition | Met when |
+| --- | --- |
+| `Requires: photon-hq/svc#320` | Every service of that repository runs commits that contain the pull request |
+| `Requires: @photon-hq/some-contract>=7.1.0` | Every service that uses the package, directly or not, runs that version or a later one |
+| `Requires: flag some-flag on` | Not evaluated yet |
+| `Requires: applied photon-hq/infra#12` | Not evaluated yet |
+| `Requires: confirm @login "both routes answer"` | Not evaluated yet |
+
+- `Requires:` counts in staging before merging and in production before
+  promoting. `Requires[prod]:` counts only before promoting.
+- A flag's `requires` list takes what follows `Requires:`, except `confirm`.
+- A condition is `met`, `unmet`, `unknown` when what decides it cannot be read,
+  or `invalid` when the line does not parse or cannot apply. Unread data is
+  never `met`.
+- Only what already runs counts, so two pull requests in one promotion do not
+  meet each other's conditions: promote the required one first. Until ArgoCD
+  confirms a rollout, the commits before it count too.
+- A hotfix has the pull requests its `git cherry-pick -x` records name: the
+  merge commit, or all of the branch's commits. With only some of them recorded
+  the condition is `unknown`. A pull request a later commit reverted is `unmet`.
+- A repository no service runs from publishes packages: require the version.
+- The package condition skips the services of the pull request's own repository,
+  which otherwise could never upgrade. A service whose `pnpm-lock.yaml` or
+  `Cargo.lock` cannot be read makes it `unknown`, unless another one is already
+  behind.
+- The services application-manifest does not deploy (`MAIN_ONLY` in
+  `package-consumers/consumers.mjs`) have no recorded running commit: requiring
+  their pull requests, or a package they use, is `unknown`.
+
+`evaluate(parseRequires(body), { environment, ctx, api, open, source })` returns
+the results and `renderTable(results, environment)` their table. Reading another
+repository's pull request needs Pull requests: read, which the Compat App does
+not have yet; without it that condition is `unknown`.
+
 #### Adding a check
 
 Add `.github/compat/checks/<id>.mjs`, list it in `checks/index.mjs` and in the
