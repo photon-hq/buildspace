@@ -361,7 +361,7 @@ export function gitRepositories(root, token, remote = (repository) => `https://g
 const brief = (error) => error.message.split("\n")[0].slice(0, 120);
 
 /** Uses at the default branch's head and at each of `commits`, reading each lockfile once. */
-async function repositoryUses(open, repository, commits, watched) {
+export async function repositoryUses(open, repository, commits, watched) {
   const repo = await open(repository, commits);
   if (!repo.head) return { error: brief(repo.failed.get("HEAD")) };
   // Each commit fails alone.
