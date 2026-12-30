@@ -235,6 +235,9 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.created=${{ steps.source.outputs.created }}
+          # Kargo 1.12 takes the later of the label and the build time, and only
+          # an annotation as is.
+          annotations: manifest:org.opencontainers.image.created=${{ steps.source.outputs.created }}
           secrets: |
             ${{ secrets.build-secrets }}
             ${{ steps.app-token.outputs.token && format('{0}={1}', inputs.app-token-secret, steps.app-token.outputs.token) || '' }}
