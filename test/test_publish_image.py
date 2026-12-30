@@ -177,6 +177,12 @@ sys.exit(0 if a[a.index('--signer-workflow')+1] == os.environ['TEST_SIGNER'] els
                                  env={**self.env, 'GITHUB_SHA': 'c' * 40}, capture_output=True, text=True)
         self.assertNotEqual(missing.returncode, 0)
 
+    def test_created_annotation_matches_the_label(self):
+        build = next(s for s in STEPS if s.get('id') == 'build')['with']
+        created = 'org.opencontainers.image.created=${{ steps.source.outputs.created }}'
+        self.assertIn(created, build['labels'].split('\n'))
+        self.assertEqual(build['annotations'], f'manifest:{created}')
+
     def test_caller_build_args_cannot_replace_the_event_commit(self):
         args = next(s for s in STEPS if s.get('id') == 'build')['with']['build-args'].split('\n')
         args = [a for a in args if a]
